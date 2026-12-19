@@ -222,6 +222,13 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 [[package]]
 name = "sirenuse"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sirenuse-core",
+ "sirenuse-island",
+ "sirenuse-win",
+ "windows",
+]
 
 [[package]]
 name = "sirenuse-core"
@@ -235,6 +242,12 @@ dependencies = [
 [[package]]
 name = "sirenuse-island"
 version = "0.1.0"
+dependencies = [
+ "image",
+ "sirenuse-core",
+ "windows",
+ "windows-numerics",
+]
 
 [[package]]
 name = "sirenuse-lyrics"

@@ -28,13 +28,21 @@ pub enum MediaCommand {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
-    Media { command: MediaCommand },
+    Media {
+        command: MediaCommand,
+    },
     /// Live preview of edited settings; the daemon applies without saving.
-    ApplySettings { settings: Settings },
+    ApplySettings {
+        settings: Settings,
+    },
     /// Settings were saved to disk; the daemon reloads them.
     ReloadSettings,
     ToggleControls,
-    AdjustOffset { delta_ms: i32 },
+    ToggleMode,
+    Shutdown,
+    AdjustOffset {
+        delta_ms: i32,
+    },
     ResetOffset,
     RefetchLyrics,
     Quit,
@@ -57,11 +65,18 @@ pub enum IpcResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    pub click_through: bool,
+    pub mode: crate::settings::BehaviorMode,
+    pub fps_cap: u32,
+    pub duration_ms: u64,
+    pub lyrics_status: String,
     pub pid: u32,
     pub version: String,
     pub track: Option<Track>,
+    #[serde(rename = "playback_status")]
     pub playback: PlaybackStatus,
     pub position_ms: u64,
+    #[serde(rename = "state")]
     pub island: IslandState,
     pub lyrics_provider: Option<String>,
     pub offset_ms: i32,
@@ -81,9 +96,17 @@ impl IpcEndpoint {
 
     /// New endpoint for `port` with an unpredictable per-run token.
     pub fn with_random_token(port: u16) -> Self {
-        let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let token = (0..2)
-            .map(|i| format!("{:016x}", RandomState::new().hash_one((nanos, std::process::id(), i))))
+            .map(|i| {
+                format!(
+                    "{:016x}",
+                    RandomState::new().hash_one((nanos, std::process::id(), i))
+                )
+            })
             .collect();
         Self { port, token }
     }
@@ -109,7 +132,13 @@ impl IpcEndpoint {
         let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
-        write_line(&mut stream, &IpcEnvelope { token: self.token.clone(), request })?;
+        write_line(
+            &mut stream,
+            &IpcEnvelope {
+                token: self.token.clone(),
+                request,
+            },
+        )?;
         read_line(&mut BufReader::new(stream))
     }
 }
@@ -145,9 +174,18 @@ mod tests {
 
     fn status() -> DaemonStatus {
         DaemonStatus {
+            click_through: true,
+            mode: crate::settings::BehaviorMode::InvertedSmart,
+            fps_cap: 30,
+            duration_ms: 0,
+            lyrics_status: "pending".into(),
             pid: 42,
             version: "0.1.0".into(),
-            track: Some(Track { title: "Song".into(), artist: "Artist".into(), ..Track::default() }),
+            track: Some(Track {
+                title: "Song".into(),
+                artist: "Artist".into(),
+                ..Track::default()
+            }),
             playback: PlaybackStatus::Playing,
             position_ms: 1234,
             island: IslandState::LyricsPill,
@@ -160,13 +198,22 @@ mod tests {
     fn requests_roundtrip_as_single_lines() {
         let requests = [
             IpcRequest::Status,
-            IpcRequest::Media { command: MediaCommand::Seek { position_ms: 90_000 } },
-            IpcRequest::ApplySettings { settings: Settings::default() },
+            IpcRequest::Media {
+                command: MediaCommand::Seek {
+                    position_ms: 90_000,
+                },
+            },
+            IpcRequest::ApplySettings {
+                settings: Settings::default(),
+            },
             IpcRequest::AdjustOffset { delta_ms: -100 },
             IpcRequest::Quit,
         ];
         for request in requests {
-            let env = IpcEnvelope { token: "t".into(), request };
+            let env = IpcEnvelope {
+                token: "t".into(),
+                request,
+            };
             let mut buf = Vec::new();
             write_line(&mut buf, &env).unwrap();
             assert_eq!(buf.iter().filter(|&&b| b == b'\n').count(), 1);
@@ -176,16 +223,33 @@ mod tests {
 
     #[test]
     fn wire_format_is_tagged_snake_case() {
-        let json = serde_json::to_string(&IpcRequest::Media { command: MediaCommand::PlayPause }).unwrap();
+        let json = serde_json::to_string(&IpcRequest::Media {
+            command: MediaCommand::PlayPause,
+        })
+        .unwrap();
         assert_eq!(json, r#"{"type":"media","command":{"cmd":"play_pause"}}"#);
-        let resp: IpcResponse = serde_json::from_str(r#"{"type":"error","message":"bad token"}"#).unwrap();
-        assert_eq!(resp, IpcResponse::Error { message: "bad token".into() });
+        let resp: IpcResponse =
+            serde_json::from_str(r#"{"type":"error","message":"bad token"}"#).unwrap();
+        assert_eq!(
+            resp,
+            IpcResponse::Error {
+                message: "bad token".into()
+            }
+        );
     }
 
     #[test]
     fn read_line_reports_eof_and_garbage() {
-        assert_eq!(read_line::<IpcResponse>(&mut &b""[..]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(read_line::<IpcResponse>(&mut &b"{oops\n"[..]).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_line::<IpcResponse>(&mut &b""[..]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            read_line::<IpcResponse>(&mut &b"{oops\n"[..])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -206,13 +270,17 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let env: IpcEnvelope = read_line(&mut reader).unwrap();
             let resp = if env.token != token {
-                IpcResponse::Error { message: "bad token".into() }
+                IpcResponse::Error {
+                    message: "bad token".into(),
+                }
             } else {
                 IpcResponse::Status { status: status() }
             };
             write_line(&mut &stream, &resp).unwrap();
         });
-        let resp = endpoint.send(IpcRequest::Status, Duration::from_secs(2)).unwrap();
+        let resp = endpoint
+            .send(IpcRequest::Status, Duration::from_secs(2))
+            .unwrap();
         server.join().unwrap();
         assert_eq!(resp, IpcResponse::Status { status: status() });
     }
@@ -220,7 +288,10 @@ mod tests {
     #[test]
     fn endpoint_json_roundtrip() {
         let path = store::test_path("ipc.json");
-        let e = IpcEndpoint { port: 50_000, token: "abc".into() };
+        let e = IpcEndpoint {
+            port: 50_000,
+            token: "abc".into(),
+        };
         store::write_json_atomic(&path, &e).unwrap();
         assert_eq!(store::read_json::<IpcEndpoint>(&path), Some(e));
         std::fs::remove_file(path).unwrap();

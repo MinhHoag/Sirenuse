@@ -1,5 +1,542 @@
-// GUI subsystem so launching never opens a console window.
-#![windows_subsystem = "windows"]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use sirenuse_core::{
+    clock::{OffsetStore, PlaybackClock},
+    ipc::{self, *},
+    model::{PlaybackSnapshot, PlaybackStatus},
+    settings::{BehaviorMode, Settings},
+    smart_policy::*,
+};
+use sirenuse_island::{Action, Island};
+use sirenuse_win::{
+    fullscreen,
+    smtc::{self, SmtcEvent, SmtcWorker},
+    tray::{Tray, TrayAction},
+};
+use std::{
+    io::{self, BufReader, Read},
+    net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT},
+        System::{
+            Console::{ATTACH_PARENT_PROCESS, AttachConsole},
+            Threading::CreateMutexW,
+        },
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            WindowsAndMessaging::GetCursorPos,
+        },
+    },
+    core::w,
+};
 
-// The daemon, island, and process modes (`--settings`, `--status`) land in Step 1.3.
-fn main() {}
+fn main() {
+    let _console_handles = if std::env::args_os().len() > 1 {
+        attach_cli_console()
+    } else {
+        Vec::new()
+    };
+    if let Err(e) = run() {
+        eprintln!("Sirenuse: {e}");
+        std::process::exit(1);
+    }
+}
+// AttachConsole replaces standard handles, so keep redirected output connected to its pipe.
+fn attach_cli_console() -> Vec<MutexHandle> {
+    use windows::Win32::{
+        Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle},
+        System::{
+            Console::{
+                GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+            },
+            Threading::GetCurrentProcess,
+        },
+    };
+    unsafe {
+        let mut redirected = Vec::new();
+        for kind in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if let Ok(handle) = GetStdHandle(kind) {
+                let mut mode = Default::default();
+                if !handle.is_invalid() && GetConsoleMode(handle, &mut mode).is_err() {
+                    let mut copy = HANDLE::default();
+                    let process = GetCurrentProcess();
+                    if DuplicateHandle(
+                        process,
+                        handle,
+                        process,
+                        &mut copy,
+                        0,
+                        false,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                    .is_ok()
+                    {
+                        redirected.push((kind, MutexHandle(copy)));
+                    }
+                }
+            }
+        }
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        for (kind, handle) in &redirected {
+            let _ = SetStdHandle(*kind, handle.0);
+        }
+        redirected.into_iter().map(|(_, handle)| handle).collect()
+    }
+}
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(arg) = args.first() {
+        let request = match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Sirenuse [--status | --shutdown | --toggle-controls | --settings | --fullscreen]"
+                );
+                return Ok(());
+            }
+            "--settings" => {
+                println!(
+                    "Sirenuse Settings arrives in Milestone 2. Use the tray menu or Alt+I for controls."
+                );
+                return Ok(());
+            }
+            "--fullscreen" => {
+                println!(
+                    "Sirenuse Fullscreen arrives in Milestone 3. Use Alt+I for island controls."
+                );
+                return Ok(());
+            }
+            "--status" => IpcRequest::Status,
+            "--shutdown" => IpcRequest::Shutdown,
+            "--toggle-controls" => IpcRequest::ToggleControls,
+            _ => return Err(format!("Unknown option: {arg}. Use --help.").into()),
+        };
+        match ipc::send_request(request)? {
+            IpcResponse::Status { status } => println!("{}", serde_json::to_string(&status)?),
+            IpcResponse::Error { message } => return Err(message.into()),
+            IpcResponse::Ok => {}
+        }
+        return Ok(());
+    }
+    let mutex = unsafe { CreateMutexW(None, false, w!("Local\\SirenuseDaemonMutex"))? };
+    let _mutex = MutexHandle(mutex);
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        for _ in 0..20 {
+            if ipc::send_request(IpcRequest::ToggleControls).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Err("Running instance is not responding".into());
+    }
+    let restart = daemon()?;
+    drop(_mutex);
+    if restart {
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+    }
+    Ok(())
+}
+struct MutexHandle(HANDLE);
+impl Drop for MutexHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+struct Server {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+type Request = (IpcRequest, mpsc::SyncSender<IpcResponse>);
+impl Server {
+    fn new(tx: mpsc::Sender<Request>) -> io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let endpoint = IpcEndpoint::with_random_token(listener.local_addr()?.port());
+        endpoint.save()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+                        let request = ipc::read_line::<IpcEnvelope>(&mut BufReader::new(
+                            (&mut stream).take(65536),
+                        ));
+                        let response = match request {
+                            Ok(env) if env.token == endpoint.token => {
+                                let (reply, rx) = mpsc::sync_channel(1);
+                                if tx.send((env.request, reply)).is_err() {
+                                    break;
+                                }
+                                rx.recv_timeout(Duration::from_secs(2)).unwrap_or(
+                                    IpcResponse::Error {
+                                        message: "Daemon busy".into(),
+                                    },
+                                )
+                            }
+                            _ => IpcResponse::Error {
+                                message: "Invalid request or token".into(),
+                            },
+                        };
+                        let _ = ipc::write_line(&mut stream, &response);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::park_timeout(Duration::from_millis(20))
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
+        let _ = IpcEndpoint::remove();
+    }
+}
+fn launch(flag: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg(flag).spawn();
+    }
+}
+fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
+    let mut settings = Settings::load(&Settings::default_path());
+    let mut offsets = OffsetStore::load(OffsetStore::default_path());
+    let mut island = Island::new()?;
+    let (media_tx, media_rx) = mpsc::channel();
+    let worker = SmtcWorker::spawn(settings.system.preferred_players.clone(), move |event| {
+        let _ = media_tx.send(event);
+    });
+    let (tray_tx, tray_rx) = mpsc::channel();
+    let tray = Tray::new(settings.behavior.mode, move |a| {
+        let _ = tray_tx.send(a);
+    })?;
+    let _ = tray.set_hotkeys(&settings.behavior.hotkeys);
+    let (ipc_tx, ipc_rx) = mpsc::channel();
+    let server = Server::new(ipc_tx)?;
+    let start = Instant::now();
+    let mut previous = start;
+    let mut last_frame = start;
+    let mut clock = PlaybackClock::new(start);
+    let mut snapshot = PlaybackSnapshot::default();
+    let mut art = None;
+    let mut policy = SmartPolicy::default();
+    let mut toggle = false;
+    let mut changed = false;
+    let mut track_animation_until = start;
+    let mut quit = false;
+    let mut restart = false;
+    let mut monitors = fullscreen::enumerate_monitors();
+    let mut monitor_check = start;
+    let mut applied = settings.clone();
+    let mut motion_time = 0.;
+    let mut last_hover = island.hover();
+    let mut output = PolicyOutput {
+        state: IslandState::Hidden,
+        target_opacity: 0.,
+        click_through: true,
+        next_timer_ms: None,
+    };
+    while !quit && sirenuse_island::pump_messages() {
+        let now = Instant::now();
+        let dt = now.duration_since(previous);
+        previous = now;
+        if snapshot.status == PlaybackStatus::Playing {
+            motion_time += dt.as_secs_f32();
+        }
+        if settings != applied {
+            worker.set_preferred_players(settings.system.preferred_players.clone());
+            let _ = tray.set_hotkeys(&settings.behavior.hotkeys);
+            applied = settings.clone();
+            island.dirty = true;
+        }
+        if now.duration_since(monitor_check) >= Duration::from_secs(1) {
+            monitors = fullscreen::enumerate_monitors();
+            monitor_check = now;
+        }
+        let mon = monitors
+            .iter()
+            .find(|m| Some(&m.name) == settings.behavior.monitor_id.as_ref())
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .ok_or("No display monitor available")?;
+        island.configure(
+            &settings,
+            (
+                mon.bounds.left,
+                mon.bounds.top,
+                mon.bounds.right - mon.bounds.left,
+            ),
+            mon.dpi,
+        )?;
+        for event in media_rx.try_iter() {
+            match event {
+                SmtcEvent::Playback(snap) => {
+                    let next = snap.unwrap_or_default();
+                    changed |= next.track.key() != snapshot.track.key();
+                    if changed {
+                        track_animation_until = now + Duration::from_millis(300);
+                        art = None;
+                    }
+                    if next != snapshot {
+                        island.dirty = true;
+                    }
+                    clock.update(&next, now, smtc::now_unix_ms());
+                    snapshot = next;
+                }
+                SmtcEvent::Artwork { track, bytes } => {
+                    if track.key() == snapshot.track.key() {
+                        art = bytes;
+                        island.dirty = true;
+                    }
+                }
+            }
+        }
+        let mut requests = Vec::new();
+        for action in tray_rx.try_iter() {
+            match action {
+                TrayAction::OpenSettings => launch("--settings"),
+                TrayAction::ToggleFullscreen => launch("--fullscreen"),
+                TrayAction::ToggleControls => toggle = true,
+                TrayAction::ToggleMode => requests.push(IpcRequest::ToggleMode),
+                TrayAction::OffsetMinus => {
+                    requests.push(IpcRequest::AdjustOffset { delta_ms: -100 })
+                }
+                TrayAction::OffsetPlus => requests.push(IpcRequest::AdjustOffset { delta_ms: 100 }),
+                TrayAction::ResetOffset => requests.push(IpcRequest::ResetOffset),
+                TrayAction::Quit => quit = true,
+                TrayAction::Restart => {
+                    restart = true;
+                    quit = true;
+                }
+                TrayAction::RefetchLyrics => {}
+            }
+        }
+        for action in island.actions() {
+            match action {
+                Action::Toggle => toggle = true,
+                Action::Previous => requests.push(IpcRequest::Media {
+                    command: MediaCommand::Previous,
+                }),
+                Action::PlayPause => requests.push(IpcRequest::Media {
+                    command: MediaCommand::PlayPause,
+                }),
+                Action::Next => requests.push(IpcRequest::Media {
+                    command: MediaCommand::Next,
+                }),
+                Action::Seek(f) => requests.push(IpcRequest::Media {
+                    command: MediaCommand::Seek {
+                        position_ms: (snapshot.track.duration_ms as f32 * f) as u64,
+                    },
+                }),
+                Action::Offset(delta_ms) => requests.push(IpcRequest::AdjustOffset { delta_ms }),
+                Action::ResetOffset => requests.push(IpcRequest::ResetOffset),
+                Action::Mode => requests.push(IpcRequest::ToggleMode),
+                Action::Settings => launch("--settings"),
+            }
+        }
+        let mut incoming: Vec<_> = ipc_rx.try_iter().map(|(r, tx)| (r, Some(tx))).collect();
+        incoming.extend(requests.into_iter().map(|r| (r, None)));
+        for (request, reply) in incoming {
+            let mutation = !matches!(request, IpcRequest::Status);
+            let response = match request {
+                IpcRequest::Status => IpcResponse::Status {
+                    status: DaemonStatus {
+                        click_through: output.click_through,
+                        mode: settings.behavior.mode,
+                        fps_cap: settings.appearance.fps_cap,
+                        duration_ms: snapshot.track.duration_ms,
+                        lyrics_status: "not_loaded".into(),
+                        pid: std::process::id(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        track: if snapshot.track.title.is_empty() {
+                            None
+                        } else {
+                            Some(snapshot.track.clone())
+                        },
+                        playback: snapshot.status,
+                        position_ms: clock.position_ms(now),
+                        island: output.state,
+                        lyrics_provider: None,
+                        offset_ms: offsets
+                            .resolve(settings.lyrics.global_offset_ms, &snapshot.track.key()),
+                    },
+                },
+                IpcRequest::Shutdown | IpcRequest::Quit => {
+                    quit = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::ToggleControls => {
+                    toggle = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::ToggleMode => {
+                    settings.behavior.mode = if settings.behavior.mode == BehaviorMode::Classic {
+                        BehaviorMode::InvertedSmart
+                    } else {
+                        BehaviorMode::Classic
+                    };
+                    match settings.save(&Settings::default_path()) {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::ApplySettings { settings: mut s } => {
+                    s.validate();
+                    settings = s;
+                    IpcResponse::Ok
+                }
+                IpcRequest::ReloadSettings => {
+                    settings = Settings::load(&Settings::default_path());
+                    IpcResponse::Ok
+                }
+                IpcRequest::AdjustOffset { delta_ms } => {
+                    let key = snapshot.track.key();
+                    let current = offsets.resolve(settings.lyrics.global_offset_ms, &key);
+                    offsets.set(&key, current as i64 + delta_ms as i64);
+                    match offsets.save() {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::ResetOffset => {
+                    offsets.remove(&snapshot.track.key());
+                    match offsets.save() {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::Media { command } => {
+                    let cmd = match command {
+                        MediaCommand::PlayPause => smtc::MediaCommand::PlayPause,
+                        MediaCommand::Play => smtc::MediaCommand::Play,
+                        MediaCommand::Pause => smtc::MediaCommand::Pause,
+                        MediaCommand::Next => smtc::MediaCommand::Next,
+                        MediaCommand::Previous => smtc::MediaCommand::Previous,
+                        MediaCommand::Seek { position_ms } => {
+                            smtc::MediaCommand::Seek(if snapshot.track.duration_ms > 0 {
+                                position_ms.min(snapshot.track.duration_ms)
+                            } else {
+                                position_ms
+                            })
+                        }
+                    };
+                    worker.command(cmd);
+                    IpcResponse::Ok
+                }
+                IpcRequest::RefetchLyrics => IpcResponse::Error {
+                    message: "Lyrics providers arrive in Milestone 2".into(),
+                },
+            };
+            island.dirty |= mutation;
+            if let Some(tx) = reply {
+                let _ = tx.send(response);
+            }
+            tray.set_mode(settings.behavior.mode);
+        }
+        let mut cursor = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut cursor);
+        }
+        let scale = mon.dpi as f32 / 96.;
+        let pill = sirenuse_island::target(IslandState::LyricsPill, &settings);
+        let drawer = sirenuse_island::target(IslandState::ExpandedDrawer, &settings);
+        let screen = |c: sirenuse_island::Capsule| Rect {
+            left: island.origin.0 + (c.x * scale) as i32,
+            top: island.origin.1,
+            right: island.origin.0 + ((c.x + c.w) * scale) as i32,
+            bottom: island.origin.1 + (c.h * scale) as i32,
+        };
+        output = policy.step(
+            &PolicyInput {
+                now_ms: start.elapsed().as_millis() as u64,
+                status: snapshot.status,
+                cursor: CursorSample {
+                    x: cursor.x,
+                    y: cursor.y,
+                    left_button_down: unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0,
+                },
+                fullscreen: fullscreen::detect_fullscreen(),
+                locks: OverlayLocks {
+                    scrubbing: island.scrubbing(),
+                    menu_open: false,
+                },
+                pill: screen(pill),
+                drawer: screen(drawer),
+                track_changed: changed,
+                toggle,
+            },
+            &settings,
+        );
+        toggle = false;
+        changed = false;
+        let animating = island.update(output, &settings, dt);
+        let hover = island.hover();
+        island.dirty |= hover != last_hover;
+        last_hover = hover;
+        let moving = matches!(
+            output.state,
+            IslandState::LyricsPill | IslandState::SongPeek | IslandState::ExpandedDrawer
+        ) && (now < track_animation_until
+            || snapshot.status == PlaybackStatus::Playing);
+        let frame_interval = Duration::from_secs_f64(1. / settings.appearance.fps_cap as f64);
+        if (island.dirty || moving || animating) && now.duration_since(last_frame) >= frame_interval
+        {
+            if let Err(e) = island.render(
+                &settings,
+                output,
+                &snapshot.track,
+                snapshot.status,
+                island.preview_position(snapshot.track.duration_ms, clock.position_ms(now)),
+                offsets.resolve(settings.lyrics.global_offset_ms, &snapshot.track.key()),
+                None,
+                art.as_deref(),
+                motion_time,
+            ) {
+                eprintln!("Island renderer will recover: {e}");
+            }
+            last_frame = now;
+        }
+        let wait = if moving || animating || island.dirty {
+            frame_interval
+                .saturating_sub(last_frame.elapsed())
+                .as_millis()
+                .max(1)
+                .min(33) as u32
+        } else {
+            50
+        };
+        sirenuse_island::wait(wait);
+    }
+    drop(server);
+    drop(tray);
+    drop(island);
+    drop(worker);
+    Ok(restart)
+}

@@ -1,2 +1,1185 @@
-//! Direct2D + DirectComposition Dynamic Island overlay (Step 1.3).
+//! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
+use sirenuse_core::{
+    model::{PlaybackStatus, Track},
+    settings::{BackdropMode, Settings},
+    smart_policy::{IslandState, PolicyOutput},
+};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            Direct3D::*,
+            Direct3D11::*,
+            DirectComposition::*,
+            DirectWrite::*,
+            Dxgi::{Common::*, *},
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::*,
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{Interface, Result, w},
+};
+use windows_numerics::{Matrix3x2, Vector2};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Capsule {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub radius: f32,
+}
+impl Capsule {
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        if self.w <= 0.0 || self.h <= 0.0 {
+            return false;
+        }
+        let r = self.radius.min(self.w / 2.0).min(self.h / 2.0);
+        let dx = (x - (self.x + self.w / 2.0)).abs() - (self.w / 2.0 - r);
+        let dy = (y - (self.y + self.h / 2.0)).abs() - (self.h / 2.0 - r);
+        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) <= r
+    }
+    fn rounded(self) -> D2D1_ROUNDED_RECT {
+        D2D1_ROUNDED_RECT {
+            rect: rect(self.x, self.y, self.w, self.h),
+            radiusX: self.radius,
+            radiusY: self.radius,
+        }
+    }
+}
+pub fn target(state: IslandState, s: &Settings) -> Capsule {
+    let canvas = s.appearance.pill_width.max(460) as f32 + 32.0;
+    let (w, h, r) = match state {
+        IslandState::Hidden => (0.0, 0.0, 0.0),
+        IslandState::ThinLip => (120.0, 4.0, 2.0),
+        IslandState::ExpandedDrawer => (460.0, 168.0, 24.0),
+        _ => (
+            s.appearance.pill_width as f32,
+            s.appearance.pill_height as f32,
+            s.appearance.pill_radius as f32,
+        ),
+    };
+    Capsule {
+        x: (canvas - w) / 2.0,
+        y: 0.0,
+        w,
+        h,
+        radius: r.min(h / 2.0),
+    }
+}
+/// Frame-rate independent exponential ease, with an exact settled endpoint.
+pub fn ease(current: f32, target: f32, dt: f32) -> f32 {
+    if (current - target).abs() < 0.04 {
+        target
+    } else {
+        current + (target - current) * (1.0 - (-18.0 * dt.min(0.1)).exp())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Action {
+    Toggle,
+    Previous,
+    PlayPause,
+    Next,
+    Seek(f32),
+    Offset(i32),
+    ResetOffset,
+    Mode,
+    Settings,
+}
+#[derive(Default)]
+struct Input {
+    capsule: Capsule,
+    click_through: bool,
+    drawer: bool,
+    scale: f32,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    scrubbing: bool,
+    scrub_fraction: f32,
+    display_changed: bool,
+    actions: VecDeque<Action>,
+}
+const BUTTONS: [(f32, f32, f32, f32, &str); 8] = [
+    (98., 68., 58., 30., "Prev"),
+    (162., 68., 82., 30., "Play"),
+    (250., 68., 58., 30., "Next"),
+    (20., 131., 68., 25., "-100ms"),
+    (153., 131., 68., 25., "+100ms"),
+    (227., 131., 52., 25., "Reset"),
+    (290., 131., 108., 25., "Inverted"),
+    (410., 18., 30., 28., "\u{2699}"),
+];
+fn button(c: Capsule, x: f32, y: f32) -> Option<usize> {
+    BUTTONS
+        .iter()
+        .position(|&(bx, by, w, h, _)| x >= c.x + bx && x < c.x + bx + w && y >= by && y < by + h)
+}
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Input;
+        if p.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let st = &mut *p;
+        let xy = || {
+            (
+                (lp.0 as u16 as i16 as f32) / st.scale,
+                ((lp.0 >> 16) as u16 as i16 as f32) / st.scale,
+            )
+        };
+        match msg {
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: lp.0 as u16 as i16 as i32,
+                    y: (lp.0 >> 16) as u16 as i16 as i32,
+                };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                return LRESULT(
+                    if !st.click_through
+                        && st
+                            .capsule
+                            .contains(pt.x as f32 / st.scale, pt.y as f32 / st.scale)
+                    {
+                        HTCLIENT as isize
+                    } else {
+                        HTTRANSPARENT as isize
+                    },
+                );
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = xy();
+                if !st.drawer {
+                    st.actions.push_back(Action::Toggle)
+                } else if (108.0..128.0).contains(&y)
+                    && x >= st.capsule.x + 20.
+                    && x <= st.capsule.x + 440.
+                {
+                    st.scrubbing = true;
+                    st.scrub_fraction = ((x - st.capsule.x - 20.) / 420.).clamp(0., 1.);
+                    SetCapture(hwnd);
+                } else {
+                    st.pressed = button(st.capsule, x, y);
+                    SetCapture(hwnd);
+                }
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = xy();
+                st.hover = button(st.capsule, x, y);
+                if st.scrubbing {
+                    st.scrub_fraction = ((x - st.capsule.x - 20.) / 420.).clamp(0., 1.);
+                }
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = xy();
+                if st.scrubbing {
+                    st.actions.push_back(Action::Seek(
+                        ((x - st.capsule.x - 20.) / 420.).clamp(0., 1.),
+                    ));
+                    st.scrubbing = false;
+                } else if st.pressed == button(st.capsule, x, y) {
+                    if let Some(i) = st.pressed {
+                        let a = match i {
+                            0 => Action::Previous,
+                            1 => Action::PlayPause,
+                            2 => Action::Next,
+                            3 => Action::Offset(-100),
+                            4 => Action::Offset(100),
+                            5 => Action::ResetOffset,
+                            6 => Action::Mode,
+                            _ => Action::Settings,
+                        };
+                        st.actions.push_back(a);
+                    }
+                }
+                st.pressed = None;
+                let _ = ReleaseCapture();
+            }
+            WM_CAPTURECHANGED => {
+                st.scrubbing = false;
+                st.pressed = None;
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => st.display_changed = true,
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_PAINT => {
+                let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+pub struct Island {
+    hwnd: HWND,
+    input: Box<Input>,
+    gpu: Option<Renderer>,
+    width: u32,
+    height: u32,
+    scale: f32,
+    pub origin: (i32, i32),
+    current: Capsule,
+    opacity: f32,
+    pub dirty: bool,
+}
+impl Island {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let instance = GetModuleHandleW(None)?;
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: instance.into(),
+                lpszClassName: w!("SirenuseIsland"),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_TRANSPARENT,
+                w!("SirenuseIsland"),
+                w!("Sirenuse"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+            let mut input = Box::<Input>::default();
+            input.scale = 1.;
+            input.click_through = true;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *input as *mut Input) as isize);
+            Ok(Self {
+                hwnd,
+                input,
+                gpu: None,
+                width: 0,
+                height: 0,
+                scale: 1.,
+                origin: (0, 0),
+                current: Capsule::default(),
+                opacity: 0.,
+                dirty: true,
+            })
+        }
+    }
+    pub fn configure(&mut self, s: &Settings, bounds: (i32, i32, i32), dpi: u32) -> Result<()> {
+        unsafe {
+            let scale = dpi as f32 / 96.;
+            let width = ((s.appearance.pill_width.max(460) + 32) as f32 * scale).ceil() as u32;
+            let height = (192. * scale).ceil() as u32;
+            let origin = (bounds.0 + (bounds.2 - width as i32) / 2, bounds.1);
+            let geometry_changed = self.width != width
+                || self.height != height
+                || self.scale != scale
+                || self.input.display_changed;
+            if geometry_changed {
+                self.gpu = None;
+                self.width = width;
+                self.height = height;
+                self.scale = scale;
+                self.input.scale = scale;
+                self.input.display_changed = false;
+                self.dirty = true;
+            }
+            if self.origin != origin || geometry_changed {
+                SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    origin.0,
+                    origin.1,
+                    width as i32,
+                    height as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )?;
+                self.origin = origin;
+            }
+            Ok(())
+        }
+    }
+    pub fn scrubbing(&self) -> bool {
+        self.input.scrubbing
+    }
+    pub fn preview_position(&self, duration: u64, position: u64) -> u64 {
+        if self.input.scrubbing {
+            (duration as f32 * self.input.scrub_fraction) as u64
+        } else {
+            position
+        }
+    }
+    pub fn actions(&mut self) -> Vec<Action> {
+        self.input.actions.drain(..).collect()
+    }
+    pub fn hover(&self) -> (Option<usize>, Option<usize>) {
+        (self.input.hover, self.input.pressed)
+    }
+    pub fn update(&mut self, p: PolicyOutput, s: &Settings, dt: Duration) -> bool {
+        unsafe {
+            let t = target(p.state, s);
+            let old = (self.current, self.opacity);
+            self.current = Capsule {
+                x: ease(self.current.x, t.x, dt.as_secs_f32()),
+                y: 0.,
+                w: ease(self.current.w, t.w, dt.as_secs_f32()),
+                h: ease(self.current.h, t.h, dt.as_secs_f32()),
+                radius: ease(self.current.radius, t.radius, dt.as_secs_f32()),
+            };
+            self.opacity = ease(self.opacity, p.target_opacity, dt.as_secs_f32());
+            self.input.capsule = self.current;
+            self.input.drawer = p.state == IslandState::ExpandedDrawer;
+            if self.input.click_through != p.click_through {
+                self.input.click_through = p.click_through;
+                let mut style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
+                if p.click_through {
+                    style |= WS_EX_TRANSPARENT.0
+                } else {
+                    style &= !WS_EX_TRANSPARENT.0
+                }
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
+            }
+            self.dirty |= old != (self.current, self.opacity);
+            self.current != t || self.opacity != p.target_opacity
+        }
+    }
+    pub fn render(
+        &mut self,
+        s: &Settings,
+        p: PolicyOutput,
+        track: &Track,
+        status: PlaybackStatus,
+        pos: u64,
+        offset: i32,
+        lyric: Option<&str>,
+        art: Option<&[u8]>,
+        time: f32,
+    ) -> Result<()> {
+        if self.gpu.is_none() {
+            self.gpu = Some(Renderer::new(
+                self.hwnd,
+                self.width,
+                self.height,
+                self.scale,
+            )?);
+        }
+        let hover = self.hover();
+        let result = self.gpu.as_mut().unwrap().draw(
+            s,
+            p,
+            self.current,
+            self.opacity,
+            track,
+            status,
+            pos,
+            offset,
+            lyric,
+            art,
+            time,
+            hover,
+        );
+        if let Err(e) = result {
+            self.gpu = None;
+            self.dirty = true;
+            return Err(e);
+        }
+        self.dirty = false;
+        Ok(())
+    }
+}
+impl Drop for Island {
+    fn drop(&mut self) {
+        self.gpu = None;
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    }
+}
+fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+fn identity() -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.,
+        M22: 1.,
+        ..Default::default()
+    }
+}
+struct Renderer {
+    context: ID2D1DeviceContext,
+    factory: ID2D1Factory1,
+    write: IDWriteFactory,
+    swap: IDXGISwapChain1,
+    composition: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    effect: IDCompositionEffectGroup,
+    wave: ID2D1Bitmap,
+    art: Option<ID2D1Bitmap>,
+    blur: Option<ID2D1Bitmap>,
+    art_bytes: Vec<u8>,
+    palette: Vec<sirenuse_core::color_wave::Rgb>,
+    formats: RefCell<Vec<(String, u32, u32, IDWriteTextFormat)>>,
+    track_key: sirenuse_core::model::TrackKey,
+    track_entered: Instant,
+}
+impl Renderer {
+    fn new(hwnd: HWND, width: u32, height: u32, scale: f32) -> Result<Self> {
+        unsafe {
+            let mut device = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )?;
+            let dxgi: IDXGIDevice = device.unwrap().cast()?;
+            let adapter = dxgi.GetAdapter()?;
+            let dx_factory: IDXGIFactory2 = adapter.GetParent()?;
+            let swap = dx_factory.CreateSwapChainForComposition(
+                &dxgi,
+                &DXGI_SWAP_CHAIN_DESC1 {
+                    Width: width,
+                    Height: height,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let factory: ID2D1Factory1 =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let context = factory
+                .CreateDevice(&dxgi)?
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let surface: IDXGISurface = swap.GetBuffer(0)?;
+            let target = context.CreateBitmapFromDxgiSurface(
+                &surface,
+                Some(&D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96. * scale,
+                    dpiY: 96. * scale,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    ..Default::default()
+                }),
+            )?;
+            context.SetTarget(&target);
+            context.SetDpi(96. * scale, 96. * scale);
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let ct = composition.CreateTargetForHwnd(hwnd, true)?;
+            let visual = composition.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            ct.SetRoot(&visual)?;
+            let effect = composition.CreateEffectGroup()?;
+            visual.SetEffect(&effect)?;
+            composition.Commit()?;
+            let rt: ID2D1RenderTarget = context.cast()?;
+            let wave = bitmap(&rt, 48, 12, None)?;
+            Ok(Self {
+                context,
+                factory,
+                write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                swap,
+                composition,
+                _target: ct,
+                effect,
+                wave,
+                art: None,
+                blur: None,
+                art_bytes: Vec::new(),
+                palette: sirenuse_core::color_wave::FALLBACK_PALETTE.to_vec(),
+                formats: RefCell::new(Vec::new()),
+                track_key: Default::default(),
+                track_entered: Instant::now(),
+            })
+        }
+    }
+    fn text(&self, text: &str, r: D2D_RECT_F, size: f32, muted: bool, s: &Settings) -> Result<()> {
+        unsafe {
+            let cached = self
+                .formats
+                .borrow()
+                .iter()
+                .find(|(family, weight, bits, _)| {
+                    family == &s.typography.font_family
+                        && *weight == s.typography.font_weight
+                        && *bits == size.to_bits()
+                })
+                .map(|(_, _, _, format)| format.clone());
+            let format = if let Some(format) = cached {
+                format
+            } else {
+                let family: Vec<u16> = s
+                    .typography
+                    .font_family
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
+                let format = self.write.CreateTextFormat(
+                    windows::core::PCWSTR(family.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT(s.typography.font_weight as i32),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-us"),
+                )?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                let ellipsis = self.write.CreateEllipsisTrimmingSign(&format)?;
+                format.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        ..Default::default()
+                    },
+                    &ellipsis,
+                )?;
+                let mut formats = self.formats.borrow_mut();
+                if formats.len() >= 12 {
+                    formats.clear();
+                }
+                formats.push((
+                    s.typography.font_family.clone(),
+                    s.typography.font_weight,
+                    size.to_bits(),
+                    format.clone(),
+                ));
+                format
+            };
+            let brush = self
+                .context
+                .CreateSolidColorBrush(&color(1., 1., 1., if muted { 0.58 } else { 0.96 }), None)?;
+            let utf: Vec<u16> = text.encode_utf16().collect();
+            self.context.DrawText(
+                &utf,
+                &format,
+                &r,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            Ok(())
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        s: &Settings,
+        p: PolicyOutput,
+        c: Capsule,
+        opacity: f32,
+        track: &Track,
+        status: PlaybackStatus,
+        pos: u64,
+        offset: i32,
+        lyric: Option<&str>,
+        art: Option<&[u8]>,
+        time: f32,
+        hover: (Option<usize>, Option<usize>),
+    ) -> Result<()> {
+        unsafe {
+            let rt: ID2D1RenderTarget = self.context.cast()?;
+            if self.track_key != track.key() {
+                self.track_key = track.key();
+                self.track_entered = Instant::now();
+            }
+            let bytes = art.unwrap_or_default();
+            if bytes != self.art_bytes {
+                self.art_bytes = bytes.to_vec();
+                self.palette = sirenuse_core::color_wave::extract_palette(bytes);
+                self.art = None;
+                self.blur = None;
+                if let Ok(img) = image::load_from_memory(bytes) {
+                    let rgba = img
+                        .resize_exact(96, 96, image::imageops::FilterType::Triangle)
+                        .to_rgba8();
+                    let mut bgra = rgba.into_raw();
+                    for p in bgra.chunks_exact_mut(4) {
+                        let a = p[3] as u16;
+                        let r = p[0];
+                        p[0] = (p[2] as u16 * a / 255) as u8;
+                        p[1] = (p[1] as u16 * a / 255) as u8;
+                        p[2] = (r as u16 * a / 255) as u8;
+                    }
+                    self.art = Some(bitmap(&rt, 96, 96, Some(&bgra))?);
+                }
+                if let Some(b) = sirenuse_core::color_wave::blurred_cover(bytes) {
+                    self.blur = Some(bitmap(&rt, 32, 32, Some(&b))?);
+                }
+            }
+            self.effect.SetOpacity2(opacity)?;
+            self.context.BeginDraw();
+            self.context.Clear(Some(&color(0., 0., 0., 0.)));
+            if p.state != IslandState::Hidden && c.w > 0.1 && c.h > 0.1 {
+                let shape = c.rounded();
+                let geometry = self.factory.CreateRoundedRectangleGeometry(&shape)?;
+                let mut layer = D2D1_LAYER_PARAMETERS {
+                    contentBounds: shape.rect,
+                    geometricMask: std::mem::ManuallyDrop::new(Some(geometry.cast()?)),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: identity(),
+                    opacity: 1.,
+                    ..Default::default()
+                };
+                rt.PushLayer(&layer, None);
+                std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+                match s.appearance.backdrop {
+                    BackdropMode::LiquidColorWave => {
+                        let mut pixels = [0u8; 48 * 12 * 4];
+                        sirenuse_core::color_wave::render_wave(
+                            &self.palette,
+                            time,
+                            0.,
+                            &mut pixels,
+                        );
+                        self.wave
+                            .CopyFromMemory(None, pixels.as_ptr().cast(), 48 * 4)?;
+                        rt.DrawBitmap(
+                            &self.wave,
+                            Some(&shape.rect),
+                            1.,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    BackdropMode::SpinningBlur if self.blur.is_some() => {
+                        let center = Vector2 {
+                            X: c.x + c.w / 2.,
+                            Y: c.h / 2.,
+                        };
+                        let angle = time * 0.08;
+                        let (cos, sin) = (angle.cos(), angle.sin());
+                        rt.SetTransform(&Matrix3x2 {
+                            M11: cos,
+                            M12: sin,
+                            M21: -sin,
+                            M22: cos,
+                            M31: center.X - center.X * cos + center.Y * sin,
+                            M32: center.Y - center.X * sin - center.Y * cos,
+                        });
+                        let side = c.w.max(c.h) * 1.5;
+                        rt.DrawBitmap(
+                            self.blur.as_ref().unwrap(),
+                            Some(&rect(
+                                center.X - side / 2.,
+                                center.Y - side / 2.,
+                                side,
+                                side,
+                            )),
+                            1.,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                        rt.SetTransform(&identity());
+                    }
+                    BackdropMode::StaticGradient => {
+                        let stops: Vec<_> =
+                            sirenuse_core::color_wave::gradient_stops(&self.palette)
+                                .iter()
+                                .map(|(position, c)| D2D1_GRADIENT_STOP {
+                                    position: *position,
+                                    color: color(
+                                        c.r as f32 / 255.,
+                                        c.g as f32 / 255.,
+                                        c.b as f32 / 255.,
+                                        1.,
+                                    ),
+                                })
+                                .collect();
+                        let stops = rt.CreateGradientStopCollection(
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        )?;
+                        let b = rt.CreateLinearGradientBrush(
+                            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: Vector2 { X: c.x, Y: 0. },
+                                endPoint: Vector2 {
+                                    X: c.x + c.w,
+                                    Y: c.h,
+                                },
+                            },
+                            None,
+                            &stops,
+                        )?;
+                        rt.FillRectangle(&shape.rect, &b);
+                    }
+                    _ => {
+                        let b = rt.CreateSolidColorBrush(&color(0.102, 0.102, 0.11, 1.), None)?;
+                        rt.FillRectangle(&shape.rect, &b);
+                    }
+                }
+                let scrim = rt.CreateSolidColorBrush(
+                    &color(0.02, 0.02, 0.025, s.appearance.darkening),
+                    None,
+                )?;
+                rt.FillRectangle(&shape.rect, &scrim);
+                rt.PopLayer();
+                let rim = rt.CreateSolidColorBrush(&color(1., 1., 1., 0.14), None)?;
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(c.x + 0.5, 0.5, (c.w - 1.).max(0.), (c.h - 1.).max(0.)),
+                        radiusX: c.radius,
+                        radiusY: c.radius,
+                    },
+                    &rim,
+                    1.,
+                    None,
+                );
+                if p.state == IslandState::ExpandedDrawer && c.h > 140. {
+                    self.cover(&rt, rect(c.x + 22., 18., 56., 56.))?;
+                    self.text(&track.title, rect(c.x + 98., 14., 300., 25.), 18., false, s)?;
+                    self.text(&track.artist, rect(c.x + 98., 38., 285., 20.), 12., true, s)?;
+                    let badge = rt.CreateSolidColorBrush(&color(0.06, 0.06, 0.07, 0.6), None)?;
+                    rt.FillRoundedRectangle(
+                        &Capsule {
+                            x: c.x + 318.,
+                            y: 71.,
+                            w: 120.,
+                            h: 24.,
+                            radius: 7.,
+                        }
+                        .rounded(),
+                        &badge,
+                    );
+                    self.text(
+                        &track.source_app,
+                        rect(c.x + 318., 73., 120., 20.),
+                        10.,
+                        true,
+                        s,
+                    )?;
+                    for (i, &(x, y, w, h, label)) in BUTTONS[..8].iter().enumerate() {
+                        let fill = if hover.1 == Some(i) {
+                            0.12
+                        } else if hover.0 == Some(i) {
+                            0.26
+                        } else {
+                            0.17
+                        };
+                        let brush =
+                            rt.CreateSolidColorBrush(&color(fill, fill, fill + 0.01, 0.85), None)?;
+                        rt.FillRoundedRectangle(
+                            &Capsule {
+                                x: c.x + x,
+                                y,
+                                w,
+                                h,
+                                radius: 8.,
+                            }
+                            .rounded(),
+                            &brush,
+                        );
+                        let label = if i == 1 {
+                            if status == PlaybackStatus::Playing {
+                                "Pause"
+                            } else {
+                                "Play"
+                            }
+                        } else if i == 6 {
+                            if s.behavior.mode == sirenuse_core::settings::BehaviorMode::Classic {
+                                "Classic"
+                            } else {
+                                "Inverted"
+                            }
+                        } else {
+                            label
+                        };
+                        self.text(label, rect(c.x + x + 6., y, w - 8., h), 11., false, s)?;
+                    }
+                    let bar = rect(c.x + 20., 113., 420., 4.);
+                    let brush = rt.CreateSolidColorBrush(&color(1., 1., 1., 0.18), None)?;
+                    rt.FillRectangle(&bar, &brush);
+                    brush.SetColor(&color(1., 1., 1., 0.8));
+                    let f = if track.duration_ms > 0 {
+                        pos as f32 / track.duration_ms as f32
+                    } else {
+                        0.
+                    };
+                    rt.FillRectangle(&rect(bar.left, bar.top, 420. * f.clamp(0., 1.), 4.), &brush);
+                    self.text(
+                        &format!("{} / {}", stamp(pos), stamp(track.duration_ms)),
+                        rect(c.x + 20., 94., 160., 18.),
+                        10.,
+                        true,
+                        s,
+                    )?;
+                    self.text(
+                        &format!("{offset:+}ms"),
+                        rect(c.x + 94., 131., 60., 25.),
+                        11.,
+                        true,
+                        s,
+                    )?;
+                } else if c.h > 22.
+                    && matches!(p.state, IslandState::LyricsPill | IslandState::SongPeek)
+                {
+                    let cover = if s.appearance.show_cover_art {
+                        let z = (s.appearance.cover_art_size as f32).min(c.h - 12.);
+                        self.cover(&rt, rect(c.x + 12., (c.h - z) / 2., z, z))?;
+                        z + 24.
+                    } else {
+                        18.
+                    };
+                    if lyric.is_none() && status == PlaybackStatus::Playing {
+                        let pulse = rt.CreateSolidColorBrush(
+                            &color(1., 1., 1., 0.5 + 0.2 * (time * 2.5).sin()),
+                            None,
+                        )?;
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 {
+                                    X: c.x + c.w - 12.,
+                                    Y: c.h / 2.,
+                                },
+                                radiusX: 2.,
+                                radiusY: 2.,
+                            },
+                            &pulse,
+                        );
+                    }
+                    let slide = 10.
+                        * (1. - (self.track_entered.elapsed().as_secs_f32() / 0.3).min(1.)).powi(3);
+                    let title = lyric.unwrap_or(if track.title.is_empty() {
+                        "Sirenuse"
+                    } else {
+                        &track.title
+                    });
+                    self.text(
+                        title,
+                        rect(
+                            c.x + cover + slide,
+                            4.,
+                            c.w - cover - 18. - slide,
+                            c.h * 0.55,
+                        ),
+                        s.typography.font_size,
+                        false,
+                        s,
+                    )?;
+                    self.text(
+                        &format!(
+                            "{}  {}",
+                            track.artist,
+                            if status == PlaybackStatus::Playing {
+                                "Playing"
+                            } else {
+                                "Paused"
+                            }
+                        ),
+                        rect(
+                            c.x + cover + slide,
+                            c.h * 0.54,
+                            c.w - cover - 18.,
+                            c.h * 0.38,
+                        ),
+                        10.,
+                        true,
+                        s,
+                    )?;
+                }
+            }
+            self.context.EndDraw(None, None)?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.composition.Commit()?;
+            Ok(())
+        }
+    }
+    fn cover(&self, rt: &ID2D1RenderTarget, r: D2D_RECT_F) -> Result<()> {
+        unsafe {
+            let geo = self
+                .factory
+                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: 8.,
+                    radiusY: 8.,
+                })?;
+            let mut params = D2D1_LAYER_PARAMETERS {
+                contentBounds: r,
+                geometricMask: std::mem::ManuallyDrop::new(Some(geo.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: identity(),
+                opacity: 1.,
+                ..Default::default()
+            };
+            rt.PushLayer(&params, None);
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            if let Some(art) = &self.art {
+                rt.DrawBitmap(
+                    art,
+                    Some(&r),
+                    1.,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            } else {
+                let b = rt.CreateSolidColorBrush(&color(0.2, 0.2, 0.22, 1.), None)?;
+                rt.FillRectangle(&r, &b);
+            }
+            rt.PopLayer();
+            Ok(())
+        }
+    }
+}
+fn bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, bytes: Option<&[u8]>) -> Result<ID2D1Bitmap> {
+    unsafe {
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: w,
+                height: h,
+            },
+            bytes.map(|b| b.as_ptr().cast()),
+            w * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.,
+                dpiY: 96.,
+            },
+        )
+    }
+}
+fn stamp(ms: u64) -> String {
+    format!("{}:{:02}", ms / 60000, ms / 1000 % 60)
+}
+pub fn pump_messages() -> bool {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        true
+    }
+}
+pub fn wait(ms: u32) {
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rounded_hit_test_excludes_canvas_and_corners() {
+        let c = Capsule {
+            x: 16.,
+            y: 0.,
+            w: 120.,
+            h: 40.,
+            radius: 20.,
+        };
+        assert!(c.contains(76., 1.));
+        assert!(!c.contains(16., 0.));
+        assert!(!c.contains(2., 20.));
+        assert!(!Capsule::default().contains(0., 0.));
+    }
+    #[test]
+    fn canvas_stays_fixed_for_all_states() {
+        let s = Settings::default();
+        for state in [
+            IslandState::ThinLip,
+            IslandState::LyricsPill,
+            IslandState::SongPeek,
+            IslandState::ExpandedDrawer,
+        ] {
+            let c = target(state, &s);
+            assert!((2. * c.x + c.w - (s.appearance.pill_width.max(460) + 32) as f32).abs() < 0.01);
+            assert!(c.h <= 168.);
+        }
+    }
+    #[test]
+    fn ease_converges_without_overshoot() {
+        let mut v = 0.;
+        for _ in 0..120 {
+            v = ease(v, 168., 1. / 60.);
+            assert!((0.0..=168.0).contains(&v));
+        }
+        assert_eq!(v, 168.);
+    }
+    #[test]
+    fn ease_independent_of_frame_rate() {
+        let a = ease(0., 100., 1. / 30.);
+        let b = ease(ease(0., 100., 1. / 60.), 100., 1. / 60.);
+        assert!((a - b).abs() < 0.001);
+    }
+    #[test]
+    fn native_composition_renders_states_and_hit_tests() {
+        let mut island = Island::new().unwrap();
+        let mut settings = Settings::default();
+        island.configure(&settings, (0, 0, 1920), 96).unwrap();
+        let track = Track {
+            title: "Native composition test".into(),
+            artist: "Sirenuse".into(),
+            duration_ms: 180000,
+            ..Default::default()
+        };
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([100, 60, 160, 255]),
+        ))
+        .write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+        let canvas = (island.width, island.height);
+        for backdrop in [
+            BackdropMode::LiquidColorWave,
+            BackdropMode::SpinningBlur,
+            BackdropMode::StaticGradient,
+            BackdropMode::SolidDark,
+        ] {
+            settings.appearance.backdrop = backdrop;
+            for state in [
+                IslandState::ThinLip,
+                IslandState::LyricsPill,
+                IslandState::SongPeek,
+                IslandState::ExpandedDrawer,
+                IslandState::Hidden,
+            ] {
+                let output = PolicyOutput {
+                    state,
+                    target_opacity: 1.,
+                    click_through: !matches!(
+                        state,
+                        IslandState::ThinLip | IslandState::ExpandedDrawer
+                    ),
+                    next_timer_ms: None,
+                };
+                for _ in 0..100 {
+                    island.update(output, &settings, Duration::from_millis(33));
+                }
+                island
+                    .render(
+                        &settings,
+                        output,
+                        &track,
+                        PlaybackStatus::Playing,
+                        45000,
+                        -100,
+                        None,
+                        Some(encoded.get_ref()),
+                        1.,
+                    )
+                    .unwrap();
+                assert_eq!(canvas, (island.width, island.height));
+                unsafe {
+                    assert_eq!(
+                        SendMessageW(island.hwnd, WM_MOUSEACTIVATE, None, None).0,
+                        MA_NOACTIVATE as isize
+                    );
+                    let x = island.origin.0 + (island.current.x + island.current.w / 2.) as i32;
+                    let y = island.origin.1 + (island.current.h / 2.) as i32;
+                    let point = LPARAM(((y as u32 & 65535) << 16 | x as u32 & 65535) as isize);
+                    assert_eq!(
+                        SendMessageW(island.hwnd, WM_NCHITTEST, None, Some(point)).0,
+                        if output.click_through {
+                            HTTRANSPARENT as isize
+                        } else {
+                            HTCLIENT as isize
+                        }
+                    );
+                    assert_eq!(
+                        GetWindowLongPtrW(island.hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0
+                            != 0,
+                        output.click_through
+                    );
+                }
+            }
+        }
+        let output = PolicyOutput {
+            state: IslandState::ExpandedDrawer,
+            target_opacity: 1.,
+            click_through: false,
+            next_timer_ms: None,
+        };
+        for _ in 0..100 {
+            island.update(output, &settings, Duration::from_millis(33));
+        }
+        let click = |x: f32, y: f32| LPARAM(((y as u32) << 16 | x as u32 & 65535) as isize);
+        for (i, expected) in [
+            Action::Previous,
+            Action::PlayPause,
+            Action::Next,
+            Action::Offset(-100),
+            Action::Offset(100),
+            Action::ResetOffset,
+            Action::Mode,
+            Action::Settings,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (x, y, w, h, _) = BUTTONS[i];
+            let point = click(island.current.x + x + w / 2., y + h / 2.);
+            unsafe {
+                SendMessageW(island.hwnd, WM_LBUTTONDOWN, None, Some(point));
+                SendMessageW(island.hwnd, WM_LBUTTONUP, None, Some(point));
+            }
+            assert_eq!(island.actions(), vec![expected]);
+        }
+        unsafe {
+            SendMessageW(
+                island.hwnd,
+                WM_LBUTTONDOWN,
+                None,
+                Some(click(island.current.x + 230., 115.)),
+            );
+            assert!(island.scrubbing());
+            assert_eq!(island.preview_position(180000, 0), 90000);
+            SendMessageW(
+                island.hwnd,
+                WM_LBUTTONUP,
+                None,
+                Some(click(island.current.x + 440., 115.)),
+            );
+        }
+        assert!(!island.scrubbing());
+        assert_eq!(island.actions(), vec![Action::Seek(1.)]);
+    }
+}

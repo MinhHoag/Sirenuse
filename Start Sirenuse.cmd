@@ -20,6 +20,7 @@ shift
 goto parse
 
 :build
+if exist "target\%PROFILE%\sirenuse.exe" goto launch
 set "CARGOFLAG="
 if "%PROFILE%"=="release" set "CARGOFLAG=--release"
 where cargo >nul 2>&1
@@ -37,5 +38,12 @@ if errorlevel 1 (
 )
 
 :launch
+if not "%APPARGS%"=="" (
+    "%~dp0target\%PROFILE%\sirenuse.exe"%APPARGS%
+    goto cli_done
+)
 start "" "%~dp0target\%PROFILE%\sirenuse.exe"%APPARGS%
 exit /b 0
+
+:cli_done
+exit /b %errorlevel%
