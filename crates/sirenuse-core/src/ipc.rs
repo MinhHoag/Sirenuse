@@ -28,6 +28,16 @@ pub enum MediaCommand {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Status,
+    GetState,
+    PatchSettings {
+        patch: serde_json::Value,
+    },
+    ResetSettings,
+    RestartDaemon,
+    ImportLocalLyrics {
+        path: PathBuf,
+    },
+    ClearTrackOffsets,
     Media {
         command: MediaCommand,
     },
@@ -59,12 +69,48 @@ pub struct IpcEnvelope {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
     Ok,
-    Status { status: DaemonStatus },
-    Error { message: String },
+    Status {
+        status: DaemonStatus,
+    },
+    State {
+        status: DaemonStatus,
+        settings: Settings,
+        installed_fonts: Vec<String>,
+        monitors: Vec<MonitorInfo>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub id: isize,
+    pub name: String,
+    pub bounds: crate::smart_policy::Rect,
+    pub work_area: crate::smart_policy::Rect,
+    pub dpi: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyStatus {
+    pub toggle_controls: bool,
+    pub toggle_fullscreen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    #[serde(default)]
+    pub lyrics_source: Option<String>,
+    #[serde(default)]
+    pub lyrics_sync: String,
+    #[serde(default)]
+    pub lyrics_line_count: usize,
+    #[serde(default)]
+    pub active_line_text: Option<String>,
+    #[serde(default)]
+    pub hotkey_status: HotkeyStatus,
     pub click_through: bool,
     pub mode: crate::settings::BehaviorMode,
     pub fps_cap: u32,
@@ -159,7 +205,10 @@ pub fn write_line<T: Serialize>(w: &mut impl Write, value: &T) -> io::Result<()>
 }
 
 /// Reads a bounded request, observing shutdown between short socket waits.
-pub fn read_request<T: DeserializeOwned>(stream: &mut TcpStream, stop: &std::sync::atomic::AtomicBool) -> io::Result<T> {
+pub fn read_request<T: DeserializeOwned>(
+    stream: &mut TcpStream,
+    stop: &std::sync::atomic::AtomicBool,
+) -> io::Result<T> {
     stream.set_read_timeout(Some(Duration::from_millis(50)))?;
     let deadline = Instant::now() + Duration::from_millis(1000);
     let mut bytes = Vec::new();
@@ -174,13 +223,25 @@ pub fn read_request<T: DeserializeOwned>(stream: &mut TcpStream, stop: &std::syn
         match stream.read(&mut chunk) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
-                if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 let end = chunk[..n].iter().position(|&b| b == b'\n');
                 bytes.extend_from_slice(&chunk[..end.unwrap_or(n)]);
-                if bytes.len() >= 65536 { return Err(io::ErrorKind::InvalidData.into()); }
-                if end.is_some() { return Ok(serde_json::from_slice(&bytes)?); }
+                if bytes.len() >= 65536 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if end.is_some() {
+                    return Ok(serde_json::from_slice(&bytes)?);
+                }
             }
-            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) => {}
             Err(e) => return Err(e),
         }
     }
@@ -202,6 +263,11 @@ mod tests {
 
     fn status() -> DaemonStatus {
         DaemonStatus {
+            lyrics_source: None,
+            lyrics_sync: "none".into(),
+            lyrics_line_count: 0,
+            active_line_text: None,
+            hotkey_status: HotkeyStatus::default(),
             click_through: true,
             mode: crate::settings::BehaviorMode::InvertedSmart,
             fps_cap: 30,
@@ -247,6 +313,19 @@ mod tests {
             assert_eq!(buf.iter().filter(|&&b| b == b'\n').count(), 1);
             assert_eq!(read_line::<IpcEnvelope>(&mut buf.as_slice()).unwrap(), env);
         }
+    }
+
+    #[test]
+    fn state_commands_roundtrip_and_status_accepts_old_fields() {
+        for request in [IpcRequest::GetState, IpcRequest::ClearTrackOffsets, IpcRequest::RefetchLyrics, IpcRequest::ResetSettings, IpcRequest::RestartDaemon, IpcRequest::ImportLocalLyrics { path: PathBuf::from("lyrics.lrc") }, IpcRequest::PatchSettings { patch: serde_json::json!({"typography":{"estimate_words":false}}) }] {
+            let json = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<IpcRequest>(&json).unwrap(), request);
+        }
+        let mut value = serde_json::to_value(status()).unwrap();
+        for field in ["lyrics_source", "lyrics_sync", "lyrics_line_count", "active_line_text", "hotkey_status"] { value.as_object_mut().unwrap().remove(field); }
+        let old: DaemonStatus = serde_json::from_value(value).unwrap();
+        assert_eq!(old.lyrics_line_count, 0);
+        assert_eq!(old.hotkey_status, HotkeyStatus::default());
     }
 
     #[test]
@@ -322,12 +401,16 @@ mod tests {
             let flag = stop.clone();
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                read_request::<IpcEnvelope>(&mut stream, &flag).unwrap_err().kind()
+                read_request::<IpcEnvelope>(&mut stream, &flag)
+                    .unwrap_err()
+                    .kind()
             });
             let mut client = TcpStream::connect(address).unwrap();
             let writer = std::thread::spawn(move || {
                 for _ in 0..30 {
-                    if client.write_all(b"x").is_err() { break; }
+                    if client.write_all(b"x").is_err() {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(60));
                 }
             });
@@ -336,7 +419,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(120));
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            assert_eq!(server.join().unwrap(), if shutdown { io::ErrorKind::Interrupted } else { io::ErrorKind::TimedOut });
+            assert_eq!(
+                server.join().unwrap(),
+                if shutdown {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::TimedOut
+                }
+            );
             assert!(start.elapsed() < Duration::from_millis(if shutdown { 500 } else { 1400 }));
             writer.join().unwrap();
         }

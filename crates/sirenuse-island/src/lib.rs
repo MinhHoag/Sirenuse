@@ -1,7 +1,9 @@
 //! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
+pub mod lyrics;
+mod render_lyrics;
 use sirenuse_core::{
-    model::{PlaybackStatus, Track},
-    settings::{BackdropMode, Settings},
+    model::{Line, Lyrics, PlaybackStatus, Track},
+    settings::{BackdropMode, Settings, TextAlign, TextColorMode, WordAnimation},
     smart_policy::{IslandState, PolicyOutput},
 };
 use std::{
@@ -13,13 +15,13 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{
-            Gdi::{CreateRoundRectRgn, SetWindowRgn, DeleteObject},
             Direct2D::{Common::*, *},
             Direct3D::*,
             Direct3D11::*,
             DirectComposition::*,
             DirectWrite::*,
             Dxgi::{Common::*, *},
+            Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -72,7 +74,11 @@ pub fn target(state: IslandState, s: &Settings) -> Capsule {
     };
     Capsule {
         x: (canvas - w) / 2.0,
-        y: if matches!(state, IslandState::Hidden | IslandState::ThinLip) { 0. } else { 6. },
+        y: if matches!(state, IslandState::Hidden | IslandState::ThinLip) {
+            0.
+        } else {
+            6.
+        },
         w,
         h,
         radius: r.min(h / 2.0),
@@ -97,6 +103,7 @@ pub enum Action {
     ResetOffset,
     Mode,
     Settings,
+    RefetchLyrics,
 }
 #[derive(Default)]
 struct Input {
@@ -112,7 +119,7 @@ struct Input {
     frame_dirty: bool,
     actions: VecDeque<Action>,
 }
-const BUTTONS: [(f32, f32, f32, f32, &str); 8] = [
+const BUTTONS: [(f32, f32, f32, f32, &str); 9] = [
     (98., 68., 58., 30., "Prev"),
     (162., 68., 82., 30., "Play"),
     (250., 68., 58., 30., "Next"),
@@ -121,6 +128,7 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 8] = [
     (227., 131., 52., 25., "Reset"),
     (290., 131., 108., 25., "Inverted"),
     (410., 18., 30., 28., "\u{2699}"),
+    (20., 78., 58., 22., "Refetch"),
 ];
 fn button(c: Capsule, x: f32, y: f32) -> Option<usize> {
     BUTTONS
@@ -201,7 +209,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             4 => Action::Offset(100),
                             5 => Action::ResetOffset,
                             6 => Action::Mode,
-                            _ => Action::Settings,
+                            7 => Action::Settings,
+                            _ => Action::RefetchLyrics,
                         };
                         st.actions.push_back(a);
                     }
@@ -240,6 +249,10 @@ pub struct Island {
     opacity: f32,
     pub dirty: bool,
     hidden: bool,
+    lyrics: Option<Lyrics>,
+    raw_lyrics: Option<Lyrics>,
+    lyrics_typography: sirenuse_core::settings::TypographySettings,
+    lyrics_status: String,
 }
 impl Island {
     pub fn new() -> Result<Self> {
@@ -288,6 +301,10 @@ impl Island {
                 opacity: 0.,
                 dirty: true,
                 hidden: true,
+                lyrics: None,
+                raw_lyrics: None,
+                lyrics_typography: Settings::default().typography,
+                lyrics_status: "idle".into(),
             })
         }
     }
@@ -353,7 +370,11 @@ impl Island {
                 radius: ease(self.current.radius, t.radius, dt.as_secs_f32()),
             };
             self.opacity = ease(self.opacity, p.target_opacity, dt.as_secs_f32());
-            self.input.capsule = if p.state == IslandState::ThinLip { t } else { self.current };
+            self.input.capsule = if p.state == IslandState::ThinLip {
+                t
+            } else {
+                self.current
+            };
             self.input.drawer = p.state == IslandState::ExpandedDrawer;
             if self.input.click_through != p.click_through {
                 self.dirty = true;
@@ -365,7 +386,9 @@ impl Island {
                     style &= !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0)
                 }
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
-                if p.click_through { let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA); }
+                if p.click_through {
+                    let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
+                }
             }
             let hidden = p.state == IslandState::Hidden;
             if hidden != self.hidden {
@@ -378,15 +401,34 @@ impl Island {
                 } else {
                     let c = self.input.capsule;
                     let z = self.scale;
-                    let region = CreateRoundRectRgn((c.x*z).round() as i32, (c.y*z).round() as i32,
-                        ((c.x+c.w)*z).round() as i32 + 1, ((c.y+c.h)*z).round() as i32 + 1,
-                        (2.*c.radius*z).round() as i32, (2.*c.radius*z).round() as i32);
-                    if SetWindowRgn(self.hwnd, Some(region), true) == 0 { let _ = DeleteObject(region.into()); }
+                    let region = CreateRoundRectRgn(
+                        (c.x * z).round() as i32,
+                        (c.y * z).round() as i32,
+                        ((c.x + c.w) * z).round() as i32 + 1,
+                        ((c.y + c.h) * z).round() as i32 + 1,
+                        (2. * c.radius * z).round() as i32,
+                        (2. * c.radius * z).round() as i32,
+                    );
+                    if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
+                        let _ = DeleteObject(region.into());
+                    }
                 }
             }
             self.dirty |= old != (self.current, self.opacity) || self.input.frame_dirty;
             self.input.frame_dirty = false;
             self.current != t || self.opacity != p.target_opacity
+        }
+    }
+    pub fn set_lyrics(&mut self, lyrics: Option<&Lyrics>, status: &str, settings: &Settings) {
+        if self.raw_lyrics.as_ref() != lyrics || self.lyrics_typography != settings.typography {
+            self.raw_lyrics = lyrics.cloned();
+            self.lyrics = lyrics.map(|l| lyrics::prepared(l, settings));
+            self.lyrics_typography = settings.typography.clone();
+            self.dirty = true;
+        }
+        if self.lyrics_status != status {
+            self.lyrics_status = status.into();
+            self.dirty = true;
         }
     }
     pub fn render(
@@ -423,6 +465,8 @@ impl Island {
             art,
             time,
             hover,
+            self.lyrics.as_ref(),
+            &self.lyrics_status,
         );
         if let Err(e) = result {
             self.gpu = None;
@@ -476,6 +520,12 @@ struct Renderer {
     formats: RefCell<Vec<(String, u32, u32, IDWriteTextFormat)>>,
     track_key: sirenuse_core::model::TrackKey,
     track_entered: Instant,
+    active_line: Option<usize>,
+    previous_line: Option<Line>,
+    line_entered: Instant,
+    pan: f32,
+    lyric_frame: Instant,
+    layouts: RefCell<Vec<(String, u32, u32, String, IDWriteTextLayout, f32)>>,
 }
 impl Renderer {
     fn new(hwnd: HWND, width: u32, height: u32, scale: f32) -> Result<Self> {
@@ -561,13 +611,27 @@ impl Renderer {
                 formats: RefCell::new(Vec::new()),
                 track_key: Default::default(),
                 track_entered: Instant::now(),
+                active_line: None,
+                previous_line: None,
+                line_entered: Instant::now() - Duration::from_secs(1),
+                pan: 0.,
+                lyric_frame: Instant::now(),
+                layouts: RefCell::new(Vec::new()),
             })
         }
     }
     fn text(&self, text: &str, r: D2D_RECT_F, size: f32, muted: bool, s: &Settings) -> Result<()> {
         self.text_aligned(text, r, size, muted, s, false)
     }
-    fn text_aligned(&self, text: &str, r: D2D_RECT_F, size: f32, muted: bool, s: &Settings, centered: bool) -> Result<()> {
+    fn text_aligned(
+        &self,
+        text: &str,
+        r: D2D_RECT_F,
+        size: f32,
+        muted: bool,
+        s: &Settings,
+        centered: bool,
+    ) -> Result<()> {
         unsafe {
             let cached = self
                 .formats
@@ -619,7 +683,11 @@ impl Renderer {
                 ));
                 format
             };
-            format.SetTextAlignment(if centered { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
+            format.SetTextAlignment(if centered {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            })?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             let brush = self
                 .context
@@ -651,15 +719,23 @@ impl Renderer {
         art: Option<&[u8]>,
         time: f32,
         hover: (Option<usize>, Option<usize>),
+        lyrics: Option<&Lyrics>,
+        lyrics_status: &str,
     ) -> Result<()> {
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
-            let translate = Matrix3x2 { M32: c.y, ..identity() };
+            let translate = Matrix3x2 {
+                M32: c.y,
+                ..identity()
+            };
             let c = Capsule { y: 0., ..c };
             rt.SetTransform(&translate);
             if self.track_key != track.key() {
                 self.track_key = track.key();
                 self.track_entered = Instant::now();
+                self.active_line = None;
+                self.previous_line = None;
+                self.pan = 0.;
             }
             let bytes = art.unwrap_or_default();
             if bytes != self.art_bytes {
@@ -820,14 +896,31 @@ impl Renderer {
                         .rounded(),
                         &badge,
                     );
-                    self.text(
+                    self.text_aligned(
                         &friendly_source(&track.source_app),
-                        rect(c.x + 318., 73., 120., 20.),
+                        rect(c.x + 326., 73., 104., 20.),
                         10.,
                         true,
                         s,
+                        true,
                     )?;
-                    for (i, &(x, y, w, h, label)) in BUTTONS[..8].iter().enumerate() {
+                    let label = lyrics
+                        .map(|l| {
+                            format!(
+                                "{} \u{00b7} {:?}",
+                                l.source.as_ref().map_or("Lyrics", |s| s.provider.as_str()),
+                                l.sync
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            if lyrics_status == "searching" {
+                                "Searching...".into()
+                            } else {
+                                "No lyrics".into()
+                            }
+                        });
+                    self.text(&label, rect(c.x + 180., 100., 255., 12.), 9., true, s)?;
+                    for (i, &(x, y, w, h, label)) in BUTTONS.iter().enumerate() {
                         let fill = if hover.1 == Some(i) {
                             0.12
                         } else if hover.0 == Some(i) {
@@ -875,10 +968,20 @@ impl Renderer {
                         0.
                     };
                     rt.FillRectangle(&rect(bar.left, bar.top, 420. * f.clamp(0., 1.), 4.), &brush);
-                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bar.left + 420. * f.clamp(0., 1.), Y: bar.top + 2. }, radiusX: 4., radiusY: 4. }, &brush);
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 {
+                                X: bar.left + 420. * f.clamp(0., 1.),
+                                Y: bar.top + 2.,
+                            },
+                            radiusX: 4.,
+                            radiusY: 4.,
+                        },
+                        &brush,
+                    );
                     self.text(
                         &format!("{} / {}", stamp(pos), stamp(track.duration_ms)),
-                        rect(c.x + 20., 94., 160., 18.),
+                        rect(c.x + 20., 100., 160., 12.),
                         10.,
                         true,
                         s,
@@ -917,45 +1020,62 @@ impl Renderer {
                             &pulse,
                         );
                     }
-                    let slide = 10.
-                        * (1. - (self.track_entered.elapsed().as_secs_f32() / 0.3).min(1.)).powi(3);
-                    let title = lyric.unwrap_or(if track.title.is_empty() {
-                        "Sirenuse"
+                    let effective = pos
+                        .saturating_add_signed(offset as i64 + sirenuse_core::clock::MINI_LEAD_MS);
+                    let has_lyrics = if let Some(lyrics) = lyrics {
+                        self.draw_lyrics(
+                            lyrics,
+                            effective,
+                            rect(c.x + cover, 5., c.w - cover - 18., c.h - 10.),
+                            s,
+                            time,
+                            status == PlaybackStatus::Playing,
+                        )?
                     } else {
-                        &track.title
-                    });
-                    self.text(
-                        title,
-                        rect(
-                            c.x + cover + slide,
-                            4.,
-                            c.w - cover - 18. - slide,
-                            c.h * 0.55,
-                        ),
-                        s.typography.font_size,
-                        false,
-                        s,
-                    )?;
-                    self.text(
-                        &format!(
-                            "{} \u{00B7} {}",
-                            track.artist,
-                            if status == PlaybackStatus::Playing {
-                                "Playing"
-                            } else {
-                                "Paused"
-                            }
-                        ),
-                        rect(
-                            c.x + cover + slide,
-                            c.h * 0.54,
-                            c.w - cover - 18.,
-                            c.h * 0.38,
-                        ),
-                        10.,
-                        true,
-                        s,
-                    )?;
+                        false
+                    };
+                    if !has_lyrics {
+                        let slide = 10.
+                            * (1. - (self.track_entered.elapsed().as_secs_f32() / 0.3).min(1.))
+                                .powi(3);
+                        let title = lyric.unwrap_or(if track.title.is_empty() {
+                            "Sirenuse"
+                        } else {
+                            &track.title
+                        });
+                        self.text(
+                            title,
+                            rect(
+                                c.x + cover + slide,
+                                4.,
+                                c.w - cover - 18. - slide,
+                                c.h * 0.55,
+                            ),
+                            s.typography.font_size,
+                            false,
+                            s,
+                        )?;
+                        self.text(
+                            &format!(
+                                "{} \u{00B7} {}",
+                                track.artist,
+                                if status == PlaybackStatus::Playing {
+                                    "Playing"
+                                } else {
+                                    "Paused"
+                                }
+                            ),
+                            rect(
+                                c.x + cover + slide,
+                                c.h * 0.54,
+                                c.w - cover - 18.,
+                                c.h * 0.38,
+                            ),
+                            10.,
+                            true,
+                            s,
+                        )?;
+                    }
                 }
             }
             self.context.EndDraw(None, None)?;
@@ -1022,14 +1142,36 @@ fn bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, bytes: Option<&[u8]>) -> Resul
 }
 fn friendly_source(app: &str) -> String {
     let lower = app.to_lowercase();
-    for (key, name) in [("spotify", "Spotify"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("applemusic", "Apple Music"), ("youtubemusic", "YouTube Music")] {
-        if lower.contains(key) { return name.into(); }
+    for (key, name) in [
+        ("spotify", "Spotify"),
+        ("msedge", "Edge"),
+        ("chrome", "Chrome"),
+        ("firefox", "Firefox"),
+        ("applemusic", "Apple Music"),
+        ("youtubemusic", "YouTube Music"),
+    ] {
+        if lower.contains(key) {
+            return name.into();
+        }
     }
-    app.split('!').next().unwrap_or(app).split('_').next().unwrap_or(app)
-        .rsplit(['\\', '/']).next().unwrap_or(app).trim_end_matches(".exe").to_string()
+    app.split('!')
+        .next()
+        .unwrap_or(app)
+        .split('_')
+        .next()
+        .unwrap_or(app)
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(app)
+        .trim_end_matches(".exe")
+        .to_string()
 }
 fn format_offset(offset: i32) -> String {
-    if offset == 0 { "0ms".into() } else { format!("{offset:+}ms") }
+    if offset == 0 {
+        "0ms".into()
+    } else {
+        format!("{offset:+}ms")
+    }
 }
 fn stamp(ms: u64) -> String {
     format!("{}:{:02}", ms / 60000, ms / 1000 % 60)
@@ -1057,7 +1199,16 @@ mod tests {
     use super::*;
     #[test]
     fn friendly_sources_and_offsets() {
-        for (raw, expected) in [("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"), ("spotify.exe", "Spotify"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("applemusic", "Apple Music"), ("youtubemusic", "YouTube Music"), ("Player_hash!App", "Player")] {
+        for (raw, expected) in [
+            ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"),
+            ("spotify.exe", "Spotify"),
+            ("msedge", "Edge"),
+            ("chrome", "Chrome"),
+            ("firefox", "Firefox"),
+            ("applemusic", "Apple Music"),
+            ("youtubemusic", "YouTube Music"),
+            ("Player_hash!App", "Player"),
+        ] {
             assert_eq!(friendly_source(raw), expected);
         }
         assert_eq!(format_offset(0), "0ms");
@@ -1110,14 +1261,29 @@ mod tests {
     // A separate test process owns the backing window, so same-thread hit testing cannot mask failures.
     #[test]
     fn input_backing_process() {
-        let Some(path) = std::env::var_os("SIRENUSE_INPUT_CHILD") else { return };
+        let Some(path) = std::env::var_os("SIRENUSE_INPUT_CHILD") else {
+            return;
+        };
         unsafe {
-            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("STATIC"), w!("Sirenuse input test"), WS_POPUP | WS_VISIBLE | WINDOW_STYLE(6),
-                300, 300, 600, 240, None, None, None, None).unwrap();
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Sirenuse input test"),
+                WS_POPUP | WS_VISIBLE | WINDOW_STYLE(6),
+                300,
+                300,
+                600,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             std::fs::write(&path, (hwnd.0 as usize).to_string()).unwrap();
             let start = Instant::now();
-            while std::path::Path::new(&path).exists() && start.elapsed() < Duration::from_secs(15) {
+            while std::path::Path::new(&path).exists() && start.elapsed() < Duration::from_secs(15)
+            {
                 pump_messages();
                 wait(20);
             }
@@ -1127,7 +1293,10 @@ mod tests {
 
     #[test]
     fn cross_process_input_regions_and_visible_composition() {
-        struct Child { process: std::process::Child, path: std::path::PathBuf }
+        struct Child {
+            process: std::process::Child,
+            path: std::path::PathBuf,
+        }
         impl Drop for Child {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.path);
@@ -1138,14 +1307,22 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sirenuse-input-{}.txt", std::process::id()));
         let process = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "tests::input_backing_process", "--nocapture"])
-            .env("SIRENUSE_INPUT_CHILD", &path).stdout(std::process::Stdio::null()).spawn().unwrap();
+            .env("SIRENUSE_INPUT_CHILD", &path)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let child = Child { process, path };
         let start = Instant::now();
         let backing = loop {
             if let Ok(value) = std::fs::read_to_string(&child.path) {
-                if let Ok(value) = value.parse::<usize>() { break HWND(value as *mut _); }
+                if let Ok(value) = value.parse::<usize>() {
+                    break HWND(value as *mut _);
+                }
             }
-            assert!(start.elapsed() < Duration::from_secs(3), "backing process did not start");
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "backing process did not start"
+            );
             std::thread::sleep(Duration::from_millis(10));
         };
         let mut island = Island::new().unwrap();
@@ -1163,18 +1340,53 @@ mod tests {
         };
         let baseline = pixel(600, 326);
         let margin = pixel(355, 480);
-        for state in [IslandState::Hidden, IslandState::LyricsPill, IslandState::SongPeek, IslandState::ExpandedDrawer, IslandState::ThinLip] {
-            let output = PolicyOutput { state, target_opacity: 1., click_through: !matches!(state, IslandState::ExpandedDrawer | IslandState::ThinLip), next_timer_ms: None };
-            for _ in 0..100 { island.update(output, &settings, Duration::from_millis(33)); }
-            island.render(&settings, output, &Track { title: "Composition".into(), artist: "Test".into(), ..Default::default() }, PlaybackStatus::Paused, 0, 0, None, None, 0.).unwrap();
+        for state in [
+            IslandState::Hidden,
+            IslandState::LyricsPill,
+            IslandState::SongPeek,
+            IslandState::ExpandedDrawer,
+            IslandState::ThinLip,
+        ] {
+            let output = PolicyOutput {
+                state,
+                target_opacity: 1.,
+                click_through: !matches!(state, IslandState::ExpandedDrawer | IslandState::ThinLip),
+                next_timer_ms: None,
+            };
+            for _ in 0..100 {
+                island.update(output, &settings, Duration::from_millis(33));
+            }
+            island
+                .render(
+                    &settings,
+                    output,
+                    &Track {
+                        title: "Composition".into(),
+                        artist: "Test".into(),
+                        ..Default::default()
+                    },
+                    PlaybackStatus::Paused,
+                    0,
+                    0,
+                    None,
+                    None,
+                    0.,
+                )
+                .unwrap();
             pump_messages();
-            unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+            unsafe {
+                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            }
             std::thread::sleep(Duration::from_millis(60));
             match state {
                 IslandState::Hidden => assert_eq!(hit(600, 326), backing),
                 IslandState::LyricsPill | IslandState::SongPeek => {
                     assert_eq!(hit(600, 326), backing, "pill must pass cross-process input");
-                    assert_ne!(pixel(600, 326), baseline, "DirectComposition pill must remain visible");
+                    assert_ne!(
+                        pixel(600, 326),
+                        baseline,
+                        "DirectComposition pill must remain visible"
+                    );
                 }
                 IslandState::ExpandedDrawer => {
                     assert_eq!(hit(600, 350), island.hwnd);
@@ -1186,7 +1398,11 @@ mod tests {
                     assert_eq!(hit(600, 320), backing);
                 }
             }
-            assert_eq!(pixel(355, 480), margin, "transparent canvas must not show a black box");
+            assert_eq!(
+                pixel(355, 480),
+                margin,
+                "transparent canvas must not show a black box"
+            );
             if let Ok(directory) = std::env::var("SIRENUSE_CAPTURE") {
                 if matches!(state, IslandState::LyricsPill | IslandState::ExpandedDrawer) {
                     let image = unsafe {
@@ -1195,7 +1411,18 @@ mod tests {
                         let memory = CreateCompatibleDC(Some(dc));
                         let bitmap = CreateCompatibleBitmap(dc, 600, 240);
                         let old = SelectObject(memory, bitmap.into());
-                        BitBlt(memory, 0, 0, 600, 240, Some(dc), 300, 300, SRCCOPY | CAPTUREBLT).unwrap();
+                        BitBlt(
+                            memory,
+                            0,
+                            0,
+                            600,
+                            240,
+                            Some(dc),
+                            300,
+                            300,
+                            SRCCOPY | CAPTUREBLT,
+                        )
+                        .unwrap();
                         SelectObject(memory, old);
                         let mut info = BITMAPINFO::default();
                         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -1203,18 +1430,38 @@ mod tests {
                         info.bmiHeader.biHeight = -240;
                         info.bmiHeader.biPlanes = 1;
                         info.bmiHeader.biBitCount = 32;
-                        let mut bytes = vec![0u8; 600*240*4];
-                        assert_ne!(GetDIBits(memory, bitmap, 0, 240, Some(bytes.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS), 0);
+                        let mut bytes = vec![0u8; 600 * 240 * 4];
+                        assert_ne!(
+                            GetDIBits(
+                                memory,
+                                bitmap,
+                                0,
+                                240,
+                                Some(bytes.as_mut_ptr().cast()),
+                                &mut info,
+                                DIB_RGB_COLORS
+                            ),
+                            0
+                        );
                         let _ = DeleteObject(bitmap.into());
                         let _ = DeleteDC(memory);
                         ReleaseDC(None, dc);
-                        for pixel in bytes.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; }
+                        for pixel in bytes.chunks_exact_mut(4) {
+                            pixel.swap(0, 2);
+                            pixel[3] = 255;
+                        }
                         image::RgbaImage::from_raw(600, 240, bytes).unwrap()
                     };
-                    image.save(std::path::Path::new(&directory).join(format!("fix-{state:?}.png"))).unwrap();
+                    image
+                        .save(std::path::Path::new(&directory).join(format!("fix-{state:?}.png")))
+                        .unwrap();
                 }
             }
-            assert_eq!(unsafe { GetForegroundWindow() }, foreground, "test must not steal focus");
+            assert_eq!(
+                unsafe { GetForegroundWindow() },
+                foreground,
+                "test must not steal focus"
+            );
         }
     }
 
@@ -1302,6 +1549,54 @@ mod tests {
                 }
             }
         }
+        let mut native_lyrics = sirenuse_core::lrc::parse_lrc(
+            "[00:04]<00:04>Hello <00:05>\u{4e16}\u{754c} <00:06>Ti\u{1ebf}ng Vi\u{1ec7}t \u{1f642} <00:08>a very long lyric phrase that should move comfortably across the viewport<00:12>\n[00:14]Next line",
+            20000,
+        );
+        native_lyrics
+            .lines
+            .iter_mut()
+            .for_each(|line| line.romanized = Some("Secondary lyric line".into()));
+        let lyric_output = PolicyOutput {
+            state: IslandState::LyricsPill,
+            target_opacity: 1.,
+            click_through: true,
+            next_timer_ms: None,
+        };
+        for style in [
+            WordAnimation::Fill,
+            WordAnimation::Glow,
+            WordAnimation::Pop,
+            WordAnimation::Rise,
+            WordAnimation::Karaoke,
+            WordAnimation::Focus,
+            WordAnimation::Bounce,
+            WordAnimation::Wave,
+            WordAnimation::Typewriter,
+        ] {
+            settings.typography.word_animation = style;
+            settings.typography.second_line = sirenuse_core::settings::SecondLineMode::Romanization;
+            settings.typography.text_color = TextColorMode::AlbumGradient;
+            island.set_lyrics(Some(&native_lyrics), "loaded", &settings);
+            for _ in 0..100 {
+                island.update(lyric_output, &settings, Duration::from_millis(33));
+            }
+            for pos in [0, 4500, 5500, 7500, 10000, 14000] {
+                island
+                    .render(
+                        &settings,
+                        lyric_output,
+                        &track,
+                        PlaybackStatus::Playing,
+                        pos,
+                        0,
+                        None,
+                        None,
+                        1.,
+                    )
+                    .unwrap();
+            }
+        }
         let output = PolicyOutput {
             state: IslandState::ExpandedDrawer,
             target_opacity: 1.,
@@ -1321,6 +1616,7 @@ mod tests {
             Action::ResetOffset,
             Action::Mode,
             Action::Settings,
+            Action::RefetchLyrics,
         ]
         .into_iter()
         .enumerate()
@@ -1341,12 +1637,28 @@ mod tests {
                 Some(click(island.current.x + 230., island.current.y + 115.)),
             );
             assert!(island.scrubbing());
-            assert!(island.input.frame_dirty, "paused scrub must invalidate frame");
+            assert!(
+                island.input.frame_dirty,
+                "paused scrub must invalidate frame"
+            );
             island.input.frame_dirty = false;
-            SendMessageW(island.hwnd, WM_MOUSEMOVE, None, Some(click(island.current.x + 335., island.current.y + 115.)));
-            assert!(island.input.frame_dirty, "fraction change must invalidate frame");
+            SendMessageW(
+                island.hwnd,
+                WM_MOUSEMOVE,
+                None,
+                Some(click(island.current.x + 335., island.current.y + 115.)),
+            );
+            assert!(
+                island.input.frame_dirty,
+                "fraction change must invalidate frame"
+            );
             assert_eq!(island.preview_position(180000, 0), 135000);
-            SendMessageW(island.hwnd, WM_MOUSEMOVE, None, Some(click(island.current.x + 230., island.current.y + 115.)));
+            SendMessageW(
+                island.hwnd,
+                WM_MOUSEMOVE,
+                None,
+                Some(click(island.current.x + 230., island.current.y + 115.)),
+            );
             assert_eq!(island.preview_position(180000, 0), 90000);
             SendMessageW(
                 island.hwnd,

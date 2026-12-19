@@ -179,6 +179,10 @@ impl OffsetStore {
         self.get(key).unwrap_or(clamp_offset(global_ms as i64))
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub fn save(&self) -> io::Result<()> {
         store::write_json_atomic(&self.path, &self.entries)
     }

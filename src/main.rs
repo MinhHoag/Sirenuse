@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod lyrics;
 use sirenuse_core::{
     clock::{OffsetStore, PlaybackClock},
     ipc::{self, *},
@@ -120,6 +121,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match ipc::send_request(request)? {
             IpcResponse::Status { status } => println!("{}", serde_json::to_string(&status)?),
             IpcResponse::Error { message } => return Err(message.into()),
+            IpcResponse::State { .. } => {}
             IpcResponse::Ok => {}
         }
         return Ok(());
@@ -181,8 +183,17 @@ impl Server {
                                 loop {
                                     match rx.recv_timeout(Duration::from_millis(50)) {
                                         Ok(response) => break response,
-                                        Err(mpsc::RecvTimeoutError::Timeout) if !flag.load(Ordering::Relaxed) && Instant::now() < deadline => continue,
-                                        _ => break IpcResponse::Error { message: "Daemon stopped".into() },
+                                        Err(mpsc::RecvTimeoutError::Timeout)
+                                            if !flag.load(Ordering::Relaxed)
+                                                && Instant::now() < deadline =>
+                                        {
+                                            continue;
+                                        }
+                                        _ => {
+                                            break IpcResponse::Error {
+                                                message: "Daemon stopped".into(),
+                                            };
+                                        }
                                     }
                                 }
                             }
@@ -232,7 +243,8 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let tray = Tray::new(settings.behavior.mode, move |a| {
         let _ = tray_tx.send(a);
     })?;
-    for combo in tray.set_hotkeys(&settings.behavior.hotkeys) {
+    let mut failed_hotkeys = tray.set_hotkeys(&settings.behavior.hotkeys);
+    for combo in &failed_hotkeys {
         eprintln!("Hotkey unavailable: {combo}");
     }
     let (ipc_tx, ipc_rx) = mpsc::channel();
@@ -252,6 +264,11 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut monitors = fullscreen::enumerate_monitors();
     let mut monitor_check = start;
     let mut applied = settings.clone();
+    let mut lyrics_worker = lyrics::LyricsWorker::new()?;
+    let mut lyric_settings = settings.clone();
+    let mut fetch_lyrics = false;
+    let mut refresh_lyrics = false;
+    let mut import_lyrics = None;
     let mut motion_time = 0.;
     let mut last_hover = island.hover();
     let mut output = PolicyOutput {
@@ -269,7 +286,8 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         }
         if settings != applied {
             worker.set_preferred_players(settings.system.preferred_players.clone());
-            for combo in tray.set_hotkeys(&settings.behavior.hotkeys) {
+            failed_hotkeys = tray.set_hotkeys(&settings.behavior.hotkeys);
+            for combo in &failed_hotkeys {
                 eprintln!("Hotkey unavailable: {combo}");
             }
             applied = settings.clone();
@@ -297,7 +315,17 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             match event {
                 SmtcEvent::Playback(snap) => {
                     let next = snap.unwrap_or_default();
-                    changed |= next.track.key() != snapshot.track.key();
+                    let track_changed = next.track.key() != snapshot.track.key();
+                    changed |= track_changed;
+                    if track_changed {
+                        lyrics_worker.fetch(
+                            next.track.clone(),
+                            settings.clone(),
+                            false,
+                            None,
+                            true,
+                        );
+                    }
                     if changed {
                         track_animation_until = now + Duration::from_millis(300);
                         art = None;
@@ -333,7 +361,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                     restart = true;
                     quit = true;
                 }
-                TrayAction::RefetchLyrics => {}
+                TrayAction::RefetchLyrics => requests.push(IpcRequest::RefetchLyrics),
             }
         }
         for action in island.actions() {
@@ -357,20 +385,54 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 Action::ResetOffset => requests.push(IpcRequest::ResetOffset),
                 Action::Mode => requests.push(IpcRequest::ToggleMode),
                 Action::Settings => launch("--settings"),
+                Action::RefetchLyrics => requests.push(IpcRequest::RefetchLyrics),
             }
         }
         let mut incoming: Vec<_> = ipc_rx.try_iter().map(|(r, tx)| (r, Some(tx))).collect();
         incoming.extend(requests.into_iter().map(|r| (r, None)));
         for (request, reply) in incoming {
-            let mutation = !matches!(request, IpcRequest::Status);
+            let mutation = !matches!(request, IpcRequest::Status | IpcRequest::GetState);
+            let get_state = matches!(request, IpcRequest::GetState);
             let response = match request {
-                IpcRequest::Status => IpcResponse::Status {
+                IpcRequest::Status | IpcRequest::GetState => IpcResponse::Status {
                     status: DaemonStatus {
                         click_through: output.click_through,
                         mode: settings.behavior.mode,
                         fps_cap: settings.appearance.fps_cap,
                         duration_ms: snapshot.track.duration_ms,
-                        lyrics_status: "not_loaded".into(),
+                        lyrics_status: lyrics_worker.status.into(),
+                        lyrics_source: lyrics_worker
+                            .lyrics
+                            .as_ref()
+                            .and_then(|l| l.source.as_ref())
+                            .map(|s| s.provider.clone()),
+                        lyrics_sync: lyrics_worker
+                            .lyrics
+                            .as_ref()
+                            .map(|l| format!("{:?}", l.sync).to_lowercase())
+                            .unwrap_or("none".into()),
+                        lyrics_line_count: lyrics_worker
+                            .lyrics
+                            .as_ref()
+                            .map_or(0, |l| l.lines.len()),
+                        active_line_text: lyrics_worker.lyrics.as_ref().and_then(|l| {
+                            l.line_index_at(effective_position(
+                                island.preview_position(
+                                    snapshot.track.duration_ms,
+                                    clock.position_ms(now),
+                                ),
+                                &offsets,
+                                &settings,
+                                &snapshot.track.key(),
+                            ))
+                            .map(|i| l.lines[i].text.clone())
+                        }),
+                        hotkey_status: HotkeyStatus {
+                            toggle_controls: !failed_hotkeys
+                                .contains(&settings.behavior.hotkeys.toggle_controls),
+                            toggle_fullscreen: !failed_hotkeys
+                                .contains(&settings.behavior.hotkeys.toggle_fullscreen),
+                        },
                         pid: std::process::id(),
                         version: env!("CARGO_PKG_VERSION").into(),
                         track: if snapshot.track.title.is_empty() {
@@ -381,9 +443,12 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                         playback: snapshot.status,
                         position_ms: clock.position_ms(now),
                         island: output.state,
-                        lyrics_provider: None,
-                        offset_ms: offsets
-                            .resolve(settings.lyrics.global_offset_ms, &snapshot.track.key()),
+                        lyrics_provider: lyrics_worker
+                            .lyrics
+                            .as_ref()
+                            .and_then(|l| l.source.as_ref())
+                            .map(|s| s.provider.clone()),
+                        offset_ms: resolved_offset(&offsets, &settings, &snapshot.track.key()),
                     },
                 },
                 IpcRequest::Shutdown | IpcRequest::Quit => {
@@ -418,7 +483,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 }
                 IpcRequest::AdjustOffset { delta_ms } => {
                     let key = snapshot.track.key();
-                    let current = offsets.resolve(settings.lyrics.global_offset_ms, &key);
+                    let current = offsets.get(&key).unwrap_or(0);
                     offsets.set(&key, current as i64 + delta_ms as i64);
                     match offsets.save() {
                         Ok(()) => IpcResponse::Ok,
@@ -454,11 +519,86 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                     worker.command(cmd);
                     IpcResponse::Ok
                 }
-                IpcRequest::RefetchLyrics => IpcResponse::Error {
-                    message: "Lyrics providers arrive in Milestone 2".into(),
+                IpcRequest::RefetchLyrics => {
+                    fetch_lyrics = true;
+                    refresh_lyrics = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::ImportLocalLyrics { path } => {
+                    if snapshot.track.title.is_empty() {
+                        IpcResponse::Error {
+                            message: "Play a track before importing lyrics".into(),
+                        }
+                    } else {
+                        import_lyrics = Some(path);
+                        fetch_lyrics = true;
+                        IpcResponse::Ok
+                    }
+                }
+                IpcRequest::ClearTrackOffsets => {
+                    offsets.clear();
+                    match offsets.save() {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
+                IpcRequest::RestartDaemon => {
+                    restart = true;
+                    quit = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::PatchSettings { patch } => match patch_settings(&settings, patch) {
+                    Ok(next) => {
+                        settings = next;
+                        match settings.save(&Settings::default_path()) {
+                            Ok(()) => IpcResponse::Ok,
+                            Err(e) => IpcResponse::Error {
+                                message: e.to_string(),
+                            },
+                        }
+                    }
+                    Err(e) => IpcResponse::Error {
+                        message: e.to_string(),
+                    },
                 },
+                IpcRequest::ResetSettings => {
+                    settings = Settings::default();
+                    match settings.save(&Settings::default_path()) {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error {
+                            message: e.to_string(),
+                        },
+                    }
+                }
             };
             island.dirty |= mutation;
+            let response = if get_state {
+                if let IpcResponse::Status { status } = response {
+                    IpcResponse::State {
+                        status,
+                        settings: settings.clone(),
+                        installed_fonts: sirenuse_win::fonts::system_font_families()
+                            .unwrap_or_default(),
+                        monitors: monitors
+                            .iter()
+                            .map(|m| MonitorInfo {
+                                id: m.id,
+                                name: m.name.clone(),
+                                bounds: m.bounds,
+                                work_area: m.work_area,
+                                dpi: m.dpi,
+                                is_primary: m.is_primary,
+                            })
+                            .collect(),
+                    }
+                } else {
+                    response
+                }
+            } else {
+                response
+            };
             if let Some(tx) = reply {
                 let _ = tx.send(response);
             }
@@ -500,6 +640,31 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         );
         toggle = false;
         changed = false;
+        if settings.lyrics.providers != lyric_settings.lyrics.providers
+            || settings.lyrics.quality_target != lyric_settings.lyrics.quality_target
+            || settings.typography.second_line != lyric_settings.typography.second_line
+        {
+            fetch_lyrics = true;
+        }
+        lyric_settings = settings.clone();
+        if fetch_lyrics {
+            lyrics_worker.fetch(
+                snapshot.track.clone(),
+                settings.clone(),
+                refresh_lyrics,
+                import_lyrics.take(),
+                false,
+            );
+            fetch_lyrics = false;
+            refresh_lyrics = false;
+            island.dirty = true;
+        }
+        island.dirty |= lyrics_worker.poll();
+        island.set_lyrics(
+            lyrics_worker.lyrics.as_ref(),
+            lyrics_worker.status,
+            &settings,
+        );
         let animating = island.update(output, &settings, dt);
         let hover = island.hover();
         island.dirty |= hover != last_hover;
@@ -518,7 +683,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 &snapshot.track,
                 snapshot.status,
                 island.preview_position(snapshot.track.duration_ms, clock.position_ms(now)),
-                offsets.resolve(settings.lyrics.global_offset_ms, &snapshot.track.key()),
+                resolved_offset(&offsets, &settings, &snapshot.track.key()),
                 None,
                 art.as_deref(),
                 motion_time,
@@ -543,4 +708,79 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     drop(island);
     drop(worker);
     Ok(restart)
+}
+
+fn resolved_offset(
+    offsets: &OffsetStore,
+    settings: &Settings,
+    key: &sirenuse_core::model::TrackKey,
+) -> i32 {
+    settings.lyrics.global_offset_ms + offsets.get(key).unwrap_or(0)
+}
+fn effective_position(
+    pos: u64,
+    offsets: &OffsetStore,
+    settings: &Settings,
+    key: &sirenuse_core::model::TrackKey,
+) -> u64 {
+    pos.saturating_add_signed(
+        resolved_offset(offsets, settings, key) as i64 + sirenuse_core::clock::MINI_LEAD_MS,
+    )
+}
+fn patch_settings(
+    settings: &Settings,
+    patch: serde_json::Value,
+) -> Result<Settings, serde_json::Error> {
+    fn merge(target: &mut serde_json::Value, patch: serde_json::Value) {
+        if let (Some(target), serde_json::Value::Object(patch)) = (target.as_object_mut(), &patch) {
+            for (key, value) in patch {
+                merge(
+                    target.entry(key.clone()).or_insert(serde_json::Value::Null),
+                    value.clone(),
+                );
+            }
+        } else {
+            *target = patch;
+        }
+    }
+    let mut value = serde_json::to_value(settings)?;
+    merge(&mut value, patch);
+    let mut settings: Settings = serde_json::from_value(value)?;
+    settings.validate();
+    Ok(settings)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn offsets_add_to_global_and_apply_while_paused() {
+        let path =
+            std::env::temp_dir().join(format!("sirenuse-offset-test-{}.json", std::process::id()));
+        let mut offsets = OffsetStore::load(path);
+        offsets.clear();
+        let key = sirenuse_core::model::TrackKey::new("artist", "song");
+        let mut settings = Settings::default();
+        settings.lyrics.global_offset_ms = 200;
+        assert_eq!(effective_position(1000, &offsets, &settings, &key), 1240);
+        offsets.set(&key, -100);
+        assert_eq!(effective_position(1000, &offsets, &settings, &key), 1140);
+        offsets.remove(&key);
+        assert_eq!(effective_position(1000, &offsets, &settings, &key), 1240);
+        offsets.set(&key, 100);
+        offsets.clear();
+        assert_eq!(offsets.get(&key), None);
+    }
+    #[test]
+    fn partial_settings_patch_preserves_other_fields_and_validates() {
+        let next = patch_settings(
+            &Settings::default(),
+            serde_json::json!({"typography":{"font_size":999}}),
+        )
+        .unwrap();
+        assert_eq!(next.typography.font_size, 72.);
+        assert_eq!(next.lyrics, Settings::default().lyrics);
+        assert!(
+            patch_settings(&next, serde_json::json!({"typography":{"font_size":"bad"}})).is_err()
+        );
+    }
 }

@@ -51,6 +51,10 @@ impl LyricsCache {
     fn path(&self, key: &str) -> PathBuf {
         self.dir.join(format!("cache3-{:016x}.json", hash(key)))
     }
+    pub fn remove(&mut self, key: &str) {
+        self.memory.retain(|e| e.key != key);
+        let _ = std::fs::remove_file(self.path(key));
+    }
     pub fn get(&mut self, key: &str) -> Option<CacheEntry> {
         let entry = if let Some(i) = self.memory.iter().position(|e| e.key == key) {
             self.memory.remove(i)

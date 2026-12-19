@@ -916,7 +916,9 @@ dependencies = [
  "serde_json",
  "sirenuse-core",
  "sirenuse-island",
+ "sirenuse-lyrics",
  "sirenuse-win",
+ "tokio",
  "windows",
 ]
 

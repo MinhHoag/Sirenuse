@@ -220,6 +220,11 @@ impl LyricsEngine {
             }),
         })
     }
+    /// Bypass the current provider cache on an explicit refetch; local overrides still win.
+    pub fn invalidate(&self, track: &Track, settings: &Settings) {
+        let key = format!("{}|{}|{}|{}", name_key(track), track.album, track.duration_ms, serde_json::to_string(&settings.lyrics).unwrap_or_default());
+        lock(&self.inner.cache).remove(&key);
+    }
     pub fn cancel(&self) {
         let mut state = lock(&self.inner.state);
         state.active.clear();
