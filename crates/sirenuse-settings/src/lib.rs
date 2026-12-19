@@ -51,8 +51,8 @@ pub fn run_settings_window() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size([620.0, 620.0])
-            .with_min_inner_size([620.0, 560.0]),
+            .with_inner_size([680.0, 660.0])
+            .with_min_inner_size([680.0, 480.0]),
         renderer: eframe::Renderer::Glow,
         vsync: true,
         ..Default::default()
@@ -774,6 +774,8 @@ impl SettingsApp {
         }
     }
     fn lyrics(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.spacing_mut().button_padding.y = 3.0;
         if let Some(s) = &self.status {
             if let Some(t) = &s.track {
                 ui.label(RichText::new(format!("{} - {}", t.artist, t.title)).strong());
@@ -1027,24 +1029,8 @@ fn caption_group(ui: &mut egui::Ui, title: &str, p: Palette, contents: impl FnOn
             contents(ui);
         });
 }
-impl eframe::App for SettingsApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        if self.pending.due(now) {
-            self.flush();
-        }
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.flush();
-            if self.pending.0.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            }
-        }
-        if !minimized && now >= self.next_poll {
-            self.refresh();
-        }
-        self.apply_theme(ctx);
-        let before = self.settings.clone();
+impl SettingsApp {
+    fn show_panels(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.heading("Sirenuse");
@@ -1056,7 +1042,9 @@ impl eframe::App for SettingsApp {
                 })
                 .color(Palette::new(ctx.style().visuals.dark_mode).muted),
             );
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 8.0;
                 for (i, title) in [
                     "Smart & Behavior",
                     "Appearance & Backdrop",
@@ -1086,14 +1074,17 @@ impl eframe::App for SettingsApp {
         });
         let palette = Palette::new(ctx.style().visuals.dark_mode);
         egui::CentralPanel::default().show(ctx, |ui| {
+            let panel_height = ui.available_height();
             egui::Frame::new()
                 .fill(palette.surface)
                 .stroke(Stroke::new(1.0_f32, palette.border))
                 .corner_radius(10)
                 .inner_margin(18)
                 .show(ui, |ui| {
+                    let content_height = (panel_height - 38.0).max(0.0);
+                    ui.set_height(content_height);
                     egui::ScrollArea::vertical()
-                        .max_height(ui.available_height().max(0.))
+                        .max_height(content_height)
                         .id_salt(self.tab)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -1113,6 +1104,27 @@ impl eframe::App for SettingsApp {
                 Stroke::new(1.0_f32, palette.stripe),
             );
         });
+    }
+}
+impl eframe::App for SettingsApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if self.pending.due(now) {
+            self.flush();
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.flush();
+            if self.pending.0.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+        }
+        if !minimized && now >= self.next_poll {
+            self.refresh();
+        }
+        self.apply_theme(ctx);
+        let before = self.settings.clone();
+        self.show_panels(ctx);
         if self.settings != before {
             self.pending.edit(now);
         }

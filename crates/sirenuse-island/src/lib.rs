@@ -9,7 +9,8 @@ use sirenuse_core::{
 };
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
     time::{Duration, Instant},
 };
 use windows::{
@@ -271,6 +272,7 @@ pub struct Island {
     opacity: f32,
     pub dirty: bool,
     hidden: bool,
+    window_region: Option<Option<[i32; 6]>>,
     lyrics: Option<Lyrics>,
     raw_lyrics: Option<Lyrics>,
     lyrics_typography: sirenuse_core::settings::TypographySettings,
@@ -323,6 +325,7 @@ impl Island {
                 opacity: 0.,
                 dirty: true,
                 hidden: true,
+                window_region: None,
                 lyrics: None,
                 raw_lyrics: None,
                 lyrics_typography: Settings::default().typography,
@@ -421,23 +424,34 @@ impl Island {
                 let _ = ShowWindow(self.hwnd, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
                 self.hidden = hidden;
             }
-            if old.0 != self.current || self.dirty || self.input.click_through != p.click_through {
-                if p.click_through || hidden {
-                    SetWindowRgn(self.hwnd, None, true);
-                } else {
-                    let c = self.input.capsule;
-                    let z = self.scale;
-                    let region = CreateRoundRectRgn(
-                        (c.x * z).round() as i32,
-                        (c.y * z).round() as i32,
-                        ((c.x + c.w) * z).round() as i32 + 1,
-                        ((c.y + c.h) * z).round() as i32 + 1,
-                        (2. * c.radius * z).round() as i32,
-                        (2. * c.radius * z).round() as i32,
-                    );
+            let c = self.input.capsule;
+            let z = self.scale;
+            let region_key = if p.click_through || hidden {
+                None
+            } else {
+                Some([
+                    (c.x * z).round() as i32,
+                    (c.y * z).round() as i32,
+                    ((c.x + c.w) * z).round() as i32 + 1,
+                    ((c.y + c.h) * z).round() as i32 + 1,
+                    (2. * c.radius * z).round() as i32,
+                    (2. * c.radius * z).round() as i32,
+                ])
+            };
+            if self.window_region != Some(region_key) {
+                let applied = if let Some([left, top, right, bottom, rx, ry]) = region_key {
+                    let region = CreateRoundRectRgn(left, top, right, bottom, rx, ry);
                     if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                         let _ = DeleteObject(region.into());
+                        false
+                    } else {
+                        true
                     }
+                } else {
+                    SetWindowRgn(self.hwnd, None, true) != 0
+                };
+                if applied {
+                    self.window_region = Some(region_key);
                 }
             }
             self.dirty |= old != (self.current, self.opacity) || self.input.frame_dirty;
@@ -545,6 +559,8 @@ struct Renderer {
     _target: IDCompositionTarget,
     effect: IDCompositionEffectGroup,
     wave: ID2D1Bitmap,
+    shade: ID2D1LinearGradientBrush,
+    rim: ID2D1LinearGradientBrush,
     art: Option<ID2D1Bitmap>,
     blur: Option<ID2D1Bitmap>,
     art_bytes: Vec<u8>,
@@ -557,6 +573,9 @@ struct Renderer {
     line_entered: Instant,
     layouts: RefCell<Vec<CachedLayout>>,
     desired_pill_height: f32,
+    lyric_brushes: [ID2D1SolidColorBrush; 3],
+    sweep_brush: RefCell<Option<(D2D1_COLOR_F, ID2D1LinearGradientBrush)>>,
+    clip_geometries: [RefCell<Option<([u32; 6], ID2D1RoundedRectangleGeometry)>>; 2],
 }
 struct CachedLayout {
     text: String,
@@ -567,6 +586,8 @@ struct CachedLayout {
     align: TextAlign,
     layout: IDWriteTextLayout,
     metrics: DWRITE_TEXT_METRICS,
+    wrap_lines: u32,
+    hits: RefCell<HashMap<(u32, u32), Rc<Vec<DWRITE_HIT_TEST_METRICS>>>>,
 }
 impl Renderer {
     fn new(hwnd: HWND, width: u32, height: u32, scale: f32) -> Result<Self> {
@@ -625,7 +646,7 @@ impl Renderer {
             )?;
             context.SetTarget(&target);
             context.SetDpi(96. * scale, 96. * scale);
-            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let ct = composition.CreateTargetForHwnd(hwnd, true)?;
             let visual = composition.CreateVisual()?;
@@ -636,6 +657,55 @@ impl Renderer {
             composition.Commit()?;
             let rt: ID2D1RenderTarget = context.cast()?;
             let wave = bitmap(&rt, 48, 12, None)?;
+            let stops = rt.CreateGradientStopCollection(
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.,
+                        color: color(0., 0., 0., 0.03),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.55,
+                        color: color(0., 0., 0., 0.17),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.,
+                        color: color(0., 0., 0., 0.26),
+                    },
+                ],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let shade = rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2::default(),
+                    endPoint: Vector2::default(),
+                },
+                None,
+                &stops,
+            )?;
+            let rim_stops = rt.CreateGradientStopCollection(
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.,
+                        color: color(1., 1., 1., 0.24),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.,
+                        color: color(1., 1., 1., 0.025),
+                    },
+                ],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let rim = rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2::default(),
+                    endPoint: Vector2::default(),
+                },
+                None,
+                &rim_stops,
+            )?;
+
             Ok(Self {
                 context,
                 factory,
@@ -645,6 +715,8 @@ impl Renderer {
                 _target: ct,
                 effect,
                 wave,
+                shade,
+                rim,
                 art: None,
                 blur: None,
                 art_bytes: Vec::new(),
@@ -657,8 +729,38 @@ impl Renderer {
                 line_entered: Instant::now() - Duration::from_secs(1),
                 layouts: RefCell::new(Vec::new()),
                 desired_pill_height: 48.,
+                lyric_brushes: [
+                    rt.CreateSolidColorBrush(&color(1., 1., 1., 1.), None)?,
+                    rt.CreateSolidColorBrush(&color(1., 1., 1., 1.), None)?,
+                    rt.CreateSolidColorBrush(&color(1., 1., 1., 1.), None)?,
+                ],
+                sweep_brush: RefCell::new(None),
+                clip_geometries: std::array::from_fn(|_| RefCell::new(None)),
             })
         }
+    }
+    fn clip_geometry(
+        &self,
+        slot: usize,
+        shape: &D2D1_ROUNDED_RECT,
+    ) -> Result<ID2D1RoundedRectangleGeometry> {
+        let key = [
+            shape.rect.left.to_bits(),
+            shape.rect.top.to_bits(),
+            shape.rect.right.to_bits(),
+            shape.rect.bottom.to_bits(),
+            shape.radiusX.to_bits(),
+            shape.radiusY.to_bits(),
+        ];
+        let mut cache = self.clip_geometries[slot].borrow_mut();
+        if let Some((cached, geometry)) = cache.as_ref() {
+            if *cached == key {
+                return Ok(geometry.clone());
+            }
+        }
+        let geometry = unsafe { self.factory.CreateRoundedRectangleGeometry(shape)? };
+        *cache = Some((key, geometry.clone()));
+        Ok(geometry)
     }
     fn text(&self, text: &str, r: D2D_RECT_F, size: f32, muted: bool, s: &Settings) -> Result<()> {
         self.text_aligned(text, r, size, muted, s, false)
@@ -806,7 +908,7 @@ impl Renderer {
             self.context.Clear(Some(&color(0., 0., 0., 0.)));
             if p.state != IslandState::Hidden && c.w > 0.1 && c.h > 0.1 {
                 let shape = c.rounded();
-                let geometry = self.factory.CreateRoundedRectangleGeometry(&shape)?;
+                let geometry = self.clip_geometry(0, &shape)?;
                 let mut layer = D2D1_LAYER_PARAMETERS {
                     contentBounds: shape.rect,
                     geometricMask: std::mem::ManuallyDrop::new(Some(geometry.cast()?)),
@@ -899,72 +1001,27 @@ impl Renderer {
                         rt.FillRectangle(&shape.rect, &b);
                     }
                     _ => {
-                        let b = rt.CreateSolidColorBrush(&color(0.102, 0.102, 0.11, 1.), None)?;
-                        rt.FillRectangle(&shape.rect, &b);
+                        let b = &self.lyric_brushes[0];
+                        b.SetColor(&color(0.102, 0.102, 0.11, 1.));
+                        rt.FillRectangle(&shape.rect, b);
                     }
                 }
-                let scrim = rt.CreateSolidColorBrush(
-                    &color(0.02, 0.02, 0.025, s.appearance.darkening),
-                    None,
-                )?;
-                rt.FillRectangle(&shape.rect, &scrim);
-                let stops = rt.CreateGradientStopCollection(
-                    &[
-                        D2D1_GRADIENT_STOP {
-                            position: 0.,
-                            color: color(0., 0., 0., 0.03),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 0.55,
-                            color: color(0., 0., 0., 0.17),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.,
-                            color: color(0., 0., 0., 0.26),
-                        },
-                    ],
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                )?;
-                let shade = rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: Vector2 { X: c.x, Y: 0. },
-                        endPoint: Vector2 { X: c.x, Y: c.h },
-                    },
-                    None,
-                    &stops,
-                )?;
-                rt.FillRectangle(&shape.rect, &shade);
+                let scrim = &self.lyric_brushes[0];
+                scrim.SetColor(&color(0.02, 0.02, 0.025, s.appearance.darkening));
+                rt.FillRectangle(&shape.rect, scrim);
+                self.shade.SetStartPoint(Vector2 { X: c.x, Y: 0. });
+                self.shade.SetEndPoint(Vector2 { X: c.x, Y: c.h });
+                rt.FillRectangle(&shape.rect, &self.shade);
                 rt.PopLayer();
-                let rim_stops = rt.CreateGradientStopCollection(
-                    &[
-                        D2D1_GRADIENT_STOP {
-                            position: 0.,
-                            color: color(1., 1., 1., 0.24),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.,
-                            color: color(1., 1., 1., 0.025),
-                        },
-                    ],
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                )?;
-                let rim = rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: Vector2 { X: c.x, Y: 0. },
-                        endPoint: Vector2 { X: c.x, Y: c.h },
-                    },
-                    None,
-                    &rim_stops,
-                )?;
+                self.rim.SetStartPoint(Vector2 { X: c.x, Y: 0. });
+                self.rim.SetEndPoint(Vector2 { X: c.x, Y: c.h });
                 rt.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(c.x + 0.5, 0.5, (c.w - 1.).max(0.), (c.h - 1.).max(0.)),
                         radiusX: c.radius,
                         radiusY: c.radius,
                     },
-                    &rim,
+                    &self.rim,
                     1.,
                     None,
                 );

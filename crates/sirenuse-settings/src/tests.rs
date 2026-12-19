@@ -91,3 +91,118 @@ fn zero_offset_has_no_plus_sign() {
     assert_eq!(format_offset(100), "+100 ms");
     assert_eq!(format_offset(-100), "-100 ms");
 }
+
+#[test]
+fn lyrics_panel_fits_default_window_and_scrolls_when_shorter() {
+    let ctx = egui::Context::default();
+    let now = Instant::now();
+    let settings = Settings::default();
+    let mut app = SettingsApp {
+        saved: settings.clone(),
+        settings,
+        status: None,
+        fonts: Vec::new(),
+        monitors: Vec::new(),
+        pending: Pending::default(),
+        offline_patch: serde_json::json!({}),
+        online: false,
+        note: String::new(),
+        tab: 3,
+        players: String::new(),
+        font_filter: String::new(),
+        system_dark: true,
+        applied_dark: None,
+        next_poll: now,
+        preview_until: now,
+        confirm_reset: false,
+        confirm_offsets: false,
+    };
+    app.status = Some(DaemonStatus {
+        lyrics_source: Some("paxsenix".into()),
+        lyrics_sync: "word".into(),
+        lyrics_line_count: 55,
+        active_line_text: Some("A current lyric line in the status panel".into()),
+        hotkey_status: Default::default(),
+        click_through: true,
+        mode: BehaviorMode::default(),
+        fps_cap: 30,
+        duration_ms: 180000,
+        lyrics_status: "loaded".into(),
+        pid: 1,
+        version: "0.1.0".into(),
+        track: Some(sirenuse_core::model::Track {
+            title: "Tim Em (feat. Bao Anh)".into(),
+            artist: "Hngle".into(),
+            ..Default::default()
+        }),
+        playback: sirenuse_core::model::PlaybackStatus::Playing,
+        position_ms: 1000,
+        island: sirenuse_core::smart_policy::IslandState::LyricsPill,
+        lyrics_provider: Some("paxsenix".into()),
+        offset_ms: 0,
+    });
+    app.apply_theme(&ctx);
+    for height in [660., 480.] {
+        let mut labels = Vec::new();
+        for _ in 0..3 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(680., height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.show_panels(ctx),
+            );
+            labels.clear();
+            for clipped in output.shapes {
+                if let egui::Shape::Text(text) = clipped.shape {
+                    labels.push((text.galley.text().to_owned(), text.pos, clipped.clip_rect));
+                }
+            }
+        }
+        let system = labels.iter().find(|(text, _, _)| text == "System").unwrap();
+        let first = labels
+            .iter()
+            .find(|(text, _, _)| text == "Smart & Behavior")
+            .unwrap();
+        assert!(
+            (system.1.y - first.1.y).abs() < 1.,
+            "tabs must share one row"
+        );
+        let saved = labels.iter().find(|(text, _, _)| text == "Saved").unwrap();
+        let provider = labels
+            .iter()
+            .find(|(text, _, _)| text == "paxsenix")
+            .unwrap();
+        assert!(
+            provider.2.bottom() < saved.1.y,
+            "scroll clip must end above status"
+        );
+        if height == 660. {
+            for label in [
+                "lrclib",
+                "Quality target",
+                "Global offset (ms)",
+                "Current track offset: 0 ms",
+                "-100 ms",
+                "+100 ms",
+                "Reset track offset",
+                "Import Local .lrc / .ttml",
+                "Clear All Track Offsets",
+                "Browser bridge port",
+            ] {
+                let (_, pos, clip) = labels
+                    .iter()
+                    .find(|(text, _, _)| text == label)
+                    .unwrap_or_else(|| panic!("missing {label}: {labels:?}"));
+                assert!(
+                    clip.contains(*pos),
+                    "{label} is clipped at {pos:?}, clip {clip:?}"
+                );
+                assert!(pos.y + 16. < clip.bottom(), "{label} bottom is clipped");
+            }
+        }
+    }
+}

@@ -11,11 +11,12 @@ impl Renderer {
         let width = width.max(1.);
         if let Some(entry) = self.layouts.borrow().iter().find(|e| {
             e.text == text
-                && e.size == size
+                && e.size.to_bits() == size.to_bits()
                 && e.weight == s.typography.font_weight
                 && e.family == s.typography.font_family
-                && e.width == width
+                && e.width.to_bits() == width.to_bits()
                 && e.align == s.typography.text_align
+                && e.wrap_lines == 2
         }) {
             return Ok((entry.layout.clone(), entry.metrics));
         }
@@ -86,32 +87,45 @@ impl Renderer {
                 align: s.typography.text_align,
                 layout: layout.clone(),
                 metrics,
+                wrap_lines: 2,
+                hits: RefCell::new(HashMap::new()),
             });
             Ok((layout, metrics))
         }
     }
     fn word_rects(
+        &self,
         layout: &IDWriteTextLayout,
         start: u32,
         len: u32,
-    ) -> Vec<DWRITE_HIT_TEST_METRICS> {
+    ) -> Rc<Vec<DWRITE_HIT_TEST_METRICS>> {
+        let cache = self.layouts.borrow();
+        let entry = cache.iter().find(|entry| entry.layout == *layout);
+        if let Some(hits) = entry.and_then(|entry| entry.hits.borrow().get(&(start, len)).cloned())
+        {
+            return hits;
+        }
         if len == 0 {
-            return Vec::new();
+            return Rc::new(Vec::new());
         }
         unsafe {
             let mut count = 0;
             let _ = layout.HitTestTextRange(start, len, 0., 0., None, &mut count);
             if count == 0 {
-                return Vec::new();
+                return Rc::new(Vec::new());
             }
             let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
             if layout
                 .HitTestTextRange(start, len, 0., 0., Some(&mut hits), &mut count)
                 .is_err()
             {
-                return Vec::new();
+                return Rc::new(Vec::new());
             }
             hits.truncate(count as usize);
+            let hits = Rc::new(hits);
+            if let Some(entry) = entry {
+                entry.hits.borrow_mut().insert((start, len), hits.clone());
+            }
             hits
         }
     }
@@ -170,9 +184,9 @@ impl Renderer {
         let y = viewport.top + ((height - content_height) * 0.5).max(0.);
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
-            let geometry = self
-                .factory
-                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+            let geometry = self.clip_geometry(
+                1,
+                &D2D1_ROUNDED_RECT {
                     rect: viewport,
                     radiusX: 5.,
                     radiusY: 5.,
@@ -195,10 +209,8 @@ impl Renderer {
                     for i in 0..3 {
                         let fill = (p * 3. - i as f32).clamp(0., 1.);
                         let breath = 0.5 + 0.5 * (time * 3. - i as f32 * 0.7).sin();
-                        let brush = rt.CreateSolidColorBrush(
-                            &color(1., 1., 1., 0.2 + fill * 0.6 + breath * 0.12),
-                            None,
-                        )?;
+                        let brush = &self.lyric_brushes[0];
+                        brush.SetColor(&color(1., 1., 1., 0.2 + fill * 0.6 + breath * 0.12));
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
                                 point: Vector2 {
@@ -208,7 +220,7 @@ impl Renderer {
                                 radiusX: 3. + breath * 0.5,
                                 radiusY: 3. + breath * 0.5,
                             },
-                            &brush,
+                            brush,
                         );
                     }
                 } else {
@@ -232,14 +244,19 @@ impl Renderer {
                     self.draw_lyric_line(line, viewport, y + lift, size, s, pos, time, alpha, 0.)?;
                     if two {
                         let sub = subtitle.unwrap();
-                        self.text_aligned(
-                            sub,
-                            rect(viewport.left, y + main_height + 5., view_width, size * 0.9),
-                            (size * 0.72).max(8.),
-                            true,
-                            s,
-                            s.typography.text_align == TextAlign::Center,
-                        )?;
+                        let (layout, metrics) =
+                            self.lyric_layout(sub, (size * 0.72).max(8.), s, view_width)?;
+                        let brush = &self.lyric_brushes[1];
+                        brush.SetColor(&self.warm_color(0.58));
+                        rt.DrawTextLayout(
+                            Vector2 {
+                                X: viewport.left + (view_width - metrics.layoutWidth).max(0.) * 0.5,
+                                Y: y + main_height + 5.,
+                            },
+                            &layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
                     }
                 }
                 Ok(())
@@ -265,11 +282,16 @@ impl Renderer {
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
             let view_width = viewport.right - viewport.left;
-            let mut aligned = s.clone();
-            if s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right {
-                aligned.typography.text_align = TextAlign::Right;
-            }
-            let (layout, metrics) = self.lyric_layout(&line.text, size, &aligned, view_width)?;
+            let mut aligned;
+            let aligned =
+                if s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right {
+                    aligned = s.clone();
+                    aligned.typography.text_align = TextAlign::Right;
+                    &aligned
+                } else {
+                    s
+                };
+            let (layout, metrics) = self.lyric_layout(&line.text, size, aligned, view_width)?;
             let width = metrics.layoutWidth;
             let x = viewport.left + (view_width - width).max(0.) * 0.5 - pan;
             let origin = Vector2 { X: x, Y: y };
@@ -289,7 +311,8 @@ impl Renderer {
             let tinted = s.typography.text_color != TextColorMode::White
                 || (s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right);
             let hi = if tinted { accent } else { accent };
-            let bright = rt.CreateSolidColorBrush(&hi, None)?;
+            let bright = &self.lyric_brushes[0];
+            bright.SetColor(&hi);
             if !s.typography.word_by_word || line.words.is_empty() {
                 if s.typography.text_color == TextColorMode::AlbumGradient {
                     let stops: Vec<_> = sirenuse_core::color_wave::gradient_stops(&self.palette)
@@ -322,16 +345,44 @@ impl Renderer {
                     )?;
                     rt.DrawTextLayout(origin, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 } else {
-                    rt.DrawTextLayout(origin, &layout, &bright, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.DrawTextLayout(origin, &layout, bright, D2D1_DRAW_TEXT_OPTIONS_NONE);
                 }
                 return Ok(());
             }
-            let mut base = identity();
-            rt.GetTransform(&mut base);
-            let dim = rt.CreateSolidColorBrush(&color(hi.r, hi.g, hi.b, alpha * 0.38), None)?;
-            rt.DrawTextLayout(origin, &layout, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            let dim = &self.lyric_brushes[1];
+            dim.SetColor(&color(hi.r, hi.g, hi.b, alpha * 0.38));
+            rt.DrawTextLayout(origin, &layout, dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
             let ranges = lyrics::word_ranges(line);
-            for (i, word) in line.words.iter().enumerate() {
+            let completed = if s.typography.text_color == TextColorMode::AlbumGradient {
+                0
+            } else {
+                line.words
+                    .iter()
+                    .take_while(|word| pos >= word.end_ms)
+                    .count()
+            };
+            if completed > 0 {
+                let (start, len) = ranges[completed - 1];
+                let hits = self.word_rects(&layout, 0, start + len);
+                if s.typography.word_animation == WordAnimation::Karaoke {
+                    bright.SetColor(&color(
+                        accent.r * 0.7 + 0.3,
+                        accent.g * 0.7 + 0.3,
+                        accent.b * 0.7 + 0.3,
+                        alpha,
+                    ));
+                }
+                for hit in hits.iter() {
+                    let bounds = rect(x + hit.left, y + hit.top, hit.width, hit.height);
+                    rt.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+                    rt.DrawTextLayout(origin, &layout, bright, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    rt.PopAxisAlignedClip();
+                }
+            }
+            for (i, word) in line.words.iter().enumerate().skip(completed) {
+                if pos <= word.time_ms {
+                    continue;
+                }
                 let (start, len) = ranges[i];
                 let p = lyrics::progress(pos, word.time_ms, word.end_ms);
                 let long = word.end_ms.saturating_sub(word.time_ms) > 900;
@@ -372,43 +423,35 @@ impl Renderer {
                         line.words.len(),
                         long,
                     );
-                    let hits = Self::word_rects(&layout, segment_start, segment_len);
+                    if frame.fill * frame.alpha <= 0. {
+                        continue;
+                    }
+                    let hits = self.word_rects(&layout, segment_start, segment_len);
                     let total_width: f32 = hits.iter().map(|hit| hit.width).sum();
                     let mut consumed = 0.;
-                    for hit in hits {
+                    for hit in hits.iter() {
                         let mut frame = frame;
                         frame.fill = ((frame.fill * total_width - consumed) / hit.width.max(0.01))
                             .clamp(0., 1.);
                         consumed += hit.width;
                         let bounds = rect(x + hit.left, y + hit.top, hit.width, hit.height);
-                        let cx = bounds.left + hit.width * 0.5;
-                        let cy = bounds.top + hit.height * 0.9;
-                        let transform = Matrix3x2 {
-                            M11: frame.x_scale,
-                            M22: frame.y_scale,
-                            M31: base.M31 + cx * (1. - frame.x_scale),
-                            M32: base.M32 + cy * (1. - frame.y_scale) + frame.y_em * size,
-                            ..Default::default()
-                        };
-                        rt.SetTransform(&transform);
+                        // Both passes keep the same glyph origins, advances, and weight.
                         rt.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
                         let result = (|| -> Result<()> {
                             if frame.glow > 0. {
-                                let halo = rt.CreateSolidColorBrush(
-                                    &color(accent.r, accent.g, accent.b, frame.glow * alpha * 0.22),
-                                    None,
-                                )?;
-                                for (dx, dy) in [(-1.5, 0.), (1.5, 0.), (0., -1.5), (0., 1.5)] {
-                                    rt.DrawTextLayout(
-                                        Vector2 {
-                                            X: x + dx,
-                                            Y: y + dy,
-                                        },
-                                        &layout,
-                                        &halo,
-                                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                    );
-                                }
+                                let halo = &self.lyric_brushes[2];
+                                halo.SetColor(&color(
+                                    accent.r,
+                                    accent.g,
+                                    accent.b,
+                                    frame.glow * alpha * 0.22,
+                                ));
+                                rt.DrawTextLayout(
+                                    origin,
+                                    &layout,
+                                    halo,
+                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                );
                             }
                             let ink = if s.typography.word_animation == WordAnimation::Karaoke {
                                 color(
@@ -434,37 +477,46 @@ impl Renderer {
                             if matches!(
                                 s.typography.word_animation,
                                 WordAnimation::Fill | WordAnimation::Rise | WordAnimation::Karaoke
-                            ) {
+                            ) && frame.fill < 1.
+                            {
                                 let edge = size * frame.edge_em;
                                 let boundary = bounds.left + frame.fill * (hit.width + edge);
-                                let stops = rt.CreateGradientStopCollection(
-                                    &[
-                                        D2D1_GRADIENT_STOP {
-                                            position: 0.,
-                                            color: color(ink.r, ink.g, ink.b, alpha * frame.alpha),
-                                        },
-                                        D2D1_GRADIENT_STOP {
-                                            position: 1.,
-                                            color: color(ink.r, ink.g, ink.b, 0.),
-                                        },
-                                    ],
-                                    D2D1_GAMMA_2_2,
-                                    D2D1_EXTEND_MODE_CLAMP,
-                                )?;
-                                let brush = rt.CreateLinearGradientBrush(
-                                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                                        startPoint: Vector2 {
-                                            X: boundary - edge,
-                                            Y: y,
-                                        },
-                                        endPoint: Vector2 {
-                                            X: boundary.max(boundary - edge + 0.01),
-                                            Y: y,
-                                        },
-                                    },
-                                    None,
-                                    &stops,
-                                )?;
+                                let solid = color(ink.r, ink.g, ink.b, 1.);
+                                let mut cached = self.sweep_brush.borrow_mut();
+                                if cached.as_ref().is_none_or(|(c, _)| {
+                                    c.r != solid.r || c.g != solid.g || c.b != solid.b
+                                }) {
+                                    let stops = rt.CreateGradientStopCollection(
+                                        &[
+                                            D2D1_GRADIENT_STOP {
+                                                position: 0.,
+                                                color: solid,
+                                            },
+                                            D2D1_GRADIENT_STOP {
+                                                position: 1.,
+                                                color: color(ink.r, ink.g, ink.b, 0.),
+                                            },
+                                        ],
+                                        D2D1_GAMMA_2_2,
+                                        D2D1_EXTEND_MODE_CLAMP,
+                                    )?;
+                                    let brush = rt.CreateLinearGradientBrush(
+                                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(),
+                                        None,
+                                        &stops,
+                                    )?;
+                                    *cached = Some((solid, brush));
+                                }
+                                let brush = cached.as_ref().unwrap().1.clone();
+                                brush.SetStartPoint(Vector2 {
+                                    X: boundary - edge,
+                                    Y: y,
+                                });
+                                brush.SetEndPoint(Vector2 {
+                                    X: boundary.max(boundary - edge + 0.01),
+                                    Y: y,
+                                });
+                                brush.SetOpacity(alpha * frame.alpha);
                                 rt.DrawTextLayout(
                                     origin,
                                     &layout,
@@ -481,7 +533,7 @@ impl Renderer {
                                 rt.DrawTextLayout(
                                     origin,
                                     &layout,
-                                    &bright,
+                                    bright,
                                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                                 );
                                 if s.typography.word_animation == WordAnimation::Typewriter
@@ -498,14 +550,13 @@ impl Renderer {
                                             size * 0.07,
                                             size,
                                         ),
-                                        &bright,
+                                        bright,
                                     );
                                 }
                             }
                             Ok(())
                         })();
                         rt.PopAxisAlignedClip();
-                        rt.SetTransform(&base);
                         result?;
                     }
                 }
@@ -519,6 +570,66 @@ impl Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn all_word_styles_share_uniform_layout_and_alpha_safe_antialiasing() {
+        let mut island = Island::new().unwrap();
+        let mut settings = Settings::default();
+        island.configure(&settings, (0, 0, 1920), 96).unwrap();
+        let renderer =
+            Renderer::new(island.hwnd, island.width, island.height, island.scale).unwrap();
+        assert_eq!(
+            unsafe { renderer.context.GetTextAntialiasMode() },
+            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+        );
+        let text = "Từ giọng nói như rót mật bên tai";
+        let base = renderer.lyric_layout(text, 16., &settings, 340.).unwrap().0;
+        let line = sirenuse_core::lrc::parse_lrc("[00:01]<00:01>Hello <00:02>world", 5000)
+            .lines
+            .remove(0);
+        unsafe {
+            renderer.context.BeginDraw();
+        }
+        for style in [
+            WordAnimation::Fill,
+            WordAnimation::Glow,
+            WordAnimation::Pop,
+            WordAnimation::Rise,
+            WordAnimation::Karaoke,
+            WordAnimation::Focus,
+            WordAnimation::Bounce,
+            WordAnimation::Wave,
+            WordAnimation::Typewriter,
+        ] {
+            settings.typography.word_animation = style;
+            for pos in [1500, 2500, 4500] {
+                renderer
+                    .draw_lyric_line(
+                        &line,
+                        rect(0., 0., 340., 60.),
+                        5.,
+                        16.,
+                        &settings,
+                        pos,
+                        1.,
+                        1.,
+                        0.,
+                    )
+                    .unwrap();
+            }
+            let active = renderer.lyric_layout(text, 16., &settings, 340.).unwrap().0;
+            assert_eq!(base, active);
+            for position in 0..text.encode_utf16().count() as u32 {
+                let mut weight = DWRITE_FONT_WEIGHT::default();
+                unsafe {
+                    active.GetFontWeight(position, &mut weight, None).unwrap();
+                }
+                assert_eq!(weight.0, settings.typography.font_weight as i32);
+            }
+        }
+        unsafe {
+            renderer.context.EndDraw(None, None).unwrap();
+        }
+    }
+    #[test]
     fn wrapped_layout_uses_one_origin_and_canonical_hit_ranges() {
         let mut island = Island::new().unwrap();
         let settings = Settings::default();
@@ -528,10 +639,15 @@ mod tests {
         let text = "Hello world with enough words to wrap cleanly";
         let (layout, metrics) = renderer.lyric_layout(text, 16., &settings, 250.).unwrap();
         assert_eq!(metrics.lineCount, 2);
-        let hits = Renderer::word_rects(&layout, 0, text.encode_utf16().count() as u32);
+        let hits = renderer.word_rects(&layout, 0, text.encode_utf16().count() as u32);
+        let again = renderer.word_rects(&layout, 0, text.encode_utf16().count() as u32);
+        assert!(
+            Rc::ptr_eq(&hits, &again),
+            "hit rectangles must be reused without allocation"
+        );
         assert!(hits.len() >= 2);
         assert!(hits[1].top > hits[0].top);
-        for hit in &hits {
+        for hit in hits.iter() {
             assert!(hit.left >= -0.01);
             assert!(
                 hit.left + hit.width <= 250.01,
@@ -551,7 +667,7 @@ mod tests {
             .unwrap();
         let ranges = lyrics::word_ranges(&line);
         for (start, len) in ranges {
-            let hit = Renderer::word_rects(&native, start, len)[0];
+            let hit = renderer.word_rects(&native, start, len)[0];
             let mut x = 0.;
             let mut y = 0.;
             let mut point = DWRITE_HIT_TEST_METRICS::default();
