@@ -1,0 +1,781 @@
+//! Native provider requests with bounded timeouts and independent backoff.
+use reqwest::{Client, RequestBuilder, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sirenuse_core::{
+    formats::*,
+    lrc::{parse_lrc, parse_plain},
+    match_track::*,
+    model::{Lyrics, LyricsSourceInfo, Track},
+    store,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+pub type ProviderResult = Result<Option<Lyrics>, ProviderError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderError {
+    pub message: String,
+    pub skipped: bool,
+}
+impl ProviderError {
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            skipped: false,
+        }
+    }
+    fn skipped(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            skipped: true,
+        }
+    }
+}
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for ProviderError {}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Tokens {
+    active: Option<String>,
+    bad: VecDeque<String>,
+}
+
+pub struct Providers {
+    client: Client,
+    backoff: Mutex<HashMap<String, Instant>>,
+    apple_ids: Mutex<HashMap<String, Option<u64>>>,
+    tokens: tokio::sync::Mutex<Tokens>,
+    token_path: PathBuf,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn s(value: &Value) -> &str {
+    value.as_str().unwrap_or_default()
+}
+fn n(value: &Value) -> u64 {
+    value.as_u64().unwrap_or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .unwrap_or(0.0)
+            .round() as u64
+    })
+}
+fn list(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn primary(track: &Track) -> &str {
+    track.artist.split(',').next().unwrap_or_default().trim()
+}
+fn seconds(track: &Track) -> String {
+    ((track.duration_ms as f64 / 1000.0).round() as u64).to_string()
+}
+fn found(lyrics: Lyrics) -> Option<Lyrics> {
+    (lyrics.quality() > 0).then_some(lyrics)
+}
+fn candidate(title: &Value, artist: &Value, duration_ms: u64) -> Candidate {
+    Candidate {
+        title: s(title).into(),
+        artists: vec![s(artist).into()],
+        duration_ms,
+    }
+}
+
+impl Providers {
+    pub fn new(data_dir: &std::path::Path) -> Result<Self, reqwest::Error> {
+        let token_path = data_dir.join("cache/musixmatch-token.json");
+        Ok(Self {
+            client: Client::builder()
+                .user_agent("Sirenuse/0.1.0")
+                .timeout(Duration::from_secs(7))
+                .build()?,
+            backoff: Mutex::default(),
+            apple_ids: Mutex::default(),
+            tokens: tokio::sync::Mutex::new(store::read_json(&token_path).unwrap_or_default()),
+            token_path,
+        })
+    }
+
+    fn paused(&self, id: &str) -> bool {
+        lock(&self.backoff).get(id).is_some_and(|until| *until > Instant::now())
+    }
+    fn pause(&self, id: &str, seconds: u64) {
+        lock(&self.backoff).insert(id.into(), Instant::now() + Duration::from_secs(seconds.min(86400)));
+    }
+
+    async fn response(&self, id: &str, request: RequestBuilder) -> Result<Option<reqwest::Response>, ProviderError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|_| ProviderError::error(format!("{id}: network request failed or timed out")))?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if matches!(status.as_u16(), 429 | 502 | 503 | 504) {
+            let retry = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0);
+            let seconds = match id {
+                "musixmatch" | "netease" => 300,
+                "unison" => 60,
+                "lrclib" => retry.unwrap_or(60),
+                "itunes" => 60,
+                _ => retry.unwrap_or(5).clamp(3, 30),
+            };
+            self.pause(id, seconds);
+            return Err(ProviderError::skipped(format!(
+                "{id}: HTTP {status}, paused {seconds}s"
+            )));
+        }
+        if id == "itunes" && status == StatusCode::FORBIDDEN {
+            self.pause(id, 60);
+            return Err(ProviderError::skipped("iTunes: paused 60s"));
+        }
+        if !status.is_success() {
+            return Err(ProviderError::error(format!("{id}: HTTP {status}")));
+        }
+        Ok(Some(response))
+    }
+
+    async fn json(&self, id: &str, request: RequestBuilder) -> Result<Option<Value>, ProviderError> {
+        let Some(response) = self.response(id, request).await? else {
+            return Ok(None);
+        };
+        response
+            .json()
+            .await
+            .map(Some)
+            .map_err(|_| ProviderError::error(format!("{id}: invalid JSON")))
+    }
+
+    pub async fn fetch(&self, id: &str, track: &Track) -> ProviderResult {
+        if self.paused(id) {
+            return Err(ProviderError::skipped(format!("{id}: backoff active")));
+        }
+        if track.title.trim().is_empty() {
+            return Err(ProviderError::skipped("Missing track title"));
+        }
+        let mut result = match id {
+            "paxsenix" => self.paxsenix(track).await,
+            "lyricsplus" => self.lyricsplus(track).await,
+            "unison" => self.unison(track).await,
+            "musixmatch" => self.musixmatch(track).await,
+            "netease" => self.netease(track).await,
+            "lrclib" => self.lrclib(track).await,
+            _ => Err(ProviderError::skipped(format!("Unknown provider: {id}"))),
+        };
+        if let Ok(Some(lyrics)) = &mut result {
+            lyrics.source = Some(LyricsSourceInfo {
+                provider: id.into(),
+                imported: false,
+            });
+        }
+        result
+    }
+
+    async fn paxsenix(&self, track: &Track) -> ProviderResult {
+        let key = format!("{}|{}", name_key(track), track.duration_ms);
+        let cached = lock(&self.apple_ids).get(&key).copied();
+        let id = if let Some(id) = cached {
+            id
+        } else {
+            if self.paused("itunes") {
+                return Err(ProviderError::skipped("iTunes backoff active"));
+            }
+            let Some(search) = self
+                .json(
+                    "itunes",
+                    self.client.get("https://itunes.apple.com/search").query(&[
+                        ("term", format!("{} {}", track.title, primary(track))),
+                        ("entity", "song".into()),
+                        ("limit", "15".into()),
+                    ]),
+                )
+                .await?
+            else {
+                return Ok(None);
+            };
+            let id = pick_itunes_song(list(&search["results"]), track).and_then(|v| v["trackId"].as_u64());
+            let mut ids = lock(&self.apple_ids);
+            if ids.len() >= 150 {
+                ids.clear();
+            }
+            ids.insert(key, id);
+            id
+        };
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        // The TTML store is independent of the overloaded live lyrics endpoint.
+        let response = self
+            .client
+            .get("https://lyrics.paxsenix.org/apple-music/lyrics")
+            .query(&[("id", id)])
+            .send()
+            .await;
+        let busy = response
+            .as_ref()
+            .map_or(true, |r| matches!(r.status().as_u16(), 429 | 502 | 503 | 504));
+        if busy {
+            let retry = response
+                .as_ref()
+                .ok()
+                .and_then(|r| r.headers().get("retry-after"))
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(5)
+                .clamp(3, 30);
+            let cache = self
+                .client
+                .get(format!("https://lyrics.paxsenix.org/apple-music/cache/{id}"))
+                .timeout(Duration::from_secs(6));
+            if let Ok(Some(response)) = self.response("paxsenix-cache", cache).await {
+                if let Ok(text) = response.text().await {
+                    if let Some(lyrics) = found(parse_ttml(&text, track.duration_ms)) {
+                        return Ok(Some(lyrics));
+                    }
+                }
+            }
+            self.pause("paxsenix", retry);
+            return Err(ProviderError::skipped("Paxsenix busy; TTML cache unavailable"));
+        }
+        let response = response.map_err(|_| ProviderError::error("Paxsenix network error"))?;
+        if matches!(response.status().as_u16(), 400 | 404) {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(ProviderError::error(format!("Paxsenix HTTP {}", response.status())));
+        }
+        let value = response
+            .json()
+            .await
+            .map_err(|_| ProviderError::error("Paxsenix invalid JSON"))?;
+        Ok(found(parse_paxsenix(&value, track.duration_ms)))
+    }
+
+    async fn lyricsplus(&self, track: &Track) -> ProviderResult {
+        let mut params = vec![
+            ("title", track.title.clone()),
+            ("artist", primary(track).into()),
+            ("source", "apple".into()),
+        ];
+        if !track.album.is_empty() {
+            params.push(("album", track.album.clone()));
+        }
+        if track.duration_ms > 0 {
+            params.push(("duration", seconds(track)));
+        }
+        let Some(value) = self
+            .json(
+                "lyricsplus",
+                self.client
+                    .get("https://lyricsplus.binimum.org/v2/lyrics/get")
+                    .timeout(Duration::from_secs(12))
+                    .query(&params),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let meta = &value["metadata"];
+        if !s(&meta["title"]).is_empty()
+            && !same_song(
+                track,
+                &candidate(
+                    &meta["title"],
+                    &meta["artist"],
+                    parse_clock(s(&meta["totalDuration"])).unwrap_or(0),
+                ),
+                5000,
+            )
+        {
+            return Ok(None);
+        }
+        Ok(found(parse_lyricsplus(&value, track.duration_ms)))
+    }
+
+    async fn unison(&self, track: &Track) -> ProviderResult {
+        let mut params = vec![
+            ("song", track.title.clone()),
+            ("artist", primary(track).into()),
+            ("duration", seconds(track)),
+        ];
+        if !track.album.is_empty() {
+            params.push(("album", track.album.clone()));
+        }
+        for attempt in 0..2 {
+            if let Some(value) = self
+                .json(
+                    "unison",
+                    self.client
+                        .get("https://unison.boidu.dev/lyrics")
+                        .header("Accept", "application/json")
+                        .query(&params),
+                )
+                .await?
+            {
+                if let Some(lyrics) = found(parse_unison(&value, track.duration_ms)) {
+                    return Ok(Some(lyrics));
+                }
+            }
+            if attempt > 0 || !params.iter().any(|(k, _)| *k == "album") {
+                break;
+            }
+            params.retain(|(k, _)| *k != "album");
+        }
+        Ok(None)
+    }
+
+    async fn token(&self) -> Result<String, ProviderError> {
+        let mut tokens = self.tokens.lock().await;
+        if let Some(token) = &tokens.active {
+            if valid_token(token) && !tokens.bad.contains(token) {
+                return Ok(token.clone());
+            }
+        }
+        if self.paused("musixmatch-token") {
+            return Err(ProviderError::skipped("Musixmatch token backoff active"));
+        }
+        let response = self
+            .json(
+                "musixmatch",
+                self.client
+                    .get("https://apic-appmobile.musixmatch.com/ws/1.1/token.get")
+                    .query(&[("app_id", "mac-ios-v2.0")]),
+            )
+            .await;
+        if let Ok(Some(value)) = response {
+            let token = s(&value["message"]["body"]["user_token"]);
+            if value["message"]["header"]["status_code"] == 200
+                && valid_token(token)
+                && !tokens.bad.iter().any(|s| s == token)
+            {
+                tokens.active = Some(token.into());
+                let _ = store::write_json_atomic(&self.token_path, &*tokens);
+                return Ok(token.into());
+            }
+        }
+        self.pause("musixmatch-token", 900);
+        Err(ProviderError::skipped(
+            "Musixmatch token unavailable; paused 15 minutes",
+        ))
+    }
+
+    async fn reject_token(&self, token: String) {
+        let mut tokens = self.tokens.lock().await;
+        if tokens.active.as_ref() == Some(&token) {
+            tokens.active = None;
+        }
+        tokens.bad.retain(|s| s != &token);
+        tokens.bad.push_back(token);
+        while tokens.bad.len() > 10 {
+            tokens.bad.pop_front();
+        }
+        let _ = store::write_json_atomic(&self.token_path, &*tokens);
+    }
+
+    async fn musixmatch(&self, track: &Track) -> ProviderResult {
+        for _ in 0..2 {
+            let token = self.token().await?;
+            let params = vec![
+                ("format", "json".into()),
+                ("namespace", "lyrics_richsynched".into()),
+                ("subtitle_format", "mxm".into()),
+                ("q_track", track.title.clone()),
+                ("q_artist", primary(track).into()),
+                ("q_artists", track.artist.clone()),
+                ("q_album", track.album.clone()),
+                ("q_duration", (track.duration_ms as f64 / 1000.0).to_string()),
+                ("f_subtitle_length", (track.duration_ms / 1000).to_string()),
+                ("app_id", "mac-ios-v2.0".into()),
+                ("optional_calls", "track.richsync".into()),
+                ("richsync_compact_type", "words".into()),
+                ("usertoken", token.clone()),
+            ];
+            let response = self
+                .client
+                .get("https://apic-appmobile.musixmatch.com/ws/1.1/macro.subtitles.get")
+                .query(&params)
+                .send()
+                .await
+                .map_err(|_| ProviderError::error("Musixmatch network error"))?;
+            if response.status() == StatusCode::UNAUTHORIZED {
+                self.reject_token(token).await;
+                continue;
+            }
+            if matches!(response.status().as_u16(), 429 | 502 | 503 | 504) {
+                self.pause("musixmatch", 300);
+                return Err(ProviderError::skipped("Musixmatch rate limited or busy"));
+            }
+            if !response.status().is_success() {
+                return Err(ProviderError::error(format!("Musixmatch HTTP {}", response.status())));
+            }
+            let value: Value = response
+                .json()
+                .await
+                .map_err(|_| ProviderError::error("Musixmatch invalid JSON"))?;
+            let message = &value["message"];
+            let calls = &message["body"]["macro_calls"];
+            let code = n(&calls["matcher.track.get"]["message"]["header"]["status_code"]);
+            if message["header"]["status_code"] == 401 || code == 401 {
+                self.reject_token(token).await;
+                continue;
+            }
+            if code == 404 {
+                return Ok(None);
+            }
+            if code != 200 {
+                return Err(ProviderError::error(format!("Musixmatch matcher status {code}")));
+            }
+            let matched = &calls["matcher.track.get"]["message"]["body"]["track"];
+            if !same_song(
+                track,
+                &candidate(
+                    &matched["track_name"],
+                    &matched["artist_name"],
+                    n(&matched["track_length"]).saturating_mul(1000),
+                ),
+                6000,
+            ) {
+                return Ok(None);
+            }
+            if matched["instrumental"] == 1 || calls["track.lyrics.get"]["message"]["body"]["lyrics"]["restricted"] == 1
+            {
+                return Ok(None);
+            }
+            return Ok(found(parse_musixmatch(&message["body"], track.duration_ms)));
+        }
+        Err(ProviderError::skipped("Musixmatch token rejected twice"))
+    }
+
+    async fn netease(&self, track: &Track) -> ProviderResult {
+        let Some(search) = self
+            .json(
+                "netease",
+                self.client.get("https://music.163.com/api/search/get").query(&[
+                    ("s", format!("{} {}", track.title, primary(track))),
+                    ("type", "1".into()),
+                    ("limit", "15".into()),
+                ]),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if search["code"] != 200 {
+            self.pause("netease", 300);
+            return Err(ProviderError::skipped("NetEase search failed; paused 5 minutes"));
+        }
+        let Some(song) = pick_netease_song(list(&search["result"]["songs"]), track) else {
+            return Ok(None);
+        };
+        let Some(value) = self
+            .json(
+                "netease",
+                self.client.get("https://music.163.com/api/song/lyric").query(&[
+                    ("id", n(&song["id"]).to_string()),
+                    ("lv", "1".into()),
+                    ("yv", "1".into()),
+                    ("tv", "-1".into()),
+                ]),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if value["code"].as_u64().is_some_and(|c| c != 200) {
+            self.pause("netease", 300);
+            return Err(ProviderError::skipped("NetEase lyrics failed; paused 5 minutes"));
+        }
+        let lrc = s(&value["lrc"]["lyric"]);
+        if value["nolyric"].as_bool() == Some(true)
+            || value["uncollected"].as_bool() == Some(true)
+            || is_netease_instrumental(lrc)
+        {
+            return Ok(None);
+        }
+        Ok(found(parse_yrc(s(&value["yrc"]["lyric"]), lrc, track.duration_ms)))
+    }
+
+    async fn lrclib(&self, track: &Track) -> ProviderResult {
+        let query = [
+            ("track_name", track.title.clone()),
+            ("artist_name", primary(track).into()),
+        ];
+        if track.duration_ms > 0 {
+            let Some(value) = self
+                .json(
+                    "lrclib",
+                    self.client
+                        .get("https://lrclib.net/api/get")
+                        .header("x-user-agent", "Sirenuse/0.1.0")
+                        .query(&query)
+                        .query(&[("album_name", track.album.clone()), ("duration", seconds(track))]),
+                )
+                .await?
+            else {
+                return self.lrclib_search(track, &query).await;
+            };
+            if lrclib_matches(track, &value) {
+                if value["instrumental"].as_bool() == Some(true) {
+                    return Ok(None);
+                }
+                if let Some(lyrics) = lrclib_lyrics(&value, track.duration_ms) {
+                    return Ok(Some(lyrics));
+                }
+            }
+        }
+        self.lrclib_search(track, &query).await
+    }
+
+    async fn lrclib_search(&self, track: &Track, query: &[(&str, String)]) -> ProviderResult {
+        let Some(values) = self
+            .json(
+                "lrclib",
+                self.client
+                    .get("https://lrclib.net/api/search")
+                    .header("x-user-agent", "Sirenuse/0.1.0")
+                    .query(query),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let best = list(&values)
+            .iter()
+            .filter(|v| lrclib_matches(track, v))
+            .max_by(|a, b| lrclib_score(track, a).total_cmp(&lrclib_score(track, b)));
+        Ok(best
+            .filter(|v| v["instrumental"].as_bool() != Some(true))
+            .and_then(|v| lrclib_lyrics(v, track.duration_ms)))
+    }
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && !token.starts_with("UpgradeOnly") && !token.chars().all(|c| c == '0')
+}
+
+pub fn pick_itunes_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Value> {
+    songs
+        .iter()
+        .filter(|v| {
+            s(&v["kind"]) == "song"
+                && same_song(
+                    track,
+                    &candidate(&v["trackName"], &v["artistName"], n(&v["trackTimeMillis"])),
+                    3000,
+                )
+        })
+        .max_by(|a, b| {
+            let score = |v: &Value| {
+                let diff = if track.duration_ms > 0 && n(&v["trackTimeMillis"]) > 0 {
+                    track.duration_ms.abs_diff(n(&v["trackTimeMillis"]))
+                } else {
+                    0
+                };
+                -(diff as f64) / 1000.0
+                    + if normalize_title(s(&v["trackName"])) == normalize_title(&track.title) {
+                        3.0
+                    } else {
+                        0.0
+                    }
+                    + if normalize_title(s(&v["collectionName"])) == normalize_title(&track.album) {
+                        1.0
+                    } else {
+                        0.0
+                    }
+            };
+            score(a).total_cmp(&score(b))
+        })
+}
+
+pub fn pick_netease_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Value> {
+    let score = |v: &Value| -> Option<f64> {
+        let duration = n(&v["duration"]);
+        let diff = if track.duration_ms > 0 && duration > 0 {
+            track.duration_ms.abs_diff(duration)
+        } else {
+            0
+        };
+        if diff > 3000 || !title_matches(&track.title, s(&v["name"])) {
+            return None;
+        }
+        let artists = if v["artists"].is_array() {
+            &v["artists"]
+        } else {
+            &v["ar"]
+        };
+        let artist_ok = artist_matches(
+            &track.artist,
+            &list(artists).iter().map(|a| s(&a["name"]).into()).collect::<Vec<_>>(),
+        );
+        let exact = normalize_title(&track.title) == normalize_title(s(&v["name"]));
+        if !artist_ok && !(exact && track.duration_ms > 0 && duration > 0 && diff <= 1500) {
+            return None;
+        }
+        let album = if v["album"].is_object() {
+            &v["album"]["name"]
+        } else {
+            &v["al"]["name"]
+        };
+        Some(
+            if artist_ok { 5.0 } else { 0.0 } - diff as f64 / 1000.0
+                + if exact { 2.0 } else { 0.0 }
+                + if normalize_title(s(album)) == normalize_title(&track.album) {
+                    1.0
+                } else {
+                    0.0
+                },
+        )
+    };
+    songs
+        .iter()
+        .filter_map(|v| score(v).map(|s| (v, s)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(v, _)| v)
+}
+fn lrclib_matches(track: &Track, value: &Value) -> bool {
+    same_song(
+        track,
+        &candidate(
+            &value["trackName"],
+            &value["artistName"],
+            (value["duration"].as_f64().unwrap_or(0.0) * 1000.0).round() as u64,
+        ),
+        5000,
+    )
+}
+fn lrclib_score(track: &Track, v: &Value) -> f64 {
+    -(track.duration_ms as f64 / 1000.0 - v["duration"].as_f64().unwrap_or(0.0)).abs() * 0.5
+        + if normalize_title(&track.title) == normalize_title(s(&v["trackName"])) {
+            2.0
+        } else {
+            0.0
+        }
+        + if !s(&v["syncedLyrics"]).is_empty() { 2.0 } else { 0.0 }
+}
+fn lrclib_lyrics(v: &Value, duration: u64) -> Option<Lyrics> {
+    found(parse_lrc(s(&v["syncedLyrics"]), duration)).or_else(|| found(parse_plain(s(&v["plainLyrics"]))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn matching_guards_and_token_validation() {
+        let track = Track {
+            title: "Blinding Lights".into(),
+            artist: "The Weeknd".into(),
+            duration_ms: 200040,
+            ..Track::default()
+        };
+        let songs = vec![
+            json!({"kind":"song","trackName":"Blinding Lights","artistName":"Cover Band","trackTimeMillis":200040}),
+            json!({"kind":"song","trackName":"Blinding Lights","artistName":"The Weeknd","trackTimeMillis":201000}),
+        ];
+        assert_eq!(pick_itunes_song(&songs, &track), Some(&songs[1]));
+        let songs = vec![
+            json!({"name":"Blinding Lights","artists":[{"name":"Alias"}],"duration":201000}),
+            json!({"name":"Wrong","artists":[{"name":"The Weeknd"}],"duration":200040}),
+        ];
+        assert_eq!(pick_netease_song(&songs, &track), Some(&songs[0]));
+        assert!(!valid_token("UpgradeOnly123"));
+        assert!(!valid_token("00000"));
+        assert!(valid_token("abc123"));
+    }
+    #[tokio::test]
+    async fn http_backoff_is_independent_and_retry_after_is_clamped() {
+        use std::io::{Read, Write};
+        for status in [429, 503] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut buf = [0; 2048];
+                let count = stream.read(&mut buf).unwrap();
+                let request = String::from_utf8_lossy(&buf[..count]);
+                assert!(request.contains("source=apple"));
+                assert!(request.to_lowercase().contains("user-agent: sirenuse/0.1.0"));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let providers = Providers::new(&std::env::temp_dir()).unwrap();
+            let error = providers
+                .json(
+                    "lyricsplus",
+                    providers
+                        .client
+                        .get(format!("http://{address}/lyrics"))
+                        .query(&[("source", "apple")]),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.skipped);
+            assert!(providers.paused("lyricsplus"));
+            assert!(!providers.paused("unison"));
+            let remaining = lock(&providers.backoff)["lyricsplus"].saturating_duration_since(Instant::now());
+            assert!(remaining <= Duration::from_secs(3) && remaining > Duration::from_secs(1));
+            server.join().unwrap();
+        }
+    }
+    #[tokio::test]
+    #[ignore = "Calls six live external services for two tracks"]
+    async fn live_provider_smoke() {
+        for (title, artist, duration_ms) in [
+            ("Blinding Lights", "The Weeknd", 200040),
+            ("chẳng phải tình đầu sao đau đến thế", "MIN", 263000),
+        ] {
+            let providers = Providers::new(&store::data_dir()).unwrap();
+            let track = Track {
+                title: title.into(),
+                artist: artist.into(),
+                duration_ms,
+                ..Track::default()
+            };
+            println!("TRACK {title} / {artist}");
+            for id in sirenuse_core::settings::KNOWN_PROVIDERS {
+                match providers.fetch(id, &track).await {
+                    Ok(Some(l)) => {
+                        assert!(l.quality() > 0);
+                        assert!(l.lines.windows(2).all(|pair| pair[0].time_ms <= pair[1].time_ms));
+                        assert!(
+                            l.lines
+                                .iter()
+                                .flat_map(|line| &line.words)
+                                .all(|word| word.end_ms >= word.time_ms)
+                        );
+                        println!(
+                            "{id}: {:?}, lines={}, words={}",
+                            l.sync,
+                            l.lines.iter().filter(|l| !l.gap).count(),
+                            l.lines.iter().map(|l| l.words.len()).sum::<usize>()
+                        );
+                    }
+                    Ok(None) => println!("{id}: notfound"),
+                    Err(e) => println!("{id}: {e}"),
+                }
+            }
+        }
+    }
+}

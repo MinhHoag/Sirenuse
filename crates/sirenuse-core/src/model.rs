@@ -79,6 +79,7 @@ pub enum Singer {
     Unspecified,
     Left,
     Right,
+    Group,
 }
 
 /// One timed word. `text` keeps its trailing whitespace so words join without guessing.
@@ -106,6 +107,10 @@ pub struct Line {
     pub singer: Singer,
     /// Instrumental gap marker (empty or note-only text).
     pub gap: bool,
+    #[serde(default)]
+    pub translated: Option<String>,
+    #[serde(default)]
+    pub romanized: Option<String>,
 }
 
 impl Line {
@@ -144,12 +149,29 @@ pub struct Lyrics {
     pub estimated: bool,
     pub lines: Vec<Line>,
     pub source: Option<LyricsSourceInfo>,
+    #[serde(default)]
+    pub meta: std::collections::BTreeMap<String, String>,
 }
 
 impl Lyrics {
+    pub fn quality(&self) -> u8 {
+        if self.lines.iter().all(|line| line.gap || line.text.is_empty()) { return 0; }
+        match self.sync {
+            LyricsSyncKind::Plain => 1,
+            LyricsSyncKind::Line => 2,
+            LyricsSyncKind::Word if self.estimated => 2,
+            LyricsSyncKind::Word => 3,
+        }
+    }
     /// Index of the last line with `time_ms <= pos_ms`, or `None` before the first line.
     pub fn line_index_at(&self, pos_ms: u64) -> Option<usize> {
         self.lines.partition_point(|l| l.time_ms <= pos_ms).checked_sub(1)
+    }
+}
+
+impl Line {
+    pub fn word_index_at(&self, pos_ms: u64) -> Option<usize> {
+        self.words.partition_point(|w| w.time_ms <= pos_ms).checked_sub(1)
     }
 }
 

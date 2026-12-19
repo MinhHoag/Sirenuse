@@ -5,4 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+sirenuse-core.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
