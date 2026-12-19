@@ -102,10 +102,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--settings" => {
-                println!(
-                    "Sirenuse Settings arrives in Milestone 2. Use the tray menu or Alt+I for controls."
-                );
-                return Ok(());
+                return sirenuse_settings::run_settings_window();
             }
             "--fullscreen" => {
                 println!(
@@ -227,8 +224,12 @@ impl Drop for Server {
     }
 }
 fn launch(flag: &str) {
+    use std::os::windows::process::CommandExt;
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg(flag).spawn();
+        let _ = std::process::Command::new(exe)
+            .arg(flag)
+            .creation_flags(windows::Win32::System::Threading::DETACHED_PROCESS.0)
+            .spawn();
     }
 }
 fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
