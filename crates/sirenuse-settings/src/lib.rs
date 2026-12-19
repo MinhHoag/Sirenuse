@@ -51,8 +51,8 @@ pub fn run_settings_window() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            .with_inner_size([780.0, 760.0])
-            .with_min_inner_size([620.0, 480.0]),
+            .with_inner_size([620.0, 620.0])
+            .with_min_inner_size([620.0, 560.0]),
         renderer: eframe::Renderer::Glow,
         vsync: true,
         ..Default::default()
@@ -567,7 +567,7 @@ impl SettingsApp {
             ui.radio_value(&mut a.theme, ThemeMode::Light, "Light");
             ui.radio_value(&mut a.theme, ThemeMode::System, "System");
         });
-        slider(ui, "Pill width (px)", &mut a.pill_width, 160..=1200);
+        slider(ui, "Pill width (px)", &mut a.pill_width, 260..=1200);
         slider(ui, "Pill height (px)", &mut a.pill_height, 24..=120);
         slider(
             ui,
@@ -845,7 +845,7 @@ impl SettingsApp {
             .as_ref()
             .map(|s| s.offset_ms - self.settings.lyrics.global_offset_ms)
             .unwrap_or(0);
-        ui.label(format!("Current track offset: {offset:+} ms"));
+        ui.label(format!("Current track offset: {}", format_offset(offset)));
         ui.add_enabled_ui(
             self.online && self.status.as_ref().is_some_and(|s| s.track.is_some()),
             |ui| {
@@ -1008,28 +1008,24 @@ fn slider<T: egui::emath::Numeric>(
 ) {
     ui.add(egui::Slider::new(value, range).text(label));
 }
+fn format_offset(offset: i32) -> String {
+    if offset == 0 {
+        "0 ms".into()
+    } else {
+        format!("{offset:+} ms")
+    }
+}
 fn caption_group(ui: &mut egui::Ui, title: &str, p: Palette, contents: impl FnOnce(&mut egui::Ui)) {
-    let frame = egui::Frame::new()
+    egui::Frame::new()
         .fill(p.appearance)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(10)
         .inner_margin(16)
-        .outer_margin(egui::Margin {
-            top: 12,
-            ..Default::default()
-        })
-        .show(ui, contents);
-    let pos = frame.response.rect.left_top() + egui::vec2(16.0, 0.0);
-    let galley =
-        ui.painter()
-            .layout_no_wrap(title.to_string(), egui::FontId::proportional(14.0), p.ink);
-    let rect = egui::Rect::from_min_size(
-        pos - egui::vec2(4.0, galley.size().y / 2.0),
-        galley.size() + egui::vec2(8.0, 0.0),
-    );
-    ui.painter().rect_filled(rect, 0.0, p.canvas);
-    ui.painter()
-        .galley(pos - egui::vec2(0.0, galley.size().y / 2.0), galley, p.ink);
+        .show(ui, |ui| {
+            ui.label(RichText::new(title).color(p.ink));
+            ui.add_space(8.0);
+            contents(ui);
+        });
 }
 impl eframe::App for SettingsApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1097,6 +1093,7 @@ impl eframe::App for SettingsApp {
                 .inner_margin(18)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
+                        .max_height(ui.available_height().max(0.))
                         .id_salt(self.tab)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {

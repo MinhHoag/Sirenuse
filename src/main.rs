@@ -91,6 +91,16 @@ fn attach_cli_console() -> Vec<MutexHandle> {
         redirected.into_iter().map(|(_, handle)| handle).collect()
     }
 }
+fn resolution_changed(
+    previous: &sirenuse_core::model::Track,
+    next: &sirenuse_core::model::Track,
+) -> bool {
+    previous.key() != next.key()
+        || previous.album != next.album
+        || (previous.duration_ms == 0) != (next.duration_ms == 0)
+        || previous.duration_ms.abs_diff(next.duration_ms) >= 1000
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(arg) = args.first() {
@@ -115,7 +125,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--toggle-controls" => IpcRequest::ToggleControls,
             _ => return Err(format!("Unknown option: {arg}. Use --help.").into()),
         };
-        match ipc::send_request(request)? {
+        let response = if matches!(request, IpcRequest::Status) {
+            let mut result = ipc::send_request(IpcRequest::Status);
+            for _ in 0..2 {
+                if result
+                    .as_ref()
+                    .is_ok_and(|r| !matches!(r, IpcResponse::Error { .. }))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+                result = ipc::send_request(IpcRequest::Status);
+            }
+            result?
+        } else {
+            ipc::send_request(request)?
+        };
+        match response {
             IpcResponse::Status { status } => println!("{}", serde_json::to_string(&status)?),
             IpcResponse::Error { message } => return Err(message.into()),
             IpcResponse::State { .. } => {}
@@ -318,7 +344,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                     let next = snap.unwrap_or_default();
                     let track_changed = next.track.key() != snapshot.track.key();
                     changed |= track_changed;
-                    if track_changed {
+                    if resolution_changed(&snapshot.track, &next.track) {
                         lyrics_worker.fetch(
                             next.track.clone(),
                             settings.clone(),
@@ -783,5 +809,30 @@ mod tests {
         assert!(
             patch_settings(&next, serde_json::json!({"typography":{"font_size":"bad"}})).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+    #[test]
+    fn recording_metadata_restarts_pending_resolution() {
+        let original = sirenuse_core::model::Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            ..Default::default()
+        };
+        let mut next = original.clone();
+        next.duration_ms = 180000;
+        assert!(resolution_changed(&original, &next));
+        let mut album = next.clone();
+        album.album = "Live recording".into();
+        assert!(resolution_changed(&next, &album));
+        album.duration_ms += 20;
+        assert!(!resolution_changed(&album, &{
+            let mut t = album.clone();
+            t.duration_ms += 20;
+            t
+        }));
     }
 }

@@ -6,7 +6,9 @@ use sirenuse_core::{
 
 pub fn prepared(lyrics: &Lyrics, settings: &Settings) -> Lyrics {
     if settings.typography.word_by_word && settings.typography.estimate_words {
-        sirenuse_core::lrc::estimate_words(lyrics)
+        let mut prepared = sirenuse_core::lrc::estimate_words(lyrics);
+        prepared.sync = lyrics.sync;
+        prepared
     } else {
         lyrics.clone()
     }
@@ -42,9 +44,31 @@ pub fn pan_target(width: f32, viewport: f32, left: f32, right: f32) -> f32 {
     anchor.clamp(0., (width - viewport).max(0.))
 }
 pub fn transition(elapsed: f32) -> (f32, f32) {
-    let p = (elapsed / 0.18).clamp(0., 1.);
+    let p = ((elapsed - 0.08) / 0.08).clamp(0., 1.);
     let e = p * p * (3. - 2. * p);
-    (e, (1. - e) * 10.)
+    (e, (1. - e) * 8.)
+}
+pub fn outgoing_alpha(elapsed: f32) -> f32 {
+    let p = (elapsed / 0.08).clamp(0., 1.);
+    1. - p * p * (3. - 2. * p)
+}
+pub fn word_ranges(line: &sirenuse_core::model::Line) -> Vec<(u32, u32)> {
+    let mut cursor = 0;
+    line.words
+        .iter()
+        .map(|word| {
+            let text = word.text.trim();
+            let Some(at) = line.text[cursor..].find(text) else {
+                return (0, 0);
+            };
+            let begin = cursor + at;
+            cursor = begin + text.len();
+            (
+                line.text[..begin].encode_utf16().count() as u32,
+                text.encode_utf16().count() as u32,
+            )
+        })
+        .collect()
 }
 #[derive(Clone, Copy, Debug)]
 pub struct WordFrame {
@@ -183,11 +207,26 @@ mod tests {
         assert!(pan_target(1000., 300., 500., 600.) > pan_target(1000., 300., 200., 300.));
     }
     #[test]
-    fn crossfade_finishes_at_180ms() {
-        assert_eq!(transition(0.), (0., 10.));
-        assert_eq!(transition(0.18), (1., 0.));
-        assert_eq!(transition(1.), (1., 0.));
-        assert!((transition(0.09).0 - 0.5).abs() < 0.001);
+    fn transition_never_overlays_outgoing_and_incoming() {
+        for tick in 0..=200 {
+            let elapsed = tick as f32 / 1000.;
+            assert_eq!(transition(elapsed).0 * outgoing_alpha(elapsed), 0.);
+        }
+        assert_eq!(transition(0.16), (1., 0.));
+        assert_eq!(outgoing_alpha(0.), 1.);
+    }
+    #[test]
+    fn canonical_ranges_trim_lrc_and_indented_ttml_boundaries() {
+        for l in [
+            parse_lrc("[00:01]<00:01>  Hello <00:02>world ", 5000),
+            sirenuse_core::formats::parse_ttml(
+                r#"<tt><p begin="1s">  <span begin="1s">Hello </span><span begin="2s">world </span></p></tt>"#,
+                5000,
+            ),
+        ] {
+            assert_eq!(l.lines[0].text, "Hello world");
+            assert_eq!(word_ranges(&l.lines[0]), vec![(0, 5), (6, 5)]);
+        }
     }
     #[test]
     fn all_nine_curves_are_finite_and_bounded() {

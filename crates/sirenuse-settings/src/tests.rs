@@ -84,3 +84,10 @@ fn queued_patches_keep_all_edits_and_latest_value() {
         serde_json::json!({"appearance":{"opacity":0.8,"pill_width":600},"behavior":{"edge_trigger_px":3}})
     );
 }
+
+#[test]
+fn zero_offset_has_no_plus_sign() {
+    assert_eq!(format_offset(0), "0 ms");
+    assert_eq!(format_offset(100), "+100 ms");
+    assert_eq!(format_offset(-100), "-100 ms");
+}

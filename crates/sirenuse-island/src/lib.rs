@@ -1,5 +1,6 @@
 //! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
 pub mod lyrics;
+mod render_controls;
 mod render_lyrics;
 use sirenuse_core::{
     model::{Line, Lyrics, PlaybackStatus, Track},
@@ -61,14 +62,14 @@ impl Capsule {
     }
 }
 pub fn target(state: IslandState, s: &Settings) -> Capsule {
-    let canvas = s.appearance.pill_width.max(460) as f32 + 32.0;
+    let canvas = s.appearance.pill_width.max(468) as f32 + 32.0;
     let (w, h, r) = match state {
         IslandState::Hidden => (0.0, 0.0, 0.0),
         IslandState::ThinLip => (120.0, 4.0, 2.0),
-        IslandState::ExpandedDrawer => (460.0, 168.0, 24.0),
+        IslandState::ExpandedDrawer => (468.0, 216.0, 24.0),
         _ => (
             s.appearance.pill_width as f32,
-            s.appearance.pill_height as f32,
+            s.appearance.pill_height.max(48) as f32,
             s.appearance.pill_radius as f32,
         ),
     };
@@ -83,6 +84,14 @@ pub fn target(state: IslandState, s: &Settings) -> Capsule {
         h,
         radius: r.min(h / 2.0),
     }
+}
+fn pill_text_viewport(c: Capsule, s: &Settings) -> D2D_RECT_F {
+    let left = if s.appearance.show_cover_art {
+        16. + (s.appearance.cover_art_size as f32).min(c.h - 22.) + 12.
+    } else {
+        16.
+    };
+    rect(c.x + left, 11., c.w - left - 48., c.h - 22.)
 }
 /// Frame-rate independent exponential ease, with an exact settled endpoint.
 pub fn ease(current: f32, target: f32, dt: f32) -> f32 {
@@ -119,17 +128,21 @@ struct Input {
     frame_dirty: bool,
     actions: VecDeque<Action>,
 }
-const BUTTONS: [(f32, f32, f32, f32, &str); 9] = [
-    (98., 68., 58., 30., "Prev"),
-    (162., 68., 82., 30., "Play"),
-    (250., 68., 58., 30., "Next"),
-    (20., 131., 68., 25., "-100ms"),
-    (153., 131., 68., 25., "+100ms"),
-    (227., 131., 52., 25., "Reset"),
-    (290., 131., 108., 25., "Inverted"),
-    (410., 18., 30., 28., "\u{2699}"),
-    (20., 78., 58., 22., "Refetch"),
+const BUTTONS: [(f32, f32, f32, f32, &str); 10] = [
+    (155., 184., 40., 32., "Prev"),
+    (214., 184., 40., 32., "Play"),
+    (273., 184., 40., 32., "Next"),
+    (174., 166., 28., 20., "-"),
+    (266., 166., 28., 20., "+"),
+    (202., 166., 64., 20., "Reset"),
+    (340., 66., 30., 30., "Mode"),
+    (386., 66., 30., 30., "Settings"),
+    (306., 66., 30., 30., "Refetch"),
+    (420., 66., 30., 30., "Close"),
 ];
+const SCRUB_LEFT: f32 = 18.;
+const SCRUB_WIDTH: f32 = 432.;
+const SCRUB_Y: f32 = 160.;
 fn button(c: Capsule, x: f32, y: f32) -> Option<usize> {
     BUTTONS
         .iter()
@@ -173,12 +186,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = xy();
                 if !st.drawer {
                     st.actions.push_back(Action::Toggle)
-                } else if (108.0..128.0).contains(&y)
-                    && x >= st.capsule.x + 20.
-                    && x <= st.capsule.x + 440.
+                } else if (SCRUB_Y - 5. ..SCRUB_Y + 7.).contains(&y)
+                    && x >= st.capsule.x + SCRUB_LEFT
+                    && x <= st.capsule.x + SCRUB_LEFT + SCRUB_WIDTH
                 {
                     st.scrubbing = true;
-                    st.scrub_fraction = ((x - st.capsule.x - 20.) / 420.).clamp(0., 1.);
+                    st.hover = Some(BUTTONS.len());
+                    st.scrub_fraction =
+                        ((x - st.capsule.x - SCRUB_LEFT) / SCRUB_WIDTH).clamp(0., 1.);
                     SetCapture(hwnd);
                 } else {
                     st.pressed = button(st.capsule, x, y);
@@ -187,16 +202,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let (x, y) = xy();
-                st.hover = button(st.capsule, x, y);
+                st.hover = button(st.capsule, x, y).or_else(|| {
+                    ((SCRUB_Y - 5. ..SCRUB_Y + 7.).contains(&y)
+                        && x >= st.capsule.x + SCRUB_LEFT
+                        && x <= st.capsule.x + SCRUB_LEFT + SCRUB_WIDTH)
+                        .then_some(BUTTONS.len())
+                });
                 if st.scrubbing {
-                    st.scrub_fraction = ((x - st.capsule.x - 20.) / 420.).clamp(0., 1.);
+                    st.scrub_fraction =
+                        ((x - st.capsule.x - SCRUB_LEFT) / SCRUB_WIDTH).clamp(0., 1.);
                 }
             }
             WM_LBUTTONUP => {
                 let (x, y) = xy();
                 if st.scrubbing {
                     st.actions.push_back(Action::Seek(
-                        ((x - st.capsule.x - 20.) / 420.).clamp(0., 1.),
+                        ((x - st.capsule.x - SCRUB_LEFT) / SCRUB_WIDTH).clamp(0., 1.),
                     ));
                     st.scrubbing = false;
                 } else if st.pressed == button(st.capsule, x, y) {
@@ -210,7 +231,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             5 => Action::ResetOffset,
                             6 => Action::Mode,
                             7 => Action::Settings,
-                            _ => Action::RefetchLyrics,
+                            8 => Action::RefetchLyrics,
+                            _ => Action::Toggle,
                         };
                         st.actions.push_back(a);
                     }
@@ -311,8 +333,8 @@ impl Island {
     pub fn configure(&mut self, s: &Settings, bounds: (i32, i32, i32), dpi: u32) -> Result<()> {
         unsafe {
             let scale = dpi as f32 / 96.;
-            let width = ((s.appearance.pill_width.max(460) + 32) as f32 * scale).ceil() as u32;
-            let height = (192. * scale).ceil() as u32;
+            let width = ((s.appearance.pill_width.max(468) + 32) as f32 * scale).ceil() as u32;
+            let height = (244. * scale).ceil() as u32;
             let origin = (bounds.0 + (bounds.2 - width as i32) / 2, bounds.1);
             let geometry_changed = self.width != width
                 || self.height != height
@@ -360,7 +382,11 @@ impl Island {
     }
     pub fn update(&mut self, p: PolicyOutput, s: &Settings, dt: Duration) -> bool {
         unsafe {
-            let t = target(p.state, s);
+            let mut t = target(p.state, s);
+            if p.state == IslandState::LyricsPill {
+                t.h =
+                    t.h.max(self.gpu.as_ref().map_or(48., |gpu| gpu.desired_pill_height));
+            }
             let old = (self.current, self.opacity);
             self.current = Capsule {
                 x: ease(self.current.x, t.x, dt.as_secs_f32()),
@@ -473,7 +499,13 @@ impl Island {
             self.dirty = true;
             return Err(e);
         }
-        self.dirty = false;
+        self.dirty = p.state == IslandState::LyricsPill
+            && self.gpu.as_ref().is_some_and(|gpu| {
+                (self.current.h
+                    - (s.appearance.pill_height.max(48) as f32).max(gpu.desired_pill_height))
+                .abs()
+                    >= 0.04
+            });
         Ok(())
     }
 }
@@ -523,9 +555,18 @@ struct Renderer {
     active_line: Option<usize>,
     previous_line: Option<Line>,
     line_entered: Instant,
-    pan: f32,
-    lyric_frame: Instant,
-    layouts: RefCell<Vec<(String, u32, u32, String, IDWriteTextLayout, f32)>>,
+    layouts: RefCell<Vec<CachedLayout>>,
+    desired_pill_height: f32,
+}
+struct CachedLayout {
+    text: String,
+    size: f32,
+    weight: u32,
+    family: String,
+    width: f32,
+    align: TextAlign,
+    layout: IDWriteTextLayout,
+    metrics: DWRITE_TEXT_METRICS,
 }
 impl Renderer {
     fn new(hwnd: HWND, width: u32, height: u32, scale: f32) -> Result<Self> {
@@ -614,9 +655,8 @@ impl Renderer {
                 active_line: None,
                 previous_line: None,
                 line_entered: Instant::now() - Duration::from_secs(1),
-                pan: 0.,
-                lyric_frame: Instant::now(),
                 layouts: RefCell::new(Vec::new()),
+                desired_pill_height: 48.,
             })
         }
     }
@@ -691,7 +731,7 @@ impl Renderer {
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             let brush = self
                 .context
-                .CreateSolidColorBrush(&color(1., 1., 1., if muted { 0.58 } else { 0.96 }), None)?;
+                .CreateSolidColorBrush(&self.warm_color(if muted { 0.58 } else { 0.96 }), None)?;
             let utf: Vec<u16> = text.encode_utf16().collect();
             self.context.DrawText(
                 &utf,
@@ -723,6 +763,7 @@ impl Renderer {
         lyrics_status: &str,
     ) -> Result<()> {
         unsafe {
+            self.desired_pill_height = 48.;
             let rt: ID2D1RenderTarget = self.context.cast()?;
             let translate = Matrix3x2 {
                 M32: c.y,
@@ -735,7 +776,6 @@ impl Renderer {
                 self.track_entered = Instant::now();
                 self.active_line = None;
                 self.previous_line = None;
-                self.pan = 0.;
             }
             let bytes = art.unwrap_or_default();
             if bytes != self.art_bytes {
@@ -868,8 +908,56 @@ impl Renderer {
                     None,
                 )?;
                 rt.FillRectangle(&shape.rect, &scrim);
+                let stops = rt.CreateGradientStopCollection(
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.,
+                            color: color(0., 0., 0., 0.03),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 0.55,
+                            color: color(0., 0., 0., 0.17),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.,
+                            color: color(0., 0., 0., 0.26),
+                        },
+                    ],
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let shade = rt.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2 { X: c.x, Y: 0. },
+                        endPoint: Vector2 { X: c.x, Y: c.h },
+                    },
+                    None,
+                    &stops,
+                )?;
+                rt.FillRectangle(&shape.rect, &shade);
                 rt.PopLayer();
-                let rim = rt.CreateSolidColorBrush(&color(1., 1., 1., 0.14), None)?;
+                let rim_stops = rt.CreateGradientStopCollection(
+                    &[
+                        D2D1_GRADIENT_STOP {
+                            position: 0.,
+                            color: color(1., 1., 1., 0.24),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.,
+                            color: color(1., 1., 1., 0.025),
+                        },
+                    ],
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let rim = rt.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2 { X: c.x, Y: 0. },
+                        endPoint: Vector2 { X: c.x, Y: c.h },
+                    },
+                    None,
+                    &rim_stops,
+                )?;
                 rt.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: rect(c.x + 0.5, 0.5, (c.w - 1.).max(0.), (c.h - 1.).max(0.)),
@@ -881,152 +969,175 @@ impl Renderer {
                     None,
                 );
                 if p.state == IslandState::ExpandedDrawer && c.h > 140. {
-                    self.cover(&rt, rect(c.x + 22., 18., 56., 56.))?;
-                    self.text(&track.title, rect(c.x + 98., 14., 300., 25.), 18., false, s)?;
-                    self.text(&track.artist, rect(c.x + 98., 38., 285., 20.), 12., true, s)?;
-                    let badge = rt.CreateSolidColorBrush(&color(0.06, 0.06, 0.07, 0.6), None)?;
+                    self.cover(&rt, rect(c.x + 18., 14., 44., 44.))?;
+                    let badge = rt.CreateSolidColorBrush(&color(1., 1., 1., 0.10), None)?;
                     rt.FillRoundedRectangle(
                         &Capsule {
-                            x: c.x + 318.,
-                            y: 71.,
-                            w: 120.,
-                            h: 24.,
-                            radius: 7.,
+                            x: c.x + 86.,
+                            y: 16.,
+                            w: 296.,
+                            h: 26.,
+                            radius: 13.,
                         }
                         .rounded(),
                         &badge,
                     );
                     self.text_aligned(
-                        &friendly_source(&track.source_app),
-                        rect(c.x + 326., 73., 104., 20.),
-                        10.,
-                        true,
+                        &lyrics_badge(&track.source_app, lyrics, lyrics_status),
+                        rect(c.x + 98., 16., 272., 26.),
+                        11.,
+                        false,
                         s,
                         true,
                     )?;
-                    let label = lyrics
-                        .map(|l| {
-                            format!(
-                                "{} \u{00b7} {:?}",
-                                l.source.as_ref().map_or("Lyrics", |s| s.provider.as_str()),
-                                l.sync
-                            )
-                        })
-                        .unwrap_or_else(|| {
-                            if lyrics_status == "searching" {
-                                "Searching...".into()
-                            } else {
-                                "No lyrics".into()
-                            }
-                        });
-                    self.text(&label, rect(c.x + 180., 100., 255., 12.), 9., true, s)?;
-                    for (i, &(x, y, w, h, label)) in BUTTONS.iter().enumerate() {
-                        let fill = if hover.1 == Some(i) {
-                            0.12
-                        } else if hover.0 == Some(i) {
-                            0.26
+                    self.equalizer(
+                        &rt,
+                        c.x + c.w - 36.,
+                        29.,
+                        time,
+                        status == PlaybackStatus::Playing,
+                    )?;
+                    self.text(&track.title, rect(c.x + 18., 64., 278., 23.), 17., false, s)?;
+                    self.text(&track.artist, rect(c.x + 18., 87., 278., 16.), 11., true, s)?;
+                    let icon = rt.CreateSolidColorBrush(&self.warm_color(0.82), None)?;
+                    rt.DrawLine(
+                        Vector2 {
+                            X: c.x + 378.,
+                            Y: 72.,
+                        },
+                        Vector2 {
+                            X: c.x + 378.,
+                            Y: 90.,
+                        },
+                        &icon,
+                        1.,
+                        None,
+                    );
+                    for (i, &(x, y, w, h, _)) in BUTTONS.iter().enumerate() {
+                        if hover.0 == Some(i) || hover.1 == Some(i) {
+                            let wash = rt.CreateSolidColorBrush(
+                                &color(1., 1., 1., if hover.1 == Some(i) { 0.18 } else { 0.09 }),
+                                None,
+                            )?;
+                            rt.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: Vector2 {
+                                        X: c.x + x + w / 2.,
+                                        Y: y + h / 2.,
+                                    },
+                                    radiusX: h / 2.,
+                                    radiusY: h / 2.,
+                                },
+                                &wash,
+                            );
+                        }
+                        if i == 5 {
+                            self.text_aligned(
+                                &format_offset(offset),
+                                rect(c.x + x, y, w, h),
+                                11.,
+                                true,
+                                s,
+                                true,
+                            )?;
                         } else {
-                            0.17
-                        };
-                        let brush =
-                            rt.CreateSolidColorBrush(&color(fill, fill, fill + 0.01, 0.85), None)?;
-                        rt.FillRoundedRectangle(
-                            &Capsule {
-                                x: c.x + x,
-                                y,
-                                w,
-                                h,
-                                radius: 8.,
-                            }
-                            .rounded(),
-                            &brush,
-                        );
-                        let label = if i == 1 {
-                            if status == PlaybackStatus::Playing {
-                                "Pause"
-                            } else {
-                                "Play"
-                            }
-                        } else if i == 6 {
-                            if s.behavior.mode == sirenuse_core::settings::BehaviorMode::Classic {
-                                "Classic"
-                            } else {
-                                "Inverted"
-                            }
-                        } else {
-                            label
-                        };
-                        self.text_aligned(label, rect(c.x + x, y, w, h), 11., false, s, true)?;
+                            self.control(
+                                &rt,
+                                i,
+                                c.x + x + w / 2.,
+                                y + h / 2.,
+                                status == PlaybackStatus::Playing,
+                                s,
+                            )?;
+                        }
                     }
-                    let bar = rect(c.x + 20., 113., 420., 4.);
-                    let brush = rt.CreateSolidColorBrush(&color(1., 1., 1., 0.18), None)?;
-                    rt.FillRectangle(&bar, &brush);
-                    brush.SetColor(&color(1., 1., 1., 0.8));
+                    if let Some(lyrics) = lyrics {
+                        let mut preview = s.clone();
+                        preview.typography.font_size = 14.;
+                        preview.typography.text_align = TextAlign::Left;
+                        preview.typography.second_line =
+                            sirenuse_core::settings::SecondLineMode::NextLine;
+                        self.draw_lyrics(
+                            lyrics,
+                            pos.saturating_add_signed(
+                                offset as i64 + sirenuse_core::clock::MINI_LEAD_MS,
+                            ),
+                            rect(c.x + 18., 109., 432., 46.),
+                            &preview,
+                            time,
+                            status == PlaybackStatus::Playing,
+                        )?;
+                    }
+                    let bar = Capsule {
+                        x: c.x + SCRUB_LEFT,
+                        y: SCRUB_Y,
+                        w: SCRUB_WIDTH,
+                        h: 4.,
+                        radius: 2.,
+                    };
+                    let brush = rt.CreateSolidColorBrush(&self.warm_color(0.20), None)?;
+                    rt.FillRoundedRectangle(&bar.rounded(), &brush);
                     let f = if track.duration_ms > 0 {
                         pos as f32 / track.duration_ms as f32
                     } else {
                         0.
-                    };
-                    rt.FillRectangle(&rect(bar.left, bar.top, 420. * f.clamp(0., 1.), 4.), &brush);
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 {
-                                X: bar.left + 420. * f.clamp(0., 1.),
-                                Y: bar.top + 2.,
-                            },
-                            radiusX: 4.,
-                            radiusY: 4.,
-                        },
+                    }
+                    .clamp(0., 1.);
+                    brush.SetColor(&self.warm_color(0.83));
+                    rt.FillRoundedRectangle(
+                        &Capsule {
+                            w: SCRUB_WIDTH * f,
+                            ..bar
+                        }
+                        .rounded(),
                         &brush,
                     );
-                    self.text(
-                        &format!("{} / {}", stamp(pos), stamp(track.duration_ms)),
-                        rect(c.x + 20., 100., 160., 12.),
-                        10.,
-                        true,
-                        s,
-                    )?;
-                    self.text(
-                        &format_offset(offset),
-                        rect(c.x + 94., 131., 60., 25.),
+                    if hover.0.is_some() || hover.1.is_some() {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 {
+                                    X: bar.x + SCRUB_WIDTH * f,
+                                    Y: bar.y + 2.,
+                                },
+                                radiusX: 3.5,
+                                radiusY: 3.5,
+                            },
+                            &brush,
+                        );
+                    }
+                    self.text(&stamp(pos), rect(c.x + 18., 166., 90., 20.), 11., true, s)?;
+                    self.text_aligned(
+                        &format!("-{}", stamp(track.duration_ms.saturating_sub(pos))),
+                        rect(c.x + 378., 166., 72., 20.),
                         11.,
                         true,
                         s,
+                        true,
                     )?;
                 } else if c.h > 22.
                     && matches!(p.state, IslandState::LyricsPill | IslandState::SongPeek)
                 {
                     let cover = if s.appearance.show_cover_art {
-                        let z = (s.appearance.cover_art_size as f32).min(c.h - 12.);
-                        self.cover(&rt, rect(c.x + 12., (c.h - z) / 2., z, z))?;
-                        z + 24.
+                        let z = (s.appearance.cover_art_size as f32).min(c.h - 22.);
+                        self.cover(&rt, rect(c.x + 16., (c.h - z) / 2., z, z))?;
+                        z + 28.
                     } else {
-                        18.
+                        16.
                     };
-                    if lyric.is_none() && status == PlaybackStatus::Playing {
-                        let pulse = rt.CreateSolidColorBrush(
-                            &color(1., 1., 1., 0.5 + 0.2 * (time * 2.5).sin()),
-                            None,
-                        )?;
-                        rt.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: Vector2 {
-                                    X: c.x + c.w - 12.,
-                                    Y: c.h / 2.,
-                                },
-                                radiusX: 2.,
-                                radiusY: 2.,
-                            },
-                            &pulse,
-                        );
-                    }
+                    self.equalizer(
+                        &rt,
+                        c.x + c.w - 36.,
+                        c.h / 2.,
+                        time,
+                        status == PlaybackStatus::Playing,
+                    )?;
                     let effective = pos
                         .saturating_add_signed(offset as i64 + sirenuse_core::clock::MINI_LEAD_MS);
                     let has_lyrics = if let Some(lyrics) = lyrics {
                         self.draw_lyrics(
                             lyrics,
                             effective,
-                            rect(c.x + cover, 5., c.w - cover - 18., c.h - 10.),
+                            pill_text_viewport(c, s),
                             s,
                             time,
                             status == PlaybackStatus::Playing,
@@ -1048,7 +1159,7 @@ impl Renderer {
                             rect(
                                 c.x + cover + slide,
                                 4.,
-                                c.w - cover - 18. - slide,
+                                c.w - cover - 48. - slide,
                                 c.h * 0.55,
                             ),
                             s.typography.font_size,
@@ -1166,11 +1277,29 @@ fn friendly_source(app: &str) -> String {
         .trim_end_matches(".exe")
         .to_string()
 }
+fn lyrics_badge(app: &str, lyrics: Option<&Lyrics>, status: &str) -> String {
+    let player = friendly_source(app);
+    match lyrics {
+        Some(l) => format!(
+            "{player} \u{00b7} {} \u{00b7} {:?}",
+            l.source.as_ref().map_or("Lyrics", |s| s.provider.as_str()),
+            l.sync
+        ),
+        None => format!(
+            "{player} \u{00b7} {}",
+            if status == "searching" {
+                "Searching..."
+            } else {
+                "No lyrics"
+            }
+        ),
+    }
+}
 fn format_offset(offset: i32) -> String {
     if offset == 0 {
-        "0ms".into()
+        "0.0s".into()
     } else {
-        format!("{offset:+}ms")
+        format!("{:+.1}s", offset as f32 / 1000.)
     }
 }
 fn stamp(ms: u64) -> String {
@@ -1198,6 +1327,15 @@ pub fn wait(ms: u32) {
 mod tests {
     use super::*;
     #[test]
+    fn estimated_words_keep_true_line_badge() {
+        let line = sirenuse_core::lrc::parse_lrc("[00:01]Hello world", 5000);
+        let prepared = lyrics::prepared(&line, &Settings::default());
+        assert!(prepared.estimated);
+        assert!(lyrics_badge("spotify.exe", Some(&prepared), "loaded").ends_with("Line"));
+        let word = sirenuse_core::lrc::parse_lrc("[00:01]<00:01>Hello <00:02>world", 5000);
+        assert!(lyrics_badge("spotify.exe", Some(&word), "loaded").ends_with("Word"));
+    }
+    #[test]
     fn friendly_sources_and_offsets() {
         for (raw, expected) in [
             ("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"),
@@ -1211,9 +1349,9 @@ mod tests {
         ] {
             assert_eq!(friendly_source(raw), expected);
         }
-        assert_eq!(format_offset(0), "0ms");
-        assert_eq!(format_offset(100), "+100ms");
-        assert_eq!(format_offset(-100), "-100ms");
+        assert_eq!(format_offset(0), "0.0s");
+        assert_eq!(format_offset(100), "+0.1s");
+        assert_eq!(format_offset(-100), "-0.1s");
     }
     #[test]
     fn rounded_hit_test_excludes_canvas_and_corners() {
@@ -1239,8 +1377,8 @@ mod tests {
             IslandState::ExpandedDrawer,
         ] {
             let c = target(state, &s);
-            assert!((2. * c.x + c.w - (s.appearance.pill_width.max(460) + 32) as f32).abs() < 0.01);
-            assert!(c.h <= 168.);
+            assert!((2. * c.x + c.w - (s.appearance.pill_width.max(468) + 32) as f32).abs() < 0.01);
+            assert!(c.h <= 216.);
         }
     }
     #[test]
@@ -1328,6 +1466,11 @@ mod tests {
         let mut island = Island::new().unwrap();
         let settings = Settings::default();
         island.configure(&settings, (300, 300, 600), 96).unwrap();
+        let sample = sirenuse_core::lrc::parse_lrc(
+            "[00:01]<00:01>I'll be loving you <00:05>that's what I want to do every single day\n[00:10]It seems you don't know",
+            180000,
+        );
+        island.set_lyrics(Some(&sample), "loaded", &settings);
         let foreground = unsafe { GetForegroundWindow() };
         let point = |x, y| POINT { x, y };
         let hit = |x, y| unsafe { WindowFromPoint(point(x, y)) };
@@ -1356,23 +1499,30 @@ mod tests {
             for _ in 0..100 {
                 island.update(output, &settings, Duration::from_millis(33));
             }
-            island
-                .render(
-                    &settings,
-                    output,
-                    &Track {
-                        title: "Composition".into(),
-                        artist: "Test".into(),
-                        ..Default::default()
-                    },
-                    PlaybackStatus::Paused,
-                    0,
-                    0,
-                    None,
-                    None,
-                    0.,
-                )
-                .unwrap();
+            for _ in 0..2 {
+                for _ in 0..100 {
+                    island.update(output, &settings, Duration::from_millis(33));
+                }
+                island
+                    .render(
+                        &settings,
+                        output,
+                        &Track {
+                            title: "Loving You".into(),
+                            artist: "Michael Jackson".into(),
+                            source_app: "spotify.exe".into(),
+                            duration_ms: 180000,
+                            ..Default::default()
+                        },
+                        PlaybackStatus::Paused,
+                        4000,
+                        0,
+                        None,
+                        None,
+                        0.,
+                    )
+                    .unwrap();
+            }
             pump_messages();
             unsafe {
                 let _ = windows::Win32::Graphics::Dwm::DwmFlush();
@@ -1381,6 +1531,12 @@ mod tests {
             match state {
                 IslandState::Hidden => assert_eq!(hit(600, 326), backing),
                 IslandState::LyricsPill | IslandState::SongPeek => {
+                    if state == IslandState::LyricsPill {
+                        assert!(
+                            island.current.h >= 68.,
+                            "wrapped paused lyrics must breathe taller"
+                        );
+                    }
                     assert_eq!(hit(600, 326), backing, "pill must pass cross-process input");
                     assert_ne!(
                         pixel(600, 326),
@@ -1617,6 +1773,7 @@ mod tests {
             Action::Mode,
             Action::Settings,
             Action::RefetchLyrics,
+            Action::Toggle,
         ]
         .into_iter()
         .enumerate()
@@ -1634,7 +1791,10 @@ mod tests {
                 island.hwnd,
                 WM_LBUTTONDOWN,
                 None,
-                Some(click(island.current.x + 230., island.current.y + 115.)),
+                Some(click(
+                    island.current.x + SCRUB_LEFT + SCRUB_WIDTH * 0.5,
+                    island.current.y + SCRUB_Y + 2.,
+                )),
             );
             assert!(island.scrubbing());
             assert!(
@@ -1646,7 +1806,10 @@ mod tests {
                 island.hwnd,
                 WM_MOUSEMOVE,
                 None,
-                Some(click(island.current.x + 335., island.current.y + 115.)),
+                Some(click(
+                    island.current.x + SCRUB_LEFT + SCRUB_WIDTH * 0.75,
+                    island.current.y + SCRUB_Y + 2.,
+                )),
             );
             assert!(
                 island.input.frame_dirty,
@@ -1657,14 +1820,20 @@ mod tests {
                 island.hwnd,
                 WM_MOUSEMOVE,
                 None,
-                Some(click(island.current.x + 230., island.current.y + 115.)),
+                Some(click(
+                    island.current.x + SCRUB_LEFT + SCRUB_WIDTH * 0.5,
+                    island.current.y + SCRUB_Y + 2.,
+                )),
             );
             assert_eq!(island.preview_position(180000, 0), 90000);
             SendMessageW(
                 island.hwnd,
                 WM_LBUTTONUP,
                 None,
-                Some(click(island.current.x + 440., island.current.y + 115.)),
+                Some(click(
+                    island.current.x + SCRUB_LEFT + SCRUB_WIDTH,
+                    island.current.y + SCRUB_Y + 2.,
+                )),
             );
         }
         assert!(!island.scrubbing());

@@ -336,7 +336,7 @@ impl Settings {
         }
 
         let a = &mut self.appearance;
-        a.pill_width = a.pill_width.clamp(160, 1200);
+        a.pill_width = a.pill_width.clamp(260, 1200);
         a.pill_height = a.pill_height.clamp(24, 120);
         a.pill_radius = a.pill_radius.min(a.pill_height / 2);
         a.opacity = clamp_f32(a.opacity, 0.2, 1.0, 0.92);
@@ -435,6 +435,7 @@ mod tests {
         s.behavior.dodge_zone_px = 9999;
         s.behavior.monitor_id = Some("  ".into());
         s.behavior.hotkeys.toggle_controls = String::new();
+        s.appearance.pill_width = 165;
         s.appearance.opacity = 0.05;
         s.appearance.darkening = f32::NAN;
         s.appearance.pill_height = 40;
@@ -451,6 +452,7 @@ mod tests {
         assert_eq!(s.behavior.dodge_zone_px, 200);
         assert_eq!(s.behavior.monitor_id, None);
         assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
+        assert_eq!(s.appearance.pill_width, 260);
         assert_eq!(s.appearance.opacity, 0.2);
         assert_eq!(s.appearance.darkening, 0.35);
         assert_eq!(s.appearance.pill_radius, 20);

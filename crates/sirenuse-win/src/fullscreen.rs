@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, GetWindowLongPtrW, GWL_STYLE, WS_CAPTION, WS_THICKFRAME, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, GetWindowLongPtrW, GWL_STYLE, WS_CAPTION, WS_THICKFRAME, MONITORINFOF_PRIMARY};
 use windows::core::BOOL;
 
 /// Desktop and shell surfaces that span a monitor without being a fullscreen app.
@@ -37,6 +37,11 @@ pub fn detect_fullscreen() -> FullscreenKind {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return FullscreenKind::None;
+        }
+        let mut title = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+        if from_wide(&title[..len]) == "Sirenuse Settings" {
             return FullscreenKind::None;
         }
         // Auto-hidden taskbars can make the shell report BUSY for a maximized window.

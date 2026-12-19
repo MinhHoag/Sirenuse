@@ -121,10 +121,11 @@ impl LyricsWorker {
             dirty = true;
             match event {
                 ResolveEvent::Lyrics(lyrics) => {
-                    if self
-                        .lyrics
-                        .as_ref()
-                        .is_none_or(|current| lyrics.quality() >= current.quality())
+                    if lyrics.source.as_ref().is_some_and(|source| source.imported)
+                        || self
+                            .lyrics
+                            .as_ref()
+                            .is_none_or(|current| lyrics.quality() >= current.quality())
                     {
                         self.lyrics = Some(lyrics);
                     }
@@ -166,6 +167,34 @@ impl Drop for LyricsWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imported_line_and_plain_replace_provider_word_lyrics() {
+        let mut worker = LyricsWorker::new().unwrap();
+        for text in ["[00:01]local line", "local plain"] {
+            let mut provider =
+                sirenuse_core::lrc::parse_lrc("[00:01]<00:01>provider <00:02>words", 5000);
+            provider.source = Some(sirenuse_core::model::LyricsSourceInfo {
+                provider: "provider".into(),
+                imported: false,
+            });
+            worker.lyrics = Some(provider);
+            let mut local = if text.starts_with('[') {
+                sirenuse_core::lrc::parse_lrc(text, 5000)
+            } else {
+                sirenuse_core::lrc::parse_plain(text)
+            };
+            local.source = Some(sirenuse_core::model::LyricsSourceInfo {
+                provider: "local".into(),
+                imported: true,
+            });
+            worker
+                .tx
+                .send((worker.generation, ResolveEvent::Lyrics(local.clone())))
+                .unwrap();
+            assert!(worker.poll());
+            assert_eq!(worker.lyrics, Some(local));
+        }
+    }
     #[test]
     fn worker_loads_local_and_discards_stale_generations_without_blocking_ui() {
         let dir = std::env::temp_dir().join(format!("sirenuse-worker-{}", std::process::id()));

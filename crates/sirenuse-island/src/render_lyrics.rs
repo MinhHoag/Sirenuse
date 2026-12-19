@@ -6,16 +6,18 @@ impl Renderer {
         text: &str,
         size: f32,
         s: &Settings,
-    ) -> Result<(IDWriteTextLayout, f32)> {
-        if let Some((_, _, _, _, layout, width)) =
-            self.layouts.borrow().iter().find(|(t, z, w, f, _, _)| {
-                t == text
-                    && *z == size.to_bits()
-                    && *w == s.typography.font_weight
-                    && f == &s.typography.font_family
-            })
-        {
-            return Ok((layout.clone(), *width));
+        width: f32,
+    ) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+        let width = width.max(1.);
+        if let Some(entry) = self.layouts.borrow().iter().find(|e| {
+            e.text == text
+                && e.size == size
+                && e.weight == s.typography.font_weight
+                && e.family == s.typography.font_family
+                && e.width == width
+                && e.align == s.typography.text_align
+        }) {
+            return Ok((entry.layout.clone(), entry.metrics));
         }
         unsafe {
             let family: Vec<u16> = s
@@ -24,49 +26,68 @@ impl Renderer {
                 .encode_utf16()
                 .chain(Some(0))
                 .collect();
-            let format = self
-                .write
-                .CreateTextFormat(
-                    windows::core::PCWSTR(family.as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT(s.typography.font_weight as i32),
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )
-                .or_else(|_| {
-                    self.write.CreateTextFormat(
-                        w!("Segoe UI"),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size,
-                        w!("en-us"),
-                    )
-                })?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let format = self.write.CreateTextFormat(
+                windows::core::PCWSTR(family.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT(s.typography.font_weight as i32),
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            format.SetTextAlignment(match s.typography.text_align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            let spacing = size * 1.35 + 4.;
+            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, spacing, size * 1.05)?;
             let utf: Vec<u16> = text.encode_utf16().collect();
             let layout = self
                 .write
-                .CreateTextLayout(&utf, &format, 32768., size * 1.5)?;
+                .CreateTextLayout(&utf, &format, width, spacing * 2.)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
-            let width = metrics.widthIncludingTrailingWhitespace;
+            if metrics.lineCount == 2 {
+                // Find the narrowest two-line layout to keep the visual lines balanced.
+                let (mut low, mut high) = (width * 0.45, width);
+                for _ in 0..8 {
+                    let mid = (low + high) * 0.5;
+                    layout.SetMaxWidth(mid)?;
+                    layout.GetMetrics(&mut metrics)?;
+                    if metrics.lineCount > 2 {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                layout.SetMaxWidth(high)?;
+            }
+            let ellipsis = self.write.CreateEllipsisTrimmingSign(&format)?;
+            layout.SetTrimming(
+                &DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_WORD,
+                    ..Default::default()
+                },
+                &ellipsis,
+            )?;
+            layout.GetMetrics(&mut metrics)?;
             let mut cache = self.layouts.borrow_mut();
-            if cache.len() >= 16 {
+            if cache.len() >= 24 {
                 cache.remove(0);
             }
-            cache.push((
-                text.into(),
-                size.to_bits(),
-                s.typography.font_weight,
-                s.typography.font_family.clone(),
-                layout.clone(),
+            cache.push(CachedLayout {
+                text: text.into(),
+                size,
+                weight: s.typography.font_weight,
+                family: s.typography.font_family.clone(),
                 width,
-            ));
-            Ok((layout, width))
+                align: s.typography.text_align,
+                layout: layout.clone(),
+                metrics,
+            });
+            Ok((layout, metrics))
         }
     }
     fn word_rects(
@@ -74,6 +95,9 @@ impl Renderer {
         start: u32,
         len: u32,
     ) -> Vec<DWRITE_HIT_TEST_METRICS> {
+        if len == 0 {
+            return Vec::new();
+        }
         unsafe {
             let mut count = 0;
             let _ = layout.HitTestTextRange(start, len, 0., 0., None, &mut count);
@@ -105,8 +129,6 @@ impl Renderer {
         };
         let line = &lyrics.lines[index];
         let now = Instant::now();
-        let dt = now.duration_since(self.lyric_frame).as_secs_f32();
-        self.lyric_frame = now;
         if self.active_line != Some(index) {
             self.previous_line = self.active_line.and_then(|i| lyrics.lines.get(i)).cloned();
             self.line_entered = if self.active_line.is_none() || !playing {
@@ -115,29 +137,37 @@ impl Renderer {
                 now
             };
             self.active_line = Some(index);
-            self.pan = 0.;
         }
-        let (alpha, lift) = lyrics::transition(if playing {
+        let elapsed = if playing {
             self.line_entered.elapsed().as_secs_f32()
         } else {
             1.
-        });
-        let height = viewport.bottom - viewport.top;
-        let second = lyrics::second_line(lyrics, index, s.typography.second_line);
-        let bg = if s.typography.bg_vocals {
-            line.bg.as_ref().map(|b| b.text.as_str())
-        } else {
-            None
         };
-        let subtitle = second.or(bg).filter(|t| !t.is_empty());
-        let two = subtitle.is_some() && height >= 30.;
-        let size = s
-            .typography
-            .font_size
-            .min(if two { height / 2.65 } else { height / 1.65 })
-            .max(8.);
-        let main_height = if two { height * 0.61 } else { height };
-        let y = viewport.top + (main_height - size * 1.35).max(0.) * 0.5;
+        let (alpha, lift) = lyrics::transition(elapsed);
+        let outgoing = lyrics::outgoing_alpha(elapsed);
+        let height = viewport.bottom - viewport.top;
+        let view_width = viewport.right - viewport.left;
+        let subtitle = lyrics::second_line(lyrics, index, s.typography.second_line)
+            .or_else(|| {
+                if s.typography.bg_vocals {
+                    line.bg.as_ref().map(|b| b.text.as_str())
+                } else {
+                    None
+                }
+            })
+            .filter(|t| !t.is_empty());
+        let mut size = s.typography.font_size.min(20.);
+        let (_, mut metrics) = self.lyric_layout(&line.text, size, s, view_width)?;
+        if metrics.lineCount > 1 && size > 16. {
+            size = 16.;
+            metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
+        }
+        let wrapped = metrics.lineCount > 1;
+        let two = subtitle.is_some() && !wrapped;
+        let main_height = metrics.height.min((size * 1.35 + 4.) * 2.);
+        let content_height = main_height + if two { size * 0.9 + 5. } else { 0. };
+        self.desired_pill_height = (content_height + 22.).clamp(48., 74.);
+        let y = viewport.top + ((height - content_height) * 0.5).max(0.);
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
             let geometry = self
@@ -182,94 +212,34 @@ impl Renderer {
                         );
                     }
                 } else {
-                    let (layout, width) = self.lyric_layout(&line.text, size, s)?;
-                    let view_width = viewport.right - viewport.left;
-                    if width > view_width {
-                        let word = line
-                            .word_index_at(pos)
-                            .and_then(|i| line.words.get(i).map(|w| (i, w)));
-                        let (left, right) = if let Some((i, word)) = word {
-                            let start = line.words[..i]
-                                .iter()
-                                .map(|w| w.text.encode_utf16().count() as u32)
-                                .sum();
-                            let hits = Self::word_rects(
-                                &layout,
-                                start,
-                                word.text.encode_utf16().count() as u32,
-                            );
-                            hits.first().map_or((0., 0.), |h| {
-                                if h.width > view_width - 32. {
-                                    let sung = h.left
-                                        + lyrics::progress(pos, word.time_ms, word.end_ms)
-                                            * h.width;
-                                    (sung, sung + size)
-                                } else {
-                                    (h.left, h.left + h.width)
-                                }
-                            })
-                        } else {
-                            let x = lyrics::progress(pos, line.time_ms, line.end_ms) * width;
-                            (x, x + size)
-                        };
-                        let target = lyrics::pan_target(width, view_width, left, right);
-                        self.pan = if !playing {
-                            target
-                        } else {
-                            ease(self.pan, target, dt)
-                        };
-                        // Snap only when interpolation would hide a newly active word.
-                        if right - self.pan > view_width {
-                            self.pan = (right - view_width + 8.).min((width - view_width).max(0.));
-                        }
-                        if left < self.pan {
-                            self.pan = left.max(0.);
-                        }
-                    } else {
-                        self.pan = 0.;
-                    }
-                    if alpha < 1. {
+                    if outgoing > 0. {
                         if let Some(previous) = &self.previous_line {
                             if !previous.gap {
                                 self.draw_lyric_line(
                                     previous,
                                     viewport,
-                                    y - (10. - lift),
+                                    y - (1. - outgoing) * 8.,
                                     size,
                                     s,
                                     pos,
                                     time,
-                                    1. - alpha,
+                                    outgoing,
                                     0.,
                                 )?;
                             }
                         }
                     }
-                    self.draw_lyric_line(
-                        line,
-                        viewport,
-                        y + lift,
-                        size,
-                        s,
-                        pos,
-                        time,
-                        alpha,
-                        self.pan,
-                    )?;
+                    self.draw_lyric_line(line, viewport, y + lift, size, s, pos, time, alpha, 0.)?;
                     if two {
                         let sub = subtitle.unwrap();
-                        let (layout, width) = self.lyric_layout(sub, (size * 0.72).max(8.), s)?;
-                        let brush =
-                            rt.CreateSolidColorBrush(&color(1., 1., 1., 0.55 * alpha), None)?;
-                        rt.DrawTextLayout(
-                            Vector2 {
-                                X: viewport.left + ((view_width - width) * 0.5).max(0.),
-                                Y: viewport.top + main_height,
-                            },
-                            &layout,
-                            &brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NONE,
-                        );
+                        self.text_aligned(
+                            sub,
+                            rect(viewport.left, y + main_height + 5., view_width, size * 0.9),
+                            (size * 0.72).max(8.),
+                            true,
+                            s,
+                            s.typography.text_align == TextAlign::Center,
+                        )?;
                     }
                 }
                 Ok(())
@@ -294,20 +264,14 @@ impl Renderer {
     ) -> Result<()> {
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
-            let (layout, width) = self.lyric_layout(&line.text, size, s)?;
-            let available = (viewport.right - viewport.left - width).max(0.);
-            let align =
-                if s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right {
-                    TextAlign::Right
-                } else {
-                    s.typography.text_align
-                };
-            let x = viewport.left - pan
-                + match align {
-                    TextAlign::Left => 0.,
-                    TextAlign::Center => available * 0.5,
-                    TextAlign::Right => available,
-                };
+            let view_width = viewport.right - viewport.left;
+            let mut aligned = s.clone();
+            if s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right {
+                aligned.typography.text_align = TextAlign::Right;
+            }
+            let (layout, metrics) = self.lyric_layout(&line.text, size, &aligned, view_width)?;
+            let width = metrics.layoutWidth;
+            let x = viewport.left + (view_width - width).max(0.) * 0.5 - pan;
             let origin = Vector2 { X: x, Y: y };
             let rgb = match s.appearance.accent {
                 sirenuse_core::settings::AccentMode::Custom(rgb) => rgb,
@@ -317,18 +281,14 @@ impl Renderer {
                     .map_or([180, 210, 255], |c| [c.r, c.g, c.b]),
             };
             let accent = color(
-                0.45 + rgb[0] as f32 / 255. * 0.55,
-                0.45 + rgb[1] as f32 / 255. * 0.55,
-                0.45 + rgb[2] as f32 / 255. * 0.55,
+                0.8 + rgb[0] as f32 / 255. * 0.2,
+                0.8 + rgb[1] as f32 / 255. * 0.2,
+                0.8 + rgb[2] as f32 / 255. * 0.2,
                 alpha,
             );
             let tinted = s.typography.text_color != TextColorMode::White
                 || (s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right);
-            let hi = if tinted {
-                accent
-            } else {
-                color(1., 1., 1., alpha)
-            };
+            let hi = if tinted { accent } else { accent };
             let bright = rt.CreateSolidColorBrush(&hi, None)?;
             if !s.typography.word_by_word || line.words.is_empty() {
                 if s.typography.text_color == TextColorMode::AlbumGradient {
@@ -368,15 +328,17 @@ impl Renderer {
             }
             let mut base = identity();
             rt.GetTransform(&mut base);
-            let mut start = 0u32;
+            let dim = rt.CreateSolidColorBrush(&color(hi.r, hi.g, hi.b, alpha * 0.38), None)?;
+            rt.DrawTextLayout(origin, &layout, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            let ranges = lyrics::word_ranges(line);
             for (i, word) in line.words.iter().enumerate() {
-                let len = word.text.encode_utf16().count() as u32;
+                let (start, len) = ranges[i];
                 let p = lyrics::progress(pos, word.time_ms, word.end_ms);
                 let long = word.end_ms.saturating_sub(word.time_ms) > 900;
                 let split = s.typography.word_animation == WordAnimation::Typewriter
                     || (s.typography.word_animation == WordAnimation::Wave && long);
                 let segments: Vec<(u32, u32, f32)> = if split {
-                    let count = word.text.chars().count();
+                    let count = word.text.trim().chars().count();
                     let wave = if s.typography.word_animation == WordAnimation::Typewriter {
                         1.1
                     } else {
@@ -384,6 +346,7 @@ impl Renderer {
                     };
                     let mut at = start;
                     word.text
+                        .trim()
                         .chars()
                         .enumerate()
                         .map(|(j, ch)| {
@@ -410,7 +373,13 @@ impl Renderer {
                         long,
                     );
                     let hits = Self::word_rects(&layout, segment_start, segment_len);
+                    let total_width: f32 = hits.iter().map(|hit| hit.width).sum();
+                    let mut consumed = 0.;
                     for hit in hits {
+                        let mut frame = frame;
+                        frame.fill = ((frame.fill * total_width - consumed) / hit.width.max(0.01))
+                            .clamp(0., 1.);
+                        consumed += hit.width;
                         let bounds = rect(x + hit.left, y + hit.top, hit.width, hit.height);
                         let cx = bounds.left + hit.width * 0.5;
                         let cy = bounds.top + hit.height * 0.9;
@@ -424,17 +393,6 @@ impl Renderer {
                         rt.SetTransform(&transform);
                         rt.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
                         let result = (|| -> Result<()> {
-                            let dim_alpha =
-                                if s.typography.word_animation == WordAnimation::Typewriter {
-                                    0.16
-                                } else {
-                                    0.38
-                                };
-                            let dim = rt.CreateSolidColorBrush(
-                                &color(hi.r, hi.g, hi.b, alpha * frame.alpha * dim_alpha),
-                                None,
-                            )?;
-                            rt.DrawTextLayout(origin, &layout, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
                             if frame.glow > 0. {
                                 let halo = rt.CreateSolidColorBrush(
                                     &color(accent.r, accent.g, accent.b, frame.glow * alpha * 0.22),
@@ -551,9 +509,74 @@ impl Renderer {
                         result?;
                     }
                 }
-                start += len;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wrapped_layout_uses_one_origin_and_canonical_hit_ranges() {
+        let mut island = Island::new().unwrap();
+        let settings = Settings::default();
+        island.configure(&settings, (0, 0, 1920), 96).unwrap();
+        let renderer =
+            Renderer::new(island.hwnd, island.width, island.height, island.scale).unwrap();
+        let text = "Hello world with enough words to wrap cleanly";
+        let (layout, metrics) = renderer.lyric_layout(text, 16., &settings, 250.).unwrap();
+        assert_eq!(metrics.lineCount, 2);
+        let hits = Renderer::word_rects(&layout, 0, text.encode_utf16().count() as u32);
+        assert!(hits.len() >= 2);
+        assert!(hits[1].top > hits[0].top);
+        for hit in &hits {
+            assert!(hit.left >= -0.01);
+            assert!(
+                hit.left + hit.width <= 250.01,
+                "hit {hit:?}, metrics {metrics:?}"
+            );
+        }
+        let again = renderer.lyric_layout(text, 16., &settings, 250.).unwrap().0;
+        assert_eq!(
+            layout, again,
+            "base and highlight must reuse the same native layout"
+        );
+        let line = sirenuse_core::lrc::parse_lrc("[00:01]<00:01>  Hello <00:02>world ", 5000)
+            .lines
+            .remove(0);
+        let (native, _) = renderer
+            .lyric_layout(&line.text, 16., &settings, 250.)
+            .unwrap();
+        let ranges = lyrics::word_ranges(&line);
+        for (start, len) in ranges {
+            let hit = Renderer::word_rects(&native, start, len)[0];
+            let mut x = 0.;
+            let mut y = 0.;
+            let mut point = DWRITE_HIT_TEST_METRICS::default();
+            unsafe {
+                native
+                    .HitTestTextPosition(start, false, &mut x, &mut y, &mut point)
+                    .unwrap();
+            }
+            assert!((hit.left - x).abs() < 0.01);
+            assert!(hit.top.is_finite() && point.top.is_finite());
+        }
+        // At the narrowest supported capsule, reserved art and equalizer gaps remain clear.
+        let capsule = Capsule {
+            x: 0.,
+            y: 6.,
+            w: 260.,
+            h: 74.,
+            radius: 24.,
+        };
+        let view = pill_text_viewport(capsule, &settings);
+        let art_right = 16. + (settings.appearance.cover_art_size as f32).min(capsule.h - 22.);
+        assert_eq!(view.left - art_right, 12.);
+        assert_eq!(260. - 36. - view.right, 12.);
+        assert_eq!(view.top, 11.);
+        assert_eq!(capsule.h - view.bottom, 11.);
+        assert!(view.right > view.left);
     }
 }
