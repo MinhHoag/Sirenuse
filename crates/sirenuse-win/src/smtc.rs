@@ -12,7 +12,43 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows::core::Result;
+use windows::core::{Result, Interface, IUnknown};
+use windows::Win32::Foundation::{HANDLE, CloseHandle, WAIT_OBJECT_0, ERROR_CANCELLED, ERROR_TIMEOUT};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use std::sync::Arc;
+use windows_future::{AsyncOperationCompletedHandler, IAsyncInfo, IAsyncOperation};
+
+struct Event(HANDLE);
+// SAFETY: kernel event handles support concurrent waits and signals; Arc owns their lifetime.
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+impl Event {
+    fn new() -> Result<Arc<Self>> {
+        Ok(Arc::new(Self(unsafe { CreateEventW(None, true, false, None)? })))
+    }
+    fn signal(&self) { unsafe { let _ = SetEvent(self.0); } }
+}
+impl Drop for Event {
+    fn drop(&mut self) { unsafe { let _ = CloseHandle(self.0); } }
+}
+
+fn wait_signal(complete: &Event, shutdown: &Event, timeout_ms: u32, cancel: impl FnOnce()) -> Result<()> {
+    // Prioritize shutdown even if completion arrives simultaneously.
+    let result = unsafe { WaitForMultipleObjects(&[shutdown.0, complete.0], false, timeout_ms) };
+    if result.0 == WAIT_OBJECT_0.0 + 1 { return Ok(()); }
+    cancel();
+    Err(windows::core::Error::from_hresult(if result == WAIT_OBJECT_0 { ERROR_CANCELLED } else { ERROR_TIMEOUT }.to_hresult()))
+}
+
+fn wait_async<T: windows::core::RuntimeType + 'static>(op: IAsyncOperation<T>, shutdown: &Event) -> Result<T> {
+    let complete = Event::new()?;
+    let signal = complete.clone();
+    op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| { signal.signal(); Ok(()) }))?;
+    wait_signal(&complete, shutdown, 2000, || {
+        if let Ok(info) = op.cast::<IAsyncInfo>() { let _ = info.Cancel(); }
+    })?;
+    op.GetResults()
+}
 
 /// 100 ns ticks per millisecond (WinRT `TimeSpan` / `DateTime` unit).
 pub const TICKS_PER_MS: i64 = 10_000;
@@ -56,6 +92,7 @@ enum Msg {
 pub struct SmtcWorker {
     tx: Sender<Msg>,
     thread: Option<JoinHandle<()>>,
+    shutdown: Arc<Event>,
 }
 
 impl SmtcWorker {
@@ -63,11 +100,13 @@ impl SmtcWorker {
     pub fn spawn(preferred_players: Vec<String>, sink: impl FnMut(SmtcEvent) + Send + 'static) -> Self {
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
+        let shutdown = Event::new().expect("create SMTC shutdown event");
+        let worker_shutdown = shutdown.clone();
         let thread = std::thread::Builder::new()
             .name("sirenuse-smtc".into())
-            .spawn(move || Worker::new(preferred_players, worker_tx, Box::new(sink)).run(rx))
+            .spawn(move || Worker::new(preferred_players, worker_tx, Box::new(sink), worker_shutdown).run(rx))
             .expect("spawn SMTC thread");
-        Self { tx, thread: Some(thread) }
+        Self { tx, thread: Some(thread), shutdown }
     }
 
     pub fn command(&self, cmd: MediaCommand) {
@@ -81,6 +120,7 @@ impl SmtcWorker {
 
 impl Drop for SmtcWorker {
     fn drop(&mut self) {
+        self.shutdown.signal();
         let _ = self.tx.send(Msg::Shutdown);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -91,8 +131,9 @@ impl Drop for SmtcWorker {
 /// One blocking reading of the selected session, for tests and diagnostics.
 /// Call it from an MTA or plain worker thread, never from a UI (STA) thread.
 pub fn snapshot_once(preferred_players: &[String]) -> Result<Option<PlaybackSnapshot>> {
-    let manager = Manager::RequestAsync()?.join()?;
-    select_session(&manager, preferred_players)?.map(|s| read_snapshot(&s)).transpose()
+    let shutdown = Event::new()?;
+    let manager = wait_async(Manager::RequestAsync()?, &shutdown)?;
+    select_session(&manager, preferred_players)?.map(|s| read_snapshot(&s, &shutdown)).transpose()
 }
 
 /// WinRT `DateTime::UniversalTime` to Unix ms. 0 means unknown (zero, pre-epoch, or garbage).
@@ -116,7 +157,7 @@ pub fn now_unix_ms() -> i64 {
 
 struct Subscription {
     session: Session,
-    app: String,
+    identity: usize,
     tokens: [i64; 3],
 }
 
@@ -138,11 +179,12 @@ struct Worker {
     last: Option<Option<PlaybackSnapshot>>,
     artwork_track: Option<Track>,
     artwork_retry_at: Option<Instant>,
+    shutdown: Arc<Event>,
 }
 
 impl Worker {
-    fn new(players: Vec<String>, tx: Sender<Msg>, sink: Box<dyn FnMut(SmtcEvent) + Send>) -> Self {
-        Self { players, tx, sink, manager: None, subscription: None, last: None, artwork_track: None, artwork_retry_at: None }
+    fn new(players: Vec<String>, tx: Sender<Msg>, sink: Box<dyn FnMut(SmtcEvent) + Send>, shutdown: Arc<Event>) -> Self {
+        Self { players, tx, sink, manager: None, subscription: None, last: None, artwork_track: None, artwork_retry_at: None, shutdown }
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
@@ -171,8 +213,9 @@ impl Worker {
         match msg {
             Msg::Shutdown => return false,
             Msg::Command(cmd) => {
+                let _ = self.refresh();
                 if let Some(s) = &self.subscription {
-                    let _ = send_command(&s.session, cmd);
+                    let _ = send_command(&s.session, cmd, &self.shutdown);
                 }
             }
             Msg::Players(p) => self.players = p,
@@ -191,7 +234,7 @@ impl Worker {
 
     fn refresh(&mut self) -> Result<()> {
         if self.manager.is_none() {
-            let m = Manager::RequestAsync()?.join()?;
+            let m = wait_async(Manager::RequestAsync()?, &self.shutdown)?;
             let tokens = [
                 m.CurrentSessionChanged(&self.handler())?,
                 m.SessionsChanged(&self.handler())?,
@@ -201,20 +244,20 @@ impl Worker {
         let Some((manager, _)) = &self.manager else { return Ok(()) };
         let session = select_session(manager, &self.players)?;
 
-        let app = session.as_ref().map(|s| s.SourceAppUserModelId().map(|h| h.to_string())).transpose()?;
-        if self.subscription.as_ref().map(|s| &s.app) != app.as_ref() {
+        let identity = session.as_ref().map(|s| s.cast::<IUnknown>().map(|identity| identity.as_raw() as usize)).transpose()?;
+        if self.subscription.as_ref().map(|s| s.identity) != identity {
             self.subscription = None;
-            if let (Some(session), Some(app)) = (session.clone(), app) {
+            if let (Some(session), Some(identity)) = (session.clone(), identity) {
                 let tokens = [
                     session.MediaPropertiesChanged(&self.handler())?,
                     session.PlaybackInfoChanged(&self.handler())?,
                     session.TimelinePropertiesChanged(&self.handler())?,
                 ];
-                self.subscription = Some(Subscription { session, app, tokens });
+                self.subscription = Some(Subscription { session, identity, tokens });
             }
         }
 
-        let snap = session.as_ref().map(read_snapshot).transpose()?;
+        let snap = session.as_ref().map(|s| read_snapshot(s, &self.shutdown)).transpose()?;
         if self.last.as_ref() != Some(&snap) {
             (self.sink)(SmtcEvent::Playback(snap.clone()));
             self.last = Some(snap.clone());
@@ -231,7 +274,7 @@ impl Worker {
         if !new_track && !retry_due {
             return;
         }
-        let bytes = read_artwork(session);
+        let bytes = read_artwork(session, &self.shutdown);
         self.artwork_retry_at = bytes.is_none().then(|| Instant::now() + ARTWORK_RETRY);
         // Report a missing cover once per track; retries only report success.
         if new_track || bytes.is_some() {
@@ -272,8 +315,8 @@ fn select_session(manager: &Manager, players: &[String]) -> Result<Option<Sessio
     Ok(candidates.iter().find(|s| playing(s)).cloned().or(current).or_else(|| candidates.into_iter().next()))
 }
 
-fn read_snapshot(session: &Session) -> Result<PlaybackSnapshot> {
-    let media = session.TryGetMediaPropertiesAsync()?.join()?;
+fn read_snapshot(session: &Session, shutdown: &Event) -> Result<PlaybackSnapshot> {
+    let media = wait_async(session.TryGetMediaPropertiesAsync()?, shutdown)?;
     let timeline = session.GetTimelineProperties()?;
     let status = match session.GetPlaybackInfo()?.PlaybackStatus()? {
         WinStatus::Playing => PlaybackStatus::Playing,
@@ -296,15 +339,15 @@ fn read_snapshot(session: &Session) -> Result<PlaybackSnapshot> {
     })
 }
 
-fn read_artwork(session: &Session) -> Option<Vec<u8>> {
-    let thumb: IRandomAccessStreamReference = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?.Thumbnail().ok()?;
-    let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
+fn read_artwork(session: &Session, shutdown: &Event) -> Option<Vec<u8>> {
+    let thumb: IRandomAccessStreamReference = wait_async(session.TryGetMediaPropertiesAsync().ok()?, shutdown).ok()?.Thumbnail().ok()?;
+    let stream = wait_async(thumb.OpenReadAsync().ok()?, shutdown).ok()?;
     let size = stream.Size().ok()?;
     if size == 0 || size > MAX_ARTWORK_BYTES {
         return None;
     }
     let reader = DataReader::CreateDataReader(&stream).ok()?;
-    if reader.LoadAsync(size as u32).ok()?.join().ok()? as u64 != size {
+    if wait_async(reader.LoadAsync(size as u32).ok()?.cast::<IAsyncOperation<u32>>().ok()?, shutdown).ok()? as u64 != size {
         return None;
     }
     let mut bytes = vec![0u8; size as usize];
@@ -322,7 +365,7 @@ fn is_image(b: &[u8]) -> bool {
         || (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP")
 }
 
-fn send_command(session: &Session, cmd: MediaCommand) -> Result<bool> {
+fn send_command(session: &Session, cmd: MediaCommand, shutdown: &Event) -> Result<bool> {
     let op = match cmd {
         MediaCommand::PlayPause => session.TryTogglePlayPauseAsync()?,
         MediaCommand::Play => session.TryPlayAsync()?,
@@ -334,12 +377,44 @@ fn send_command(session: &Session, cmd: MediaCommand) -> Result<bool> {
             session.TryChangePlaybackPositionAsync(start + ms as i64 * TICKS_PER_MS)?
         }
     };
-    op.join()
+    wait_async(op, shutdown)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_wait_is_cancelled_on_shutdown_or_timeout() {
+        for shutdown_now in [true, false] {
+            let complete = Event::new().unwrap();
+            let shutdown = Event::new().unwrap();
+            if shutdown_now { shutdown.signal(); }
+            let mut cancelled = false;
+            let start = Instant::now();
+            assert!(wait_signal(&complete, &shutdown, 30, || cancelled = true).is_err());
+            assert!(cancelled);
+            assert!(start.elapsed() < Duration::from_millis(200));
+        }
+    }
+
+    #[test]
+    fn async_wait_observes_shutdown_while_operation_is_pending() {
+        let shutdown = Event::new().unwrap();
+        let signal = shutdown.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            signal.signal();
+        });
+        let operation = IAsyncOperation::<u32>::spawn(|| {
+            std::thread::sleep(Duration::from_millis(250));
+            Ok(42)
+        });
+        let start = Instant::now();
+        assert!(wait_async(operation, &shutdown).is_err());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        thread.join().unwrap();
+    }
 
     #[test]
     fn datetime_conversion_math() {

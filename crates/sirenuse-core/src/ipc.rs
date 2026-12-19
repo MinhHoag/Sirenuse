@@ -8,10 +8,10 @@ use crate::store;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -158,6 +158,34 @@ pub fn write_line<T: Serialize>(w: &mut impl Write, value: &T) -> io::Result<()>
     w.flush()
 }
 
+/// Reads a bounded request, observing shutdown between short socket waits.
+pub fn read_request<T: DeserializeOwned>(stream: &mut TcpStream, stop: &std::sync::atomic::AtomicBool) -> io::Result<T> {
+    stream.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    let mut bytes = Vec::new();
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut chunk = [0u8; 1024];
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                if Instant::now() >= deadline { return Err(io::ErrorKind::TimedOut.into()); }
+                let end = chunk[..n].iter().position(|&b| b == b'\n');
+                bytes.extend_from_slice(&chunk[..end.unwrap_or(n)]);
+                if bytes.len() >= 65536 { return Err(io::ErrorKind::InvalidData.into()); }
+                if end.is_some() { return Ok(serde_json::from_slice(&bytes)?); }
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Reads one JSON line. EOF before a line is `UnexpectedEof`.
 pub fn read_line<T: DeserializeOwned>(r: &mut impl BufRead) -> io::Result<T> {
     let mut line = String::new();
@@ -283,6 +311,35 @@ mod tests {
             .unwrap();
         server.join().unwrap();
         assert_eq!(resp, IpcResponse::Status { status: status() });
+    }
+
+    #[test]
+    fn dribbling_request_observes_shutdown_and_total_deadline() {
+        for shutdown in [true, false] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = stop.clone();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                read_request::<IpcEnvelope>(&mut stream, &flag).unwrap_err().kind()
+            });
+            let mut client = TcpStream::connect(address).unwrap();
+            let writer = std::thread::spawn(move || {
+                for _ in 0..30 {
+                    if client.write_all(b"x").is_err() { break; }
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            });
+            let start = Instant::now();
+            if shutdown {
+                std::thread::sleep(Duration::from_millis(120));
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            assert_eq!(server.join().unwrap(), if shutdown { io::ErrorKind::Interrupted } else { io::ErrorKind::TimedOut });
+            assert!(start.elapsed() < Duration::from_millis(if shutdown { 500 } else { 1400 }));
+            writer.join().unwrap();
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use sirenuse_win::{
     tray::{Tray, TrayAction},
 };
 use std::{
-    io::{self, BufReader, Read},
+    io,
     net::TcpListener,
     sync::{
         Arc,
@@ -169,22 +169,22 @@ impl Server {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                        let request = ipc::read_line::<IpcEnvelope>(&mut BufReader::new(
-                            (&mut stream).take(65536),
-                        ));
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+                        let request = ipc::read_request::<IpcEnvelope>(&mut stream, &flag);
                         let response = match request {
                             Ok(env) if env.token == endpoint.token => {
                                 let (reply, rx) = mpsc::sync_channel(1);
                                 if tx.send((env.request, reply)).is_err() {
                                     break;
                                 }
-                                rx.recv_timeout(Duration::from_secs(2)).unwrap_or(
-                                    IpcResponse::Error {
-                                        message: "Daemon busy".into(),
-                                    },
-                                )
+                                let deadline = Instant::now() + Duration::from_secs(2);
+                                loop {
+                                    match rx.recv_timeout(Duration::from_millis(50)) {
+                                        Ok(response) => break response,
+                                        Err(mpsc::RecvTimeoutError::Timeout) if !flag.load(Ordering::Relaxed) && Instant::now() < deadline => continue,
+                                        _ => break IpcResponse::Error { message: "Daemon stopped".into() },
+                                    }
+                                }
                             }
                             _ => IpcResponse::Error {
                                 message: "Invalid request or token".into(),
@@ -232,7 +232,9 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let tray = Tray::new(settings.behavior.mode, move |a| {
         let _ = tray_tx.send(a);
     })?;
-    let _ = tray.set_hotkeys(&settings.behavior.hotkeys);
+    for combo in tray.set_hotkeys(&settings.behavior.hotkeys) {
+        eprintln!("Hotkey unavailable: {combo}");
+    }
     let (ipc_tx, ipc_rx) = mpsc::channel();
     let server = Server::new(ipc_tx)?;
     let start = Instant::now();
@@ -267,7 +269,9 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         }
         if settings != applied {
             worker.set_preferred_players(settings.system.preferred_players.clone());
-            let _ = tray.set_hotkeys(&settings.behavior.hotkeys);
+            for combo in tray.set_hotkeys(&settings.behavior.hotkeys) {
+                eprintln!("Hotkey unavailable: {combo}");
+            }
             applied = settings.clone();
             island.dirty = true;
         }
@@ -471,7 +475,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             left: island.origin.0 + (c.x * scale) as i32,
             top: island.origin.1,
             right: island.origin.0 + ((c.x + c.w) * scale) as i32,
-            bottom: island.origin.1 + (c.h * scale) as i32,
+            bottom: island.origin.1 + ((c.y + c.h) * scale) as i32,
         };
         output = policy.step(
             &PolicyInput {
@@ -530,7 +534,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 .max(1)
                 .min(33) as u32
         } else {
-            50
+            100
         };
         sirenuse_island::wait(wait);
     }

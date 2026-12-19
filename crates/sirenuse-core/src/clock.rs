@@ -60,6 +60,9 @@ impl PlaybackClock {
 
         let stamp = snap.last_updated_unix_ms;
         let leftover = self.stale_stamp.is_some_and(|s| stamp > 0 && stamp <= s);
+        if !leftover && snap.track.duration_ms > 0 {
+            self.duration_ms = snap.track.duration_ms;
+        }
         let beyond_end = self.duration_ms > 0 && snap.position_ms > self.duration_ms;
         if leftover || beyond_end {
             // Previous track's timeline: run our own clock from 0 (or keep running) until a fresh one arrives.
@@ -220,6 +223,18 @@ mod tests {
             c.update(&snap("x", PlaybackStatus::Playing, 5000, stamp), t0, NOW_UNIX);
             assert_eq!(c.position_ms(t0), 5000, "stamp {stamp}");
         }
+    }
+
+    #[test]
+    fn same_track_duration_correction_clamps() {
+        let now = Instant::now();
+        let mut clock = PlaybackClock::new(now);
+        let mut reading = snap("x", PlaybackStatus::Playing, 900, NOW_UNIX);
+        reading.track.duration_ms = 0;
+        clock.update(&reading, now, NOW_UNIX);
+        reading.track.duration_ms = 1000;
+        clock.update(&reading, now, NOW_UNIX);
+        assert_eq!(clock.position_ms(now + ms(5000)), 1000);
     }
 
     #[test]

@@ -155,7 +155,7 @@ impl SmartPolicy {
         let dragging = b.drag_suppression && c.left_button_down;
         let rel_y = c.y - input.pill.top;
         let near_x = c.x >= input.pill.left - DODGE_X_MARGIN_PX && c.x < input.pill.right + DODGE_X_MARGIN_PX;
-        let in_dodge = near_x && rel_y < b.dodge_zone_px as i32;
+        let in_dodge = near_x && rel_y >= 0 && rel_y < b.dodge_zone_px as i32;
         let held = self.last_dodge_ms.is_some_and(|t| now < t + b.return_delay_ms as u64);
         if in_dodge || (dragging && held) {
             self.last_dodge_ms = Some(now);
@@ -174,7 +174,7 @@ impl SmartPolicy {
                 }
             }
         } else {
-            let on_rail = rel_y <= b.edge_trigger_px as i32
+            let on_rail = rel_y >= 0 && rel_y <= b.edge_trigger_px as i32
                 && c.x >= input.pill.left
                 && c.x < input.pill.right
                 && !dragging
@@ -327,6 +327,15 @@ mod tests {
         assert_eq!(out.state, IslandState::ThinLip, "held for return delay");
         assert_eq!(out.next_timer_ms, Some(140));
         assert_eq!(p.step(&input(240, left), &s).state, IslandState::LyricsPill);
+    }
+
+    #[test]
+    fn cursor_on_monitor_above_never_dodges_or_opens() {
+        let s = no_peek();
+        let mut p = SmartPolicy::default();
+        for t in [0, 100, 1000] {
+            assert_eq!(p.step(&input(t, at(960, -100)), &s).state, IslandState::LyricsPill);
+        }
     }
 
     #[test]

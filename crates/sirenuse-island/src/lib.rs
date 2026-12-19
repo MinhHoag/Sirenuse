@@ -13,6 +13,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{
+            Gdi::{CreateRoundRectRgn, SetWindowRgn, DeleteObject},
             Direct2D::{Common::*, *},
             Direct3D::*,
             Direct3D11::*,
@@ -71,7 +72,7 @@ pub fn target(state: IslandState, s: &Settings) -> Capsule {
     };
     Capsule {
         x: (canvas - w) / 2.0,
-        y: 0.0,
+        y: if matches!(state, IslandState::Hidden | IslandState::ThinLip) { 0. } else { 6. },
         w,
         h,
         radius: r.min(h / 2.0),
@@ -108,6 +109,7 @@ struct Input {
     scrubbing: bool,
     scrub_fraction: f32,
     display_changed: bool,
+    frame_dirty: bool,
     actions: VecDeque<Action>,
 }
 const BUTTONS: [(f32, f32, f32, f32, &str); 8] = [
@@ -132,10 +134,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         let st = &mut *p;
+        let before = (st.hover, st.pressed, st.scrubbing, st.scrub_fraction);
         let xy = || {
             (
                 (lp.0 as u16 as i16 as f32) / st.scale,
-                ((lp.0 >> 16) as u16 as i16 as f32) / st.scale,
+                ((lp.0 >> 16) as u16 as i16 as f32) / st.scale - st.capsule.y,
             )
         };
         match msg {
@@ -213,11 +216,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_DISPLAYCHANGE | WM_DPICHANGED => st.display_changed = true,
             WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
-                let _ = windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None);
+                let mut paint = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+                windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut paint);
+                let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &paint);
                 return LRESULT(0);
             }
             _ => {}
         }
+        st.frame_dirty |= before != (st.hover, st.pressed, st.scrubbing, st.scrub_fraction);
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 }
@@ -233,6 +239,7 @@ pub struct Island {
     current: Capsule,
     opacity: f32,
     pub dirty: bool,
+    hidden: bool,
 }
 impl Island {
     pub fn new() -> Result<Self> {
@@ -249,6 +256,7 @@ impl Island {
                 WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE
+                    | WS_EX_LAYERED
                     | WS_EX_NOREDIRECTIONBITMAP
                     | WS_EX_TRANSPARENT,
                 w!("SirenuseIsland"),
@@ -263,6 +271,7 @@ impl Island {
                 Some(instance.into()),
                 None,
             )?;
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             let mut input = Box::<Input>::default();
             input.scale = 1.;
             input.click_through = true;
@@ -278,6 +287,7 @@ impl Island {
                 current: Capsule::default(),
                 opacity: 0.,
                 dirty: true,
+                hidden: true,
             })
         }
     }
@@ -308,7 +318,7 @@ impl Island {
                     origin.1,
                     width as i32,
                     height as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE,
                 )?;
                 self.origin = origin;
             }
@@ -337,25 +347,45 @@ impl Island {
             let old = (self.current, self.opacity);
             self.current = Capsule {
                 x: ease(self.current.x, t.x, dt.as_secs_f32()),
-                y: 0.,
+                y: ease(self.current.y, t.y, dt.as_secs_f32()),
                 w: ease(self.current.w, t.w, dt.as_secs_f32()),
                 h: ease(self.current.h, t.h, dt.as_secs_f32()),
                 radius: ease(self.current.radius, t.radius, dt.as_secs_f32()),
             };
             self.opacity = ease(self.opacity, p.target_opacity, dt.as_secs_f32());
-            self.input.capsule = self.current;
+            self.input.capsule = if p.state == IslandState::ThinLip { t } else { self.current };
             self.input.drawer = p.state == IslandState::ExpandedDrawer;
             if self.input.click_through != p.click_through {
+                self.dirty = true;
                 self.input.click_through = p.click_through;
                 let mut style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
                 if p.click_through {
-                    style |= WS_EX_TRANSPARENT.0
+                    style |= WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0
                 } else {
-                    style &= !WS_EX_TRANSPARENT.0
+                    style &= !(WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0)
                 }
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style as isize);
+                if p.click_through { let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA); }
             }
-            self.dirty |= old != (self.current, self.opacity);
+            let hidden = p.state == IslandState::Hidden;
+            if hidden != self.hidden {
+                let _ = ShowWindow(self.hwnd, if hidden { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                self.hidden = hidden;
+            }
+            if old.0 != self.current || self.dirty || self.input.click_through != p.click_through {
+                if p.click_through || hidden {
+                    SetWindowRgn(self.hwnd, None, true);
+                } else {
+                    let c = self.input.capsule;
+                    let z = self.scale;
+                    let region = CreateRoundRectRgn((c.x*z).round() as i32, (c.y*z).round() as i32,
+                        ((c.x+c.w)*z).round() as i32 + 1, ((c.y+c.h)*z).round() as i32 + 1,
+                        (2.*c.radius*z).round() as i32, (2.*c.radius*z).round() as i32);
+                    if SetWindowRgn(self.hwnd, Some(region), true) == 0 { let _ = DeleteObject(region.into()); }
+                }
+            }
+            self.dirty |= old != (self.current, self.opacity) || self.input.frame_dirty;
+            self.input.frame_dirty = false;
             self.current != t || self.opacity != p.target_opacity
         }
     }
@@ -535,6 +565,9 @@ impl Renderer {
         }
     }
     fn text(&self, text: &str, r: D2D_RECT_F, size: f32, muted: bool, s: &Settings) -> Result<()> {
+        self.text_aligned(text, r, size, muted, s, false)
+    }
+    fn text_aligned(&self, text: &str, r: D2D_RECT_F, size: f32, muted: bool, s: &Settings, centered: bool) -> Result<()> {
         unsafe {
             let cached = self
                 .formats
@@ -586,6 +619,8 @@ impl Renderer {
                 ));
                 format
             };
+            format.SetTextAlignment(if centered { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING })?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             let brush = self
                 .context
                 .CreateSolidColorBrush(&color(1., 1., 1., if muted { 0.58 } else { 0.96 }), None)?;
@@ -619,6 +654,9 @@ impl Renderer {
     ) -> Result<()> {
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
+            let translate = Matrix3x2 { M32: c.y, ..identity() };
+            let c = Capsule { y: 0., ..c };
+            rt.SetTransform(&translate);
             if self.track_key != track.key() {
                 self.track_key = track.key();
                 self.track_entered = Instant::now();
@@ -695,7 +733,7 @@ impl Renderer {
                             M21: -sin,
                             M22: cos,
                             M31: center.X - center.X * cos + center.Y * sin,
-                            M32: center.Y - center.X * sin - center.Y * cos,
+                            M32: translate.M32 + center.Y - center.X * sin - center.Y * cos,
                         });
                         let side = c.w.max(c.h) * 1.5;
                         rt.DrawBitmap(
@@ -710,7 +748,7 @@ impl Renderer {
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                             None,
                         );
-                        rt.SetTransform(&identity());
+                        rt.SetTransform(&translate);
                     }
                     BackdropMode::StaticGradient => {
                         let stops: Vec<_> =
@@ -783,7 +821,7 @@ impl Renderer {
                         &badge,
                     );
                     self.text(
-                        &track.source_app,
+                        &friendly_source(&track.source_app),
                         rect(c.x + 318., 73., 120., 20.),
                         10.,
                         true,
@@ -825,7 +863,7 @@ impl Renderer {
                         } else {
                             label
                         };
-                        self.text(label, rect(c.x + x + 6., y, w - 8., h), 11., false, s)?;
+                        self.text_aligned(label, rect(c.x + x, y, w, h), 11., false, s, true)?;
                     }
                     let bar = rect(c.x + 20., 113., 420., 4.);
                     let brush = rt.CreateSolidColorBrush(&color(1., 1., 1., 0.18), None)?;
@@ -837,6 +875,7 @@ impl Renderer {
                         0.
                     };
                     rt.FillRectangle(&rect(bar.left, bar.top, 420. * f.clamp(0., 1.), 4.), &brush);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: Vector2 { X: bar.left + 420. * f.clamp(0., 1.), Y: bar.top + 2. }, radiusX: 4., radiusY: 4. }, &brush);
                     self.text(
                         &format!("{} / {}", stamp(pos), stamp(track.duration_ms)),
                         rect(c.x + 20., 94., 160., 18.),
@@ -845,7 +884,7 @@ impl Renderer {
                         s,
                     )?;
                     self.text(
-                        &format!("{offset:+}ms"),
+                        &format_offset(offset),
                         rect(c.x + 94., 131., 60., 25.),
                         11.,
                         true,
@@ -899,7 +938,7 @@ impl Renderer {
                     )?;
                     self.text(
                         &format!(
-                            "{}  {}",
+                            "{} \u{00B7} {}",
                             track.artist,
                             if status == PlaybackStatus::Playing {
                                 "Playing"
@@ -981,6 +1020,17 @@ fn bitmap(rt: &ID2D1RenderTarget, w: u32, h: u32, bytes: Option<&[u8]>) -> Resul
         )
     }
 }
+fn friendly_source(app: &str) -> String {
+    let lower = app.to_lowercase();
+    for (key, name) in [("spotify", "Spotify"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("applemusic", "Apple Music"), ("youtubemusic", "YouTube Music")] {
+        if lower.contains(key) { return name.into(); }
+    }
+    app.split('!').next().unwrap_or(app).split('_').next().unwrap_or(app)
+        .rsplit(['\\', '/']).next().unwrap_or(app).trim_end_matches(".exe").to_string()
+}
+fn format_offset(offset: i32) -> String {
+    if offset == 0 { "0ms".into() } else { format!("{offset:+}ms") }
+}
 fn stamp(ms: u64) -> String {
     format!("{}:{:02}", ms / 60000, ms / 1000 % 60)
 }
@@ -1005,6 +1055,15 @@ pub fn wait(ms: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn friendly_sources_and_offsets() {
+        for (raw, expected) in [("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "Spotify"), ("spotify.exe", "Spotify"), ("msedge", "Edge"), ("chrome", "Chrome"), ("firefox", "Firefox"), ("applemusic", "Apple Music"), ("youtubemusic", "YouTube Music"), ("Player_hash!App", "Player")] {
+            assert_eq!(friendly_source(raw), expected);
+        }
+        assert_eq!(format_offset(0), "0ms");
+        assert_eq!(format_offset(100), "+100ms");
+        assert_eq!(format_offset(-100), "-100ms");
+    }
     #[test]
     fn rounded_hit_test_excludes_canvas_and_corners() {
         let c = Capsule {
@@ -1048,6 +1107,117 @@ mod tests {
         let b = ease(ease(0., 100., 1. / 60.), 100., 1. / 60.);
         assert!((a - b).abs() < 0.001);
     }
+    // A separate test process owns the backing window, so same-thread hit testing cannot mask failures.
+    #[test]
+    fn input_backing_process() {
+        let Some(path) = std::env::var_os("SIRENUSE_INPUT_CHILD") else { return };
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"), w!("Sirenuse input test"), WS_POPUP | WS_VISIBLE | WINDOW_STYLE(6),
+                300, 300, 600, 240, None, None, None, None).unwrap();
+            std::fs::write(&path, (hwnd.0 as usize).to_string()).unwrap();
+            let start = Instant::now();
+            while std::path::Path::new(&path).exists() && start.elapsed() < Duration::from_secs(15) {
+                pump_messages();
+                wait(20);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn cross_process_input_regions_and_visible_composition() {
+        struct Child { process: std::process::Child, path: std::path::PathBuf }
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = self.process.kill();
+                let _ = self.process.wait();
+            }
+        }
+        let path = std::env::temp_dir().join(format!("sirenuse-input-{}.txt", std::process::id()));
+        let process = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::input_backing_process", "--nocapture"])
+            .env("SIRENUSE_INPUT_CHILD", &path).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let child = Child { process, path };
+        let start = Instant::now();
+        let backing = loop {
+            if let Ok(value) = std::fs::read_to_string(&child.path) {
+                if let Ok(value) = value.parse::<usize>() { break HWND(value as *mut _); }
+            }
+            assert!(start.elapsed() < Duration::from_secs(3), "backing process did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut island = Island::new().unwrap();
+        let settings = Settings::default();
+        island.configure(&settings, (300, 300, 600), 96).unwrap();
+        let foreground = unsafe { GetForegroundWindow() };
+        let point = |x, y| POINT { x, y };
+        let hit = |x, y| unsafe { WindowFromPoint(point(x, y)) };
+        let pixel = |x, y| unsafe {
+            use windows::Win32::Graphics::Gdi::*;
+            let dc = GetDC(None);
+            let value = GetPixel(dc, x, y);
+            ReleaseDC(None, dc);
+            value
+        };
+        let baseline = pixel(600, 326);
+        let margin = pixel(355, 480);
+        for state in [IslandState::Hidden, IslandState::LyricsPill, IslandState::SongPeek, IslandState::ExpandedDrawer, IslandState::ThinLip] {
+            let output = PolicyOutput { state, target_opacity: 1., click_through: !matches!(state, IslandState::ExpandedDrawer | IslandState::ThinLip), next_timer_ms: None };
+            for _ in 0..100 { island.update(output, &settings, Duration::from_millis(33)); }
+            island.render(&settings, output, &Track { title: "Composition".into(), artist: "Test".into(), ..Default::default() }, PlaybackStatus::Paused, 0, 0, None, None, 0.).unwrap();
+            pump_messages();
+            unsafe { let _ = windows::Win32::Graphics::Dwm::DwmFlush(); }
+            std::thread::sleep(Duration::from_millis(60));
+            match state {
+                IslandState::Hidden => assert_eq!(hit(600, 326), backing),
+                IslandState::LyricsPill | IslandState::SongPeek => {
+                    assert_eq!(hit(600, 326), backing, "pill must pass cross-process input");
+                    assert_ne!(pixel(600, 326), baseline, "DirectComposition pill must remain visible");
+                }
+                IslandState::ExpandedDrawer => {
+                    assert_eq!(hit(600, 350), island.hwnd);
+                    assert_eq!(hit(355, 480), backing);
+                    assert_eq!(hit(371, 306), backing, "rounded corner must pass input");
+                }
+                IslandState::ThinLip => {
+                    assert_eq!(hit(600, 302), island.hwnd);
+                    assert_eq!(hit(600, 320), backing);
+                }
+            }
+            assert_eq!(pixel(355, 480), margin, "transparent canvas must not show a black box");
+            if let Ok(directory) = std::env::var("SIRENUSE_CAPTURE") {
+                if matches!(state, IslandState::LyricsPill | IslandState::ExpandedDrawer) {
+                    let image = unsafe {
+                        use windows::Win32::Graphics::Gdi::*;
+                        let dc = GetDC(None);
+                        let memory = CreateCompatibleDC(Some(dc));
+                        let bitmap = CreateCompatibleBitmap(dc, 600, 240);
+                        let old = SelectObject(memory, bitmap.into());
+                        BitBlt(memory, 0, 0, 600, 240, Some(dc), 300, 300, SRCCOPY | CAPTUREBLT).unwrap();
+                        SelectObject(memory, old);
+                        let mut info = BITMAPINFO::default();
+                        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                        info.bmiHeader.biWidth = 600;
+                        info.bmiHeader.biHeight = -240;
+                        info.bmiHeader.biPlanes = 1;
+                        info.bmiHeader.biBitCount = 32;
+                        let mut bytes = vec![0u8; 600*240*4];
+                        assert_ne!(GetDIBits(memory, bitmap, 0, 240, Some(bytes.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS), 0);
+                        let _ = DeleteObject(bitmap.into());
+                        let _ = DeleteDC(memory);
+                        ReleaseDC(None, dc);
+                        for pixel in bytes.chunks_exact_mut(4) { pixel.swap(0, 2); pixel[3] = 255; }
+                        image::RgbaImage::from_raw(600, 240, bytes).unwrap()
+                    };
+                    image.save(std::path::Path::new(&directory).join(format!("fix-{state:?}.png"))).unwrap();
+                }
+            }
+            assert_eq!(unsafe { GetForegroundWindow() }, foreground, "test must not steal focus");
+        }
+    }
+
     #[test]
     fn native_composition_renders_states_and_hit_tests() {
         let mut island = Island::new().unwrap();
@@ -1114,7 +1284,7 @@ mod tests {
                         MA_NOACTIVATE as isize
                     );
                     let x = island.origin.0 + (island.current.x + island.current.w / 2.) as i32;
-                    let y = island.origin.1 + (island.current.h / 2.) as i32;
+                    let y = island.origin.1 + (island.current.y + island.current.h / 2.) as i32;
                     let point = LPARAM(((y as u32 & 65535) << 16 | x as u32 & 65535) as isize);
                     assert_eq!(
                         SendMessageW(island.hwnd, WM_NCHITTEST, None, Some(point)).0,
@@ -1156,7 +1326,7 @@ mod tests {
         .enumerate()
         {
             let (x, y, w, h, _) = BUTTONS[i];
-            let point = click(island.current.x + x + w / 2., y + h / 2.);
+            let point = click(island.current.x + x + w / 2., island.current.y + y + h / 2.);
             unsafe {
                 SendMessageW(island.hwnd, WM_LBUTTONDOWN, None, Some(point));
                 SendMessageW(island.hwnd, WM_LBUTTONUP, None, Some(point));
@@ -1168,15 +1338,21 @@ mod tests {
                 island.hwnd,
                 WM_LBUTTONDOWN,
                 None,
-                Some(click(island.current.x + 230., 115.)),
+                Some(click(island.current.x + 230., island.current.y + 115.)),
             );
             assert!(island.scrubbing());
+            assert!(island.input.frame_dirty, "paused scrub must invalidate frame");
+            island.input.frame_dirty = false;
+            SendMessageW(island.hwnd, WM_MOUSEMOVE, None, Some(click(island.current.x + 335., island.current.y + 115.)));
+            assert!(island.input.frame_dirty, "fraction change must invalidate frame");
+            assert_eq!(island.preview_position(180000, 0), 135000);
+            SendMessageW(island.hwnd, WM_MOUSEMOVE, None, Some(click(island.current.x + 230., island.current.y + 115.)));
             assert_eq!(island.preview_position(180000, 0), 90000);
             SendMessageW(
                 island.hwnd,
                 WM_LBUTTONUP,
                 None,
-                Some(click(island.current.x + 440., 115.)),
+                Some(click(island.current.x + 440., island.current.y + 115.)),
             );
         }
         assert!(!island.scrubbing());

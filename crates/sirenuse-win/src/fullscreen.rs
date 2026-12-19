@@ -8,8 +8,8 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY};
+use windows::Win32::UI::Shell::{QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, GetWindowLongPtrW, GWL_STYLE, WS_CAPTION, WS_THICKFRAME, MONITORINFOF_PRIMARY};
 use windows::core::BOOL;
 
 /// Desktop and shell surfaces that span a monitor without being a fullscreen app.
@@ -33,15 +33,20 @@ pub struct MonitorInfo {
 
 /// What the foreground app is doing right now.
 pub fn detect_fullscreen() -> FullscreenKind {
-    // SAFETY: shell query with no inputs.
-    if unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) {
-        return FullscreenKind::Exclusive;
-    }
     // SAFETY: read-only queries on the foreground window; a stale HWND only makes them fail.
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return FullscreenKind::None;
+        }
+        // Auto-hidden taskbars can make the shell report BUSY for a maximized window.
+        let zoomed = IsZoomed(hwnd).as_bool();
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        if zoomed && style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0 {
+            return FullscreenKind::None;
+        }
+        if SHQueryUserNotificationState().is_ok_and(|s| matches!(s, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE)) {
+            return FullscreenKind::Exclusive;
         }
         let Some(monitor) = monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)) else {
             return FullscreenKind::None;
@@ -50,13 +55,17 @@ pub fn detect_fullscreen() -> FullscreenKind {
         if GetWindowRect(hwnd, &mut rect).is_err() {
             return FullscreenKind::None;
         }
-        classify(&class_name(hwnd), to_rect(rect), monitor.bounds)
+        classify_window(&class_name(hwnd), to_rect(rect), monitor.bounds, zoomed, style)
     }
 }
 
 /// Pure decision used by [`detect_fullscreen`].
 pub fn classify(class: &str, window: Rect, monitor: Rect) -> FullscreenKind {
-    if SHELL_CLASSES.contains(&class) || !window.covers(&monitor) {
+    classify_window(class, window, monitor, false, 0)
+}
+
+fn classify_window(class: &str, window: Rect, monitor: Rect, zoomed: bool, style: u32) -> FullscreenKind {
+    if (zoomed && style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0) || SHELL_CLASSES.contains(&class) || !window.covers(&monitor) {
         FullscreenKind::None
     } else if BROWSER_CLASSES.contains(&class) {
         FullscreenKind::BrowserVideo
@@ -134,6 +143,17 @@ mod tests {
         for shell in SHELL_CLASSES {
             assert_eq!(classify(shell, MON, MON), FullscreenKind::None);
         }
+    }
+
+    #[test]
+    fn maximized_window_is_not_fullscreen() {
+        let bounds = Rect { left: -8, top: -8, right: 1928, bottom: 1088 };
+        for style in [WS_CAPTION.0, WS_THICKFRAME.0] {
+            assert_eq!(classify_window("Chrome_WidgetWin_1", bounds, MON, true, style), FullscreenKind::None);
+        }
+        assert_eq!(classify_window("Chrome_WidgetWin_1", MON, MON, false, WS_CAPTION.0), FullscreenKind::BrowserVideo);
+        assert_eq!(classify_window("Chrome_WidgetWin_1", MON, MON, true, 0), FullscreenKind::BrowserVideo);
+        assert_eq!(classify_window("Game", MON, MON, true, 0), FullscreenKind::Borderless);
     }
 
     #[test]
