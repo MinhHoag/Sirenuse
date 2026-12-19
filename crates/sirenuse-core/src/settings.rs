@@ -1,0 +1,486 @@
+//! Typed user settings (Blueprint Section 8): defaults, clamping, and atomic JSON persistence.
+
+use crate::clock::clamp_offset;
+use crate::store;
+use serde::{Deserialize, Serialize};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Known lyrics providers in default priority order.
+pub const KNOWN_PROVIDERS: [&str; 6] = ["paxsenix", "lyricsplus", "unison", "musixmatch", "netease", "lrclib"];
+pub const FPS_CAPS: [u32; 3] = [15, 30, 60];
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub behavior: BehaviorSettings,
+    pub appearance: AppearanceSettings,
+    pub typography: TypographySettings,
+    pub lyrics: LyricsSettings,
+    pub system: SystemSettings,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BehaviorMode {
+    #[default]
+    InvertedSmart,
+    Classic,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenRule {
+    #[default]
+    Hide,
+    ThinLip,
+    DimClickThrough,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    pub toggle_controls: String,
+    pub toggle_fullscreen: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self { toggle_controls: "Alt+I".into(), toggle_fullscreen: "Alt+L".into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BehaviorSettings {
+    pub mode: BehaviorMode,
+    pub fullscreen_rule: FullscreenRule,
+    pub dodge_zone_px: u32,
+    pub edge_trigger_px: u32,
+    pub dwell_open_ms: u32,
+    pub leave_retract_ms: u32,
+    pub return_delay_ms: u32,
+    pub pause_retract_sec: u32,
+    pub pause_retract_to_hidden: bool,
+    pub song_peek_sec: u32,
+    pub drag_suppression: bool,
+    /// Monitor device name (`\\.\DISPLAY1`); `None` follows the primary monitor.
+    pub monitor_id: Option<String>,
+    pub hotkeys: Hotkeys,
+}
+
+impl Default for BehaviorSettings {
+    fn default() -> Self {
+        Self {
+            mode: BehaviorMode::InvertedSmart,
+            fullscreen_rule: FullscreenRule::Hide,
+            dodge_zone_px: 48,
+            edge_trigger_px: 2,
+            dwell_open_ms: 180,
+            leave_retract_ms: 180,
+            return_delay_ms: 220,
+            pause_retract_sec: 3,
+            pause_retract_to_hidden: false,
+            song_peek_sec: 2,
+            drag_suppression: true,
+            monitor_id: None,
+            hotkeys: Hotkeys::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropMode {
+    #[default]
+    LiquidColorWave,
+    SpinningBlur,
+    StaticGradient,
+    SolidDark,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentMode {
+    #[default]
+    AlbumAuto,
+    Custom([u8; 3]),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub theme: ThemeMode,
+    pub pill_width: u32,
+    pub pill_height: u32,
+    pub pill_radius: u32,
+    /// 0.2..=1.0
+    pub opacity: f32,
+    pub backdrop: BackdropMode,
+    /// Backdrop darkening for text legibility, 0.0..=0.9.
+    pub darkening: f32,
+    pub accent: AccentMode,
+    pub show_cover_art: bool,
+    pub cover_art_size: u32,
+    pub show_waveform: bool,
+    /// One of `FPS_CAPS`.
+    pub fps_cap: u32,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            pill_width: 420,
+            pill_height: 44,
+            pill_radius: 22,
+            opacity: 0.92,
+            backdrop: BackdropMode::LiquidColorWave,
+            darkening: 0.35,
+            accent: AccentMode::AlbumAuto,
+            show_cover_art: true,
+            cover_art_size: 32,
+            show_waveform: true,
+            fps_cap: 30,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextColorMode {
+    #[default]
+    White,
+    AccentTint,
+    AlbumGradient,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecondLineMode {
+    #[default]
+    Off,
+    NextLine,
+    Translation,
+    Romanization,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WordAnimation {
+    #[default]
+    Fill,
+    Glow,
+    Pop,
+    Rise,
+    Karaoke,
+    Focus,
+    Bounce,
+    Wave,
+    Typewriter,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TypographySettings {
+    pub font_family: String,
+    pub font_size: f32,
+    /// DirectWrite weight, 100..=900.
+    pub font_weight: u32,
+    pub text_align: TextAlign,
+    pub text_color: TextColorMode,
+    pub second_line: SecondLineMode,
+    pub word_by_word: bool,
+    pub word_animation: WordAnimation,
+    pub estimate_words: bool,
+    pub duet_colors: bool,
+    pub bg_vocals: bool,
+}
+
+impl Default for TypographySettings {
+    fn default() -> Self {
+        Self {
+            font_family: "Segoe UI".into(),
+            font_size: 16.0,
+            font_weight: 600,
+            text_align: TextAlign::Center,
+            text_color: TextColorMode::White,
+            second_line: SecondLineMode::Off,
+            word_by_word: true,
+            word_animation: WordAnimation::Fill,
+            estimate_words: true,
+            duet_colors: true,
+            bg_vocals: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderEntry {
+    pub id: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QualityTarget {
+    #[default]
+    Word,
+    Line,
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsSettings {
+    /// Priority order; earlier entries are tried first.
+    pub providers: Vec<ProviderEntry>,
+    pub quality_target: QualityTarget,
+    pub global_offset_ms: i32,
+    /// Localhost port of the browser timing bridge.
+    pub bridge_port: u16,
+}
+
+impl Default for LyricsSettings {
+    fn default() -> Self {
+        Self {
+            providers: KNOWN_PROVIDERS.iter().map(|id| ProviderEntry { id: (*id).into(), enabled: true }).collect(),
+            quality_target: QualityTarget::Word,
+            global_offset_ms: 0,
+            bridge_port: 47821,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemSettings {
+    /// Substrings matched against SMTC `SourceAppUserModelId`; empty allows every player.
+    pub preferred_players: Vec<String>,
+    /// 0.1..=4.0
+    pub wasapi_sensitivity: f32,
+    pub start_with_windows: bool,
+    pub show_mic_indicator: bool,
+    pub show_camera_indicator: bool,
+}
+
+impl Default for SystemSettings {
+    fn default() -> Self {
+        Self {
+            preferred_players: Vec::new(),
+            wasapi_sensitivity: 1.0,
+            start_with_windows: false,
+            show_mic_indicator: true,
+            show_camera_indicator: true,
+        }
+    }
+}
+
+fn clamp_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+}
+
+impl Settings {
+    pub fn default_path() -> PathBuf {
+        store::data_dir().join("settings.json")
+    }
+
+    /// Loads and validates; a missing or malformed file yields defaults.
+    pub fn load(path: &Path) -> Self {
+        let mut s: Self = store::read_json(path).unwrap_or_default();
+        s.validate();
+        s
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        store::write_json_atomic(path, self)
+    }
+
+    /// Clamps every field into its supported range.
+    pub fn validate(&mut self) {
+        let b = &mut self.behavior;
+        b.dodge_zone_px = b.dodge_zone_px.min(200);
+        b.edge_trigger_px = b.edge_trigger_px.clamp(1, 8);
+        b.dwell_open_ms = b.dwell_open_ms.min(2000);
+        b.leave_retract_ms = b.leave_retract_ms.min(3000);
+        b.return_delay_ms = b.return_delay_ms.min(3000);
+        b.pause_retract_sec = b.pause_retract_sec.min(600);
+        b.song_peek_sec = b.song_peek_sec.min(30);
+        if b.monitor_id.as_deref().is_some_and(|m| m.trim().is_empty()) {
+            b.monitor_id = None;
+        }
+        let defaults = Hotkeys::default();
+        if b.hotkeys.toggle_controls.trim().is_empty() {
+            b.hotkeys.toggle_controls = defaults.toggle_controls;
+        }
+        if b.hotkeys.toggle_fullscreen.trim().is_empty() {
+            b.hotkeys.toggle_fullscreen = defaults.toggle_fullscreen;
+        }
+
+        let a = &mut self.appearance;
+        a.pill_width = a.pill_width.clamp(160, 1200);
+        a.pill_height = a.pill_height.clamp(24, 120);
+        a.pill_radius = a.pill_radius.min(a.pill_height / 2);
+        a.opacity = clamp_f32(a.opacity, 0.2, 1.0, 0.92);
+        a.darkening = clamp_f32(a.darkening, 0.0, 0.9, 0.35);
+        a.cover_art_size = a.cover_art_size.clamp(16, 96);
+        a.fps_cap = *FPS_CAPS.iter().min_by_key(|f| f.abs_diff(a.fps_cap)).unwrap();
+
+        let t = &mut self.typography;
+        if t.font_family.trim().is_empty() {
+            t.font_family = TypographySettings::default().font_family;
+        }
+        t.font_size = clamp_f32(t.font_size, 8.0, 72.0, 16.0);
+        t.font_weight = t.font_weight.clamp(100, 900);
+
+        let l = &mut self.lyrics;
+        let mut seen = Vec::new();
+        l.providers.retain(|p| KNOWN_PROVIDERS.contains(&p.id.as_str()) && !seen.contains(&p.id) && {
+            seen.push(p.id.clone());
+            true
+        });
+        for id in KNOWN_PROVIDERS {
+            if !seen.iter().any(|s| s == id) {
+                l.providers.push(ProviderEntry { id: id.into(), enabled: true });
+            }
+        }
+        l.global_offset_ms = clamp_offset(l.global_offset_ms as i64);
+        l.bridge_port = l.bridge_port.max(1024);
+
+        let s = &mut self.system;
+        let mut players: Vec<String> = Vec::new();
+        for p in s.preferred_players.iter().map(|p| p.trim()) {
+            if !p.is_empty() && !players.iter().any(|q| q.eq_ignore_ascii_case(p)) {
+                players.push(p.to_string());
+            }
+        }
+        s.preferred_players = players;
+        s.wasapi_sensitivity = clamp_f32(s.wasapi_sensitivity, 0.1, 4.0, 1.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_blueprint() {
+        let s = Settings::default();
+        assert_eq!(s.behavior.mode, BehaviorMode::InvertedSmart);
+        assert_eq!(
+            (s.behavior.dodge_zone_px, s.behavior.dwell_open_ms, s.behavior.leave_retract_ms, s.behavior.return_delay_ms),
+            (48, 180, 180, 220)
+        );
+        assert_eq!(s.behavior.pause_retract_sec, 3);
+        assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
+        assert_eq!(s.appearance.backdrop, BackdropMode::LiquidColorWave);
+        assert_eq!(s.typography.word_animation, WordAnimation::Fill);
+        let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, KNOWN_PROVIDERS);
+        let mut v = s.clone();
+        v.validate();
+        assert_eq!(v, s, "defaults must already be valid");
+    }
+
+    #[test]
+    fn json_roundtrip_through_disk() {
+        let path = store::test_path("settings.json");
+        let mut s = Settings::default();
+        s.behavior.mode = BehaviorMode::Classic;
+        s.appearance.accent = AccentMode::Custom([10, 20, 30]);
+        s.typography.word_animation = WordAnimation::Typewriter;
+        s.typography.second_line = SecondLineMode::Romanization;
+        s.lyrics.providers[0].enabled = false;
+        s.system.preferred_players = vec!["Spotify".into()];
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn partial_and_malformed_files_fall_back_to_defaults() {
+        let path = store::test_path("partial.json");
+        std::fs::write(&path, r#"{"behavior":{"mode":"classic"},"appearance":{"opacity":0.5}}"#).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.behavior.mode, BehaviorMode::Classic);
+        assert_eq!(s.behavior.dodge_zone_px, 48);
+        assert_eq!(s.appearance.opacity, 0.5);
+        std::fs::write(&path, b"garbage").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn validate_clamps_out_of_range_values() {
+        let mut s = Settings::default();
+        s.behavior.edge_trigger_px = 0;
+        s.behavior.dodge_zone_px = 9999;
+        s.behavior.monitor_id = Some("  ".into());
+        s.behavior.hotkeys.toggle_controls = String::new();
+        s.appearance.opacity = 0.05;
+        s.appearance.darkening = f32::NAN;
+        s.appearance.pill_height = 40;
+        s.appearance.pill_radius = 99;
+        s.appearance.fps_cap = 50;
+        s.typography.font_family = " ".into();
+        s.typography.font_weight = 1200;
+        s.lyrics.global_offset_ms = -9000;
+        s.lyrics.bridge_port = 80;
+        s.system.wasapi_sensitivity = 10.0;
+        s.system.preferred_players = vec![" Spotify ".into(), "spotify".into(), "".into()];
+        s.validate();
+        assert_eq!(s.behavior.edge_trigger_px, 1);
+        assert_eq!(s.behavior.dodge_zone_px, 200);
+        assert_eq!(s.behavior.monitor_id, None);
+        assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
+        assert_eq!(s.appearance.opacity, 0.2);
+        assert_eq!(s.appearance.darkening, 0.35);
+        assert_eq!(s.appearance.pill_radius, 20);
+        assert_eq!(s.appearance.fps_cap, 60);
+        assert_eq!(s.typography.font_family, "Segoe UI");
+        assert_eq!(s.typography.font_weight, 900);
+        assert_eq!(s.lyrics.global_offset_ms, -5000);
+        assert_eq!(s.lyrics.bridge_port, 1024);
+        assert_eq!(s.system.wasapi_sensitivity, 4.0);
+        assert_eq!(s.system.preferred_players, vec!["Spotify".to_string()]);
+    }
+
+    #[test]
+    fn validate_repairs_provider_list_keeping_user_order() {
+        let mut s = Settings::default();
+        s.lyrics.providers = vec![
+            ProviderEntry { id: "lrclib".into(), enabled: false },
+            ProviderEntry { id: "bogus".into(), enabled: true },
+            ProviderEntry { id: "lrclib".into(), enabled: true },
+            ProviderEntry { id: "netease".into(), enabled: true },
+        ];
+        s.validate();
+        let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["lrclib", "netease", "paxsenix", "lyricsplus", "unison", "musixmatch"]);
+        assert!(!s.lyrics.providers[0].enabled);
+    }
+
+    #[test]
+    fn enums_serialize_snake_case() {
+        assert_eq!(serde_json::to_string(&FullscreenRule::DimClickThrough).unwrap(), r#""dim_click_through""#);
+        assert_eq!(serde_json::to_string(&AccentMode::Custom([1, 2, 3])).unwrap(), r#"{"custom":[1,2,3]}"#);
+    }
+}
