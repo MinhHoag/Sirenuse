@@ -64,16 +64,40 @@ impl Renderer {
             if active {
                 color(1., 0.61, 0.12, 1.)
             } else {
-                color(1., 0.31, 0.28, 1.)
+                color(0.74, 0.76, 0.79, 1.)
             }
         });
-        let camera = self.indicators.camera.then_some(color(0.25, 0.9, 0.46, 1.));
+        let camera = self.indicators.camera.then_some(color(0.26, 0.64, 1., 1.));
         let radius = (y - 0.25).min(3.25);
-        for ink in [camera, mic].into_iter().flatten() {
+        for (ink, muted) in [(camera, false), (mic, self.indicators.mic == Some(false))] {
+            let Some(ink) = ink else { continue };
             x -= 6.;
             unsafe {
                 let b = &self.lyric_brushes[0];
                 b.SetColor(&ink);
+                if muted && radius >= 3. {
+                    rt.FillRoundedRectangle(
+                        &Capsule {
+                            x: x - 1.8,
+                            y: y - 5.,
+                            w: 3.6,
+                            h: 6.,
+                            radius: 1.8,
+                        }
+                        .rounded(),
+                        b,
+                    );
+                    let point = |dx, dy| Vector2 {
+                        X: x + dx,
+                        Y: y + dy,
+                    };
+                    rt.DrawLine(point(-3.5, 0.), point(0., 3.), b, 1.2, None);
+                    rt.DrawLine(point(0., 3.), point(3.5, 0.), b, 1.2, None);
+                    rt.DrawLine(point(0., 3.), point(0., 5.), b, 1.2, None);
+                    rt.DrawLine(point(-4.5, -4.5), point(4.5, 4.5), b, 1.6, None);
+                    x -= 6.;
+                    continue;
+                }
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: Vector2 { X: x, Y: y },

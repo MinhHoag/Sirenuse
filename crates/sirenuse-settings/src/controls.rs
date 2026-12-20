@@ -1,7 +1,7 @@
 use super::*;
 use egui::{Align2, FontId, Rect, Sense, Ui, pos2, vec2};
 
-pub const PAGES: [(&str, &str, &str); 7] = [
+pub const PAGES: [(&str, &str, &str); 8] = [
     (
         "Look",
         "Look & Lyrics",
@@ -37,6 +37,11 @@ pub const PAGES: [(&str, &str, &str); 7] = [
         "System",
         "Manage startup, players and saved settings.",
     ),
+    (
+        "Text",
+        "Lyric text",
+        "Choose a font, alignment and second line.",
+    ),
 ];
 
 fn palette(ui: &Ui) -> Palette {
@@ -53,12 +58,7 @@ fn green(ui: &Ui) -> Color32 {
 pub fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
     let p = palette(ui);
     ui.add_space(5.);
-    ui.label(
-        RichText::new(title.to_uppercase())
-            .strong()
-            .size(11.)
-            .color(p.muted),
-    );
+    ui.label(RichText::new(title).strong().size(13.).color(p.muted));
     egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -114,7 +114,13 @@ fn tile(ui: &mut Ui, width: f32, height: f32, label: &str, selected: bool) -> (R
 
 pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
     let p = palette(ui);
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::click());
+    let (r, response) = ui.allocate_exact_size(
+        vec2(
+            ui.available_width(),
+            ((ui.max_rect().height() - 32.) / 8.).clamp(48., 56.),
+        ),
+        Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
     });
@@ -182,6 +188,13 @@ pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
                 line(-9., y, 9., y);
                 painter.circle_filled(c + vec2(x, y), 2.6, color);
             }
+        }
+        7 => {
+            line(-8., -7., 8., -7.);
+            line(0., -7., 0., 8.);
+            line(-4., 8., 4., 8.);
+            line(-8., -7., -8., -3.);
+            line(8., -7., 8., -3.);
         }
         _ => {
             painter.rect_stroke(
@@ -251,9 +264,17 @@ pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choi
                 .add_sized(
                     [w, 30.],
                     egui::Button::new(text)
-                        .selected(*value == v)
+                        .corner_radius(8.)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if *value == v {
+                                green(ui)
+                            } else {
+                                palette(ui).border
+                            },
+                        ))
                         .fill(if *value == v {
-                            palette(ui).border
+                            palette(ui).surface.lerp_to_gamma(green(ui), 0.13)
                         } else {
                             palette(ui).surface
                         }),
@@ -313,7 +334,7 @@ pub fn provider(
 ) -> Option<isize> {
     let (name, info) = match id {
         "paxsenix" => ("Apple Music", "Via Paxsenix"),
-        "lyricsplus" => ("Apple Music (LyricsPlus)", "Via LyricsPlus"),
+        "lyricsplus" => ("LyricsPlus", "Apple Music lyrics and timing"),
         "amll" => ("AMLL", "Community word timing for Apple Music tracks"),
         "musixmatch" => ("Musixmatch", "Line and word timing"),
         "lrclib" => ("LRCLIB", "Community lyrics and line timing"),
@@ -333,6 +354,7 @@ pub fn provider(
                     vec2(ui.available_width() - 135., 38.),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
+                        ui.set_min_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 1.;
                         ui.strong(name);
                         ui.weak(info);
@@ -453,7 +475,8 @@ pub fn animation_choices(ui: &mut Ui, chosen: &mut WordAnimation) {
 pub fn sample(ui: &mut Ui, settings: &Settings) {
     let a = &settings.appearance;
     let t = &settings.typography;
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 136.), Sense::hover());
+    let h = (a.pill_height as f32).clamp(48., 120.);
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + 56.), Sense::hover());
     if !ui.is_rect_visible(area) {
         return;
     }
@@ -467,7 +490,6 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     };
     p.rect_filled(area, 11., theme.surface.lerp_to_gamma(accent, 0.08));
     let w = (a.pill_width as f32).min(area.width() - 36.);
-    let h = (a.pill_height as f32).clamp(32., 92.);
     let r = Rect::from_center_size(
         area.center_top() + vec2(0., h / 2. + if a.attached { 0. } else { 10. }),
         vec2(w, h),
@@ -484,7 +506,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     island(&p, r, a.attached, (a.pill_radius as f32).min(h / 2.), bg);
     let mut content = r.shrink2(vec2(14., 0.));
     if a.show_cover_art {
-        let d = (a.cover_art_size as f32).min(h - 8.);
+        let d = (a.cover_art_size as f32).min(h - 16.);
         let art = Rect::from_center_size(content.left_center() + vec2(d / 2., 0.), vec2(d, d));
         p.rect_filled(art, 5., accent);
         p.circle_filled(art.center(), d * 0.34, Color32::from_gray(35));
@@ -502,19 +524,17 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
         }
         content.max.x -= 24.;
     }
+    let lang = settings.lyrics.translation_language.as_str();
     let sub = match t.second_line {
         SecondLineMode::Off => "",
         SecondLineMode::NextLine => "Until the morning",
-        SecondLineMode::Romanization => "Ongaku wo kanjite",
-        SecondLineMode::Translation => match settings.lyrics.translation_language.as_str() {
-            "vi" => "Cứ để nhạc vang lên",
-            "es" => "Que suene la música",
-            "fr" => "Que la musique joue",
-            _ => "Let the music play",
-        },
+        SecondLineMode::Romanization => "Ongaku o nagashite",
+        SecondLineMode::Translation => sample_translation(lang)[0],
     };
     let line = if t.second_line == SecondLineMode::Romanization {
-        "Feel the music"
+        sample_translation("ja")[0]
+    } else if t.second_line == SecondLineMode::Translation && lang == "en" {
+        sample_translation("es")[0]
     } else {
         "Let the music play"
     };

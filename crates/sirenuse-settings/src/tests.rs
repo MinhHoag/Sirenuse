@@ -157,6 +157,7 @@ fn sidebar_and_settings_fit_both_themes() {
             "Behavior",
             "Advanced",
             "System",
+            "Lyric text",
         ]
         .iter()
         .enumerate()

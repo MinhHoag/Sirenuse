@@ -298,8 +298,9 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut bridge = bridge::Bridge::new(settings.lyrics.bridge_port);
     let mut revision = 1u64;
     let mut preview_start: Option<Instant> = None;
-    let sample = preview_lyrics();
+    let mut sample = preview_lyrics(&settings);
     let mut audio = sirenuse_win::audio::Analyzer::new();
+    let mut audio_menu: Option<std::thread::JoinHandle<()>> = None;
     let mut privacy = (None, false);
     let mut privacy_due = start;
     let mut last_hover = island.hover();
@@ -318,6 +319,11 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         }
         if settings != applied {
             revision += 1;
+            if settings.lyrics.translation_language != applied.lyrics.translation_language
+                || settings.typography.second_line != applied.typography.second_line
+            {
+                sample = preview_lyrics(&settings);
+            }
             if settings.lyrics.bridge_port != applied.lyrics.bridge_port {
                 bridge = bridge::Bridge::new(settings.lyrics.bridge_port);
             }
@@ -354,6 +360,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                     let track_changed = next.track.key() != snapshot.track.key();
                     changed |= track_changed;
                     if resolution_changed(&snapshot.track, &next.track) {
+                        revision += 1;
                         lyrics_worker.fetch(
                             next.track.clone(),
                             settings.clone(),
@@ -363,7 +370,6 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                         );
                     }
                     if track_changed {
-                        revision += 1;
                         track_animation_until = now + Duration::from_millis(300);
                         art = None;
                     }
@@ -432,7 +438,11 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 Action::Mode => requests.push(IpcRequest::ToggleMode),
                 Action::Settings => launch("--settings"),
                 Action::Fullscreen => launch("--fullscreen"),
-                Action::Audio => sirenuse_win::audio::show_menu(),
+                Action::Audio => {
+                    if audio_menu.as_ref().is_none_or(|menu| menu.is_finished()) {
+                        audio_menu = Some(std::thread::spawn(sirenuse_win::audio::show_menu));
+                    }
+                }
                 Action::RefetchLyrics => requests.push(IpcRequest::RefetchLyrics),
             }
         }
@@ -717,7 +727,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 fullscreen: fullscreen::detect_fullscreen(),
                 locks: OverlayLocks {
                     scrubbing: island.scrubbing(),
-                    menu_open: false,
+                    menu_open: audio_menu.as_ref().is_some_and(|menu| !menu.is_finished()),
                 },
                 pill: screen(pill),
                 drawer: screen(drawer),
@@ -839,18 +849,30 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     Ok(restart)
 }
 
-fn preview_lyrics() -> sirenuse_core::model::Lyrics {
+fn preview_lyrics(settings: &Settings) -> sirenuse_core::model::Lyrics {
+    use sirenuse_core::settings::SecondLineMode;
+    let mode = settings.typography.second_line;
     let mut lyrics = sirenuse_core::lrc::parse_lrc(
-        "[00:00.00]<00:00.00>Light <00:00.65>on <00:01.10>the <00:01.55>water\n[00:03.00]<00:03.00>Follow <00:03.85>the <00:04.40>sound\n[00:06.00]<00:06.00>Out <00:06.65>to <00:07.10>the <00:07.65>islands\n[00:09.00]<00:09.00>And <00:09.70>back <00:10.45>again",
+        "[00:00.00]<00:00.00>Let <00:00.65>the <00:01.10>music <00:01.85>play\n[00:03.00]<00:03.00>Until <00:03.85>the <00:04.40>morning\n[00:06.00]<00:06.00>Let <00:06.65>the <00:07.10>music <00:07.85>play\n[00:09.00]<00:09.00>Until <00:09.85>the <00:10.40>morning",
         12000,
     );
-    for (line, text) in lyrics.lines.iter_mut().zip([
-        "Luz sobre el agua",
-        "Sigue el sonido",
-        "Hacia las islas",
-        "Y de vuelta",
-    ]) {
-        line.translated = Some(text.into());
+    let language = settings.lyrics.translation_language.as_str();
+    let localized = sirenuse_core::settings::sample_translation(language);
+    for (i, line) in lyrics.lines.iter_mut().enumerate() {
+        let n = i % 2;
+        if mode == SecondLineMode::Romanization
+            || (mode == SecondLineMode::Translation && language == "en")
+        {
+            line.text = sirenuse_core::settings::sample_translation("ja")[n].into();
+            line.words.clear();
+            line.romanized = Some(["Ongaku o nagashite", "Asa made"][n].into());
+        }
+        line.translated = Some(localized[n].into());
+    }
+    if mode == SecondLineMode::Romanization
+        || (mode == SecondLineMode::Translation && language == "en")
+    {
+        lyrics.sync = sirenuse_core::model::LyricsSyncKind::Line;
     }
     lyrics
 }
@@ -897,6 +919,21 @@ fn patch_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_has_timed_words_and_localized_second_lines() {
+        let mut s = Settings::default();
+        s.typography.second_line = sirenuse_core::settings::SecondLineMode::Translation;
+        s.lyrics.translation_language = "vi".into();
+        let demo = preview_lyrics(&s);
+        assert_eq!(demo.lines.len(), 4);
+        assert_eq!(demo.lines[0].words.len(), 4);
+        assert_eq!(
+            demo.lines[0].translated.as_deref(),
+            Some(sirenuse_core::settings::sample_translation("vi")[0])
+        );
+        assert_eq!(demo.line_index_at(11999), Some(3));
+    }
+
     #[test]
     fn offsets_add_to_global_and_apply_while_paused() {
         let path =

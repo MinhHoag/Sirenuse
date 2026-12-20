@@ -213,6 +213,37 @@ mod tests {
         assert_eq!(tick.position_at(&snap, now.elapsed()), None);
     }
     #[test]
+    fn extension_round_trip() {
+        use tungstenite::client::IntoClientRequest;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let latest = Latest::default();
+        let slot = latest.clone();
+        let server = std::thread::spawn(move || {
+            receive(
+                listener.accept().unwrap().0,
+                slot,
+                Arc::new(AtomicBool::new(false)),
+            );
+        });
+        let mut request = format!("ws://{addr}/timing").into_client_request().unwrap();
+        request.headers_mut().insert(
+            "Origin",
+            "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+                .parse()
+                .unwrap(),
+        );
+        let (mut ws, _) = tungstenite::client(request, TcpStream::connect(addr).unwrap()).unwrap();
+        ws.send(Message::text(
+            r#"{"title":"Song","artist":"Singer","duration":180000,"position":41321,"rate":1}"#,
+        ))
+        .unwrap();
+        ws.close(None).unwrap();
+        server.join().unwrap();
+        assert_eq!(latest.lock().unwrap().as_ref().unwrap().1.position, 41321);
+    }
+
+    #[test]
     fn web_pages_cannot_publish_timing() {
         assert!(!valid_origin("https://open.spotify.com"));
         assert!(!valid_origin("chrome-extension://bad"));

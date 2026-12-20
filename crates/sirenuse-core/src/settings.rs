@@ -512,3 +512,27 @@ mod tests {
         assert_eq!(serde_json::to_string(&AccentMode::Custom([1, 2, 3])).unwrap(), r#"{"custom":[1,2,3]}"#);
     }
 }
+
+/// Offline sample shared by Settings and the on-island preview.
+pub fn sample_translation(language: &str) -> [&'static str; 2] {
+    match language {
+        "ar" => ["دع الموسيقى تعزف", "حتى الصباح"],
+        "zh" => ["让音乐响起", "直到清晨"],
+        "nl" => ["Laat de muziek spelen", "Tot de ochtend"],
+        "fr" => ["Que la musique joue", "Jusqu’au matin"],
+        "de" => ["Lass die Musik spielen", "Bis zum Morgen"],
+        "hi" => ["संगीत बजने दो", "सुबह तक"],
+        "id" => ["Biarkan musik mengalun", "Sampai pagi"],
+        "it" => ["Lascia suonare la musica", "Fino al mattino"],
+        "ja" => ["音楽を流して", "朝まで"],
+        "ko" => ["음악을 틀어 줘", "아침까지"],
+        "pl" => ["Niech gra muzyka", "Aż do rana"],
+        "pt" => ["Deixe a música tocar", "Até de manhã"],
+        "ru" => ["Пусть звучит музыка", "До утра"],
+        "es" => ["Que suene la música", "Hasta la mañana"],
+        "th" => ["ปล่อยให้เพลงบรรเลง", "จนถึงเช้า"],
+        "tr" => ["Müzik çalsın", "Sabaha kadar"],
+        "vi" => ["Cứ để nhạc vang lên", "Cho đến sáng mai"],
+        _ => ["Let the music play", "Until the morning"],
+    }
+}

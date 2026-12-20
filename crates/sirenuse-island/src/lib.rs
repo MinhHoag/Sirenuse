@@ -180,7 +180,7 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 9] = [
     (368., 14., 40., 40., "Close"),
     (274., 56., 174., 32., "Audio devices & volume"),
     (274., 88., 174., 32., "Fullscreen"),
-    (274., 120., 174., 32., "Refetch lyrics"),
+    (274., 120., 174., 32., "Find lyrics again"),
     (274., 152., 174., 32., "Settings"),
 ];
 const SCRUB_LEFT: f32 = 18.;

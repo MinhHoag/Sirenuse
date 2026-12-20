@@ -161,10 +161,17 @@ impl Renderer {
                 }
             })
             .filter(|t| !t.is_empty());
-        let mut size = s.typography.font_size.min(20.);
-        let (_, mut metrics) = self.lyric_layout(&line.text, size, s, view_width)?;
-        if metrics.lineCount > 1 && size > 16. {
-            size = 16.;
+        let mut size = s.typography.font_size;
+        let mut metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
+        // Keep both main lines and the optional subtitle within the compact surface.
+        let limit = match (metrics.lineCount > 1, subtitle.is_some()) {
+            (true, true) => 25.,
+            (true, false) => 36.,
+            (false, true) => 40.,
+            (false, false) => 72.,
+        };
+        if size > limit {
+            size = limit;
             metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
         }
         let sub = subtitle

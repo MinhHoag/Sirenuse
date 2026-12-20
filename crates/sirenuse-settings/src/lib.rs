@@ -59,7 +59,7 @@ pub fn run_settings_window() -> Result<(), Box<dyn std::error::Error>> {
                 width: 64,
                 height: 64,
             })
-            .with_inner_size([680.0, 660.0])
+            .with_inner_size([710.0, 740.0])
             .with_min_inner_size([680.0, 480.0]),
         renderer: eframe::Renderer::Glow,
         vsync: true,
@@ -320,6 +320,18 @@ impl SettingsApp {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "Segoe UI".into());
+            for file in ["YuGothM.ttc", "malgun.ttf", "msyh.ttc"] {
+                if let Ok(bytes) = std::fs::read(windows_dir.join("Fonts").join(file)) {
+                    fonts
+                        .font_data
+                        .insert(file.into(), egui::FontData::from_owned(bytes).into());
+                    fonts
+                        .families
+                        .entry(egui::FontFamily::Proportional)
+                        .or_default()
+                        .push(file.into());
+                }
+            }
             ctx.set_fonts(fonts);
         }
         let settings = Settings::load(&Settings::default_path());
@@ -380,6 +392,8 @@ impl SettingsApp {
         ctx.set_visuals(Palette::new(dark).visuals());
         ctx.style_mut(|s| {
             s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            s.spacing.scroll = egui::style::ScrollStyle::solid();
+            s.spacing.scroll.bar_width = 7.;
             s.spacing.button_padding = egui::vec2(10.0, 5.0);
         });
         if let Ok(hwnd) = unsafe { FindWindowW(None, w!("Sirenuse Settings")) } {
@@ -568,8 +582,10 @@ impl SettingsApp {
         ui.separator();
         if let Some(s) = &self.status {
             ui.label(format!(
-                "Alt+I: {}    Alt+L: {}",
+                "Controls  {} ({})     Fullscreen  {} ({})",
+                b.hotkeys.toggle_controls,
                 registration(s.hotkey_status.toggle_controls),
+                b.hotkeys.toggle_fullscreen,
                 registration(s.hotkey_status.toggle_fullscreen)
             ));
         } else {
@@ -588,11 +604,11 @@ impl SettingsApp {
                 (ThemeMode::System, "Follow Windows"),
             ],
         );
-        ui.add(
-            egui::Slider::new(&mut a.opacity, 0.2..=1.0)
-                .text("Opacity")
-                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-        );
+        let mut percent = (a.opacity * 100.).round() as i32;
+        slider(ui, "Opacity (%)", &mut percent, 20..=100);
+        if percent != (a.opacity * 100.).round() as i32 {
+            a.opacity = percent as f32 / 100.;
+        }
         choice(
             ui,
             "Backdrop",
@@ -662,11 +678,25 @@ impl SettingsApp {
                     egui::DragValue::new(&mut self.settings.lyrics.bridge_port).range(1024..=65535),
                 );
             });
-            ui.weak("Reserved for the browser bridge. Timing currently comes from Windows.");
+            ui.weak("Match this port in the Sirenuse timing extension for Spotify Web or YouTube Music. Windows timing takes over when the extension is idle.");
         });
     }
     fn typography(&mut self, ui: &mut egui::Ui) {
         let t = &mut self.settings.typography;
+        ui.horizontal(|ui| {
+            ui.label("Presets");
+            for (label, size, weight, second) in [
+                ("Compact", 14., 500, SecondLineMode::Off),
+                ("Bold", 19., 700, SecondLineMode::Off),
+                ("Two lines", 16., 600, SecondLineMode::NextLine),
+            ] {
+                if ui.button(label).clicked() {
+                    t.font_size = size;
+                    t.font_weight = weight;
+                    t.second_line = second;
+                }
+            }
+        });
         ui.horizontal(|ui| {
             ui.label("Filter fonts");
             ui.text_edit_singleline(&mut self.font_filter);
@@ -685,11 +715,7 @@ impl SettingsApp {
                 }
             });
         slider(ui, "Font size", &mut t.font_size, 8.0..=72.0);
-        ui.add(
-            egui::Slider::new(&mut t.font_weight, 100..=900)
-                .step_by(100.0)
-                .text("Font weight"),
-        );
+        slider(ui, "Font weight", &mut t.font_weight, 100..=900);
         choice(
             ui,
             "Alignment",
@@ -721,7 +747,10 @@ impl SettingsApp {
                 (SecondLineMode::Romanization, "Romanization"),
             ],
         );
-        language(ui, &mut self.settings.lyrics.translation_language);
+        if t.second_line == SecondLineMode::Translation {
+            language(ui, &mut self.settings.lyrics.translation_language);
+            ui.weak("Translation sends lyric text to Google Translate.");
+        }
     }
     fn motion(&mut self, ui: &mut egui::Ui) {
         let t = &mut self.settings.typography;
@@ -873,16 +902,16 @@ impl SettingsApp {
             &mut self.settings.system.wasapi_sensitivity,
             0.1..=4.0,
         );
-        ui.weak("Audio capture and privacy indicators are planned for later milestones.");
+        ui.weak("The waveform follows your audio output. Amber shows microphone use, gray means muted, and blue shows camera use.");
         switch(
             ui,
             &mut self.settings.system.show_mic_indicator,
-            "Show microphone indicator (Milestone 4)",
+            "Show microphone use",
         );
         switch(
             ui,
             &mut self.settings.system.show_camera_indicator,
-            "Show camera indicator (Milestone 4)",
+            "Show camera use",
         );
         if ui
             .add_enabled(self.online, egui::Button::new("Restart Sirenuse"))
@@ -940,9 +969,16 @@ fn slider<T: egui::emath::Numeric>(
     value: &mut T,
     range: std::ops::RangeInclusive<T>,
 ) {
-    ui.scope(|ui| {
-        ui.spacing_mut().slider_width = (ui.available_width() * 0.50).min(380.);
-        ui.add(egui::Slider::new(value, range).text(label));
+    ui.horizontal(|ui| {
+        let caption = ui
+            .allocate_ui(egui::vec2(148., 26.), |ui| {
+                ui.set_min_width(148.);
+                ui.label(label)
+            })
+            .inner;
+        ui.spacing_mut().slider_width = (ui.available_width() - 75.).max(80.);
+        ui.add(egui::Slider::new(value, range))
+            .labelled_by(caption.id);
     });
 }
 fn format_offset(offset: i32) -> String {
@@ -961,7 +997,8 @@ impl SettingsApp {
             .frame(egui::Frame::new().fill(p.surface).inner_margin(6))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
-                for (i, (label, _, _)) in PAGES.iter().enumerate() {
+                for i in [0, 7, 1, 2, 3, 4, 5, 6] {
+                    let label = PAGES[i].0;
                     if nav(ui, i, label, self.tab == i) {
                         self.tab = i;
                     }
@@ -976,7 +1013,10 @@ impl SettingsApp {
                 } else {
                     "Offline, saving locally"
                 });
-                if self.preview && self.tab > 1 && ui.button("Stop preview").clicked() {
+                if self.preview
+                    && !matches!(self.tab, 0 | 1 | 7)
+                    && ui.button("Stop preview").clicked()
+                {
                     self.action(IpcRequest::Preview { enabled: false });
                 }
                 if !self.note.is_empty() {
@@ -996,7 +1036,7 @@ impl SettingsApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width((ui.available_width() - 12.).max(1.));
-                        if self.tab <= 1 {
+                        if matches!(self.tab, 0 | 1 | 7) {
                             sample(ui, &self.settings);
                             ui.horizontal_wrapped(|ui| {
                                 if ui
@@ -1014,7 +1054,10 @@ impl SettingsApp {
                                         enabled: !self.preview,
                                     });
                                 }
-                                ui.weak("Bump the top edge or press Alt+I for controls.");
+                                ui.weak(format!(
+                                    "Hold at the top edge or press {} for controls.",
+                                    self.settings.behavior.hotkeys.toggle_controls
+                                ));
                             });
                         }
                         match self.tab {
@@ -1023,8 +1066,8 @@ impl SettingsApp {
                                     shapes(ui, &mut self.settings.appearance.attached)
                                 });
                                 group(ui, "Appearance", |ui| self.appearance(ui));
-                                group(ui, "Lyrics", |ui| self.typography(ui));
                             }
+                            7 => group(ui, "Typography", |ui| self.typography(ui)),
                             1 => group(ui, "Word animation", |ui| self.motion(ui)),
                             2 => group(ui, "Lyrics and timing", |ui| self.lyrics(ui)),
                             3 => group(ui, "Provider order", |ui| self.sources(ui)),
@@ -1032,7 +1075,7 @@ impl SettingsApp {
                             5 => self.advanced(ui),
                             _ => group(ui, "Windows and playback", |ui| self.system(ui)),
                         }
-                        ui.add_space(18.);
+                        ui.add_space(24.);
                     });
             });
     }

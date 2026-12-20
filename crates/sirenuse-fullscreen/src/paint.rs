@@ -300,7 +300,7 @@ impl Canvas {
         } else {
             let fallback = if status.track.is_none() {
                 "Play a song to see lyrics"
-            } else if status.lyrics_status.to_lowercase().contains("loading") {
+            } else if status.lyrics_status == "searching" {
                 "Finding lyrics…"
             } else {
                 "Lyrics unavailable"
