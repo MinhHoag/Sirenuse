@@ -187,19 +187,29 @@ impl SmartPolicy {
             return PolicyOutput { state, target_opacity, click_through: true, next_timer_ms: timers.due() };
         }
 
+        // Bridge the transparent gap above the drawer without intercepting clicks there.
+        let rail_top = input.monitor_top.unwrap_or(input.pill.top);
+        let mut hover = input.drawer;
+        if !hover.is_empty() {
+            hover.top = if b.floating {
+                hover.top.saturating_sub(6)
+            } else {
+                rail_top.min(hover.top)
+            };
+        }
+        let over_drawer = hover.contains(c.x, c.y);
         if input.toggle {
             if self.expanded {
                 self.collapse();
             } else {
-                self.expand(input.drawer.contains(c.x, c.y));
+                self.expand(over_drawer);
             }
         }
 
-        let rail_top = input.monitor_top.unwrap_or(input.pill.top);
         let rel_y = c.y - rail_top;
 
         if self.expanded {
-            if input.drawer.contains(c.x, c.y) {
+            if over_drawer {
                 self.entered_drawer = true;
                 self.leave_since = None;
             } else if input.locks.scrubbing || input.locks.menu_open || input.locks.dragging || !self.entered_drawer {
@@ -499,6 +509,35 @@ mod tests {
         let c = CursorSample { x: 960, y: 0, left_button_down: true };
         p.step(&input(0, c), &s);
         assert_eq!(p.step(&input(180, c), &s).state, IslandState::ExpandedDrawer);
+    }
+
+    #[test]
+    fn transparent_gap_keeps_drawer_open_until_pointer_leaves() {
+        let mut s = no_peek();
+        for floating in [false, true] {
+            s.behavior.floating = floating;
+            let mut p = SmartPolicy::default();
+            let top = if floating { 300 } else { 9 };
+            let mut i = PolicyInput {
+                monitor_top: Some(0),
+                drawer: Rect { top, bottom: top + 256, ..DRAWER },
+                toggle: true,
+                ..input(0, at(960, top + 10))
+            };
+            p.step(&i, &s);
+            i.toggle = false;
+            for y in [top - 1, if floating { top - 6 } else { 0 }, top - 3] {
+                i.cursor = at(960, y);
+                i.now_ms += 500;
+                let out = p.step(&i, &s);
+                assert_eq!(out.state, IslandState::ExpandedDrawer);
+                assert_eq!(out.next_timer_ms, None);
+            }
+            i.cursor = at(960, if floating { top - 7 } else { -1 });
+            p.step(&i, &s);
+            i.now_ms += 500;
+            assert_ne!(p.step(&i, &s).state, IslandState::ExpandedDrawer);
+        }
     }
 
     #[test]
