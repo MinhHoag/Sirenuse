@@ -167,6 +167,9 @@ fn xml_segments(p: roxmltree::Node<'_, '_>, end: u64, main: &mut BgVocal, bg: &m
     // Iterate instead of recursing so deeply nested untrusted XML cannot exhaust the stack.
     for node in p.descendants().filter(|n| n.is_text()) {
         let parents: Vec<_> = node.ancestors().take_while(|n| *n != p).collect();
+        if parents.iter().any(|n| matches!(attr(*n, "role"), Some("x-translation" | "x-roman"))) {
+            continue;
+        }
         let background = parents.iter().any(|n| attr(*n, "role") == Some("x-bg"));
         let time = parents.iter().find_map(|n| attr(*n, "begin").and_then(parse_clock));
         let end = parents
@@ -531,6 +534,16 @@ mod tests {
         assert!(is_netease_instrumental("纯音乐，请欣赏"));
     }
     #[test]
+    fn ttml_preserves_silence_and_aligned_words() {
+        let l = parse_ttml(r#"<tt><p begin="1s" end="2s">
+            <span begin="1s" end="2s">Hello</span><span role="x-translation">Hi</span>
+            </p><p begin="10s">Next</p></tt>"#, 12000);
+        assert_eq!(l.lines[0].text, "Hello");
+        assert_eq!(l.lines[0].words[0].text, "Hello");
+        assert_eq!(l.lines[0].end_ms, 2000);
+        assert_eq!(l.lines[1], Line::gap(2000, 10000));
+    }
+    #[test]
     fn ttml_duet_background_and_entities() {
         let l = parse_ttml(
             r#"<tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><head><ttm:agent type="person" xml:id="v2"/><ttm:agent type="person" xml:id="v1"/><ttm:agent type="group" xml:id="v1000"/></head><body><p begin="1s" end="3s" ttm:agent="v2"><span begin="1s" end="2s">Hi</span> <span begin="2s" end="3s">&amp; you</span><span ttm:role="x-bg"><span begin="1s" end="2s">(oh)</span></span></p><p begin="3s" end="4s" ttm:agent="v1">you</p><p begin="4s" end="5s" ttm:agent="v1000">all</p></body></tt>"#,
@@ -559,7 +572,7 @@ mod tests {
             4000,
         );
         assert_eq!(pax.lines[0].words[0].text, "hel");
-        assert_eq!(pax.lines[0].words[1].text, "lo ");
+        assert_eq!(pax.lines[0].words[1].text, "lo");
         assert_eq!(pax.lines[0].singer, Singer::Right);
         let plus = parse_lyricsplus(
             &json!({"type":"Word","lyrics":[{"time":1000,"duration":2000,"text":"I enough","syllabus":[{"time":1000,"duration":500,"text":"I "},{"time":1500,"duration":500,"text":"e"},{"time":2000,"duration":1000,"text":"nough"},{"time":2000,"duration":500,"text":"(oh)","isBackground":true}]}]}),

@@ -6,9 +6,8 @@ use unicode_normalization::UnicodeNormalization;
 
 static FEATURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\s*[\[(](feat\.?|ft\.?|with)\s[^)\]]*[)\]]").unwrap());
-static EDITION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\s+-\s+.*(remaster|version|edit|mix|live|mono|stereo|deluxe).*$").unwrap()
-});
+static EDITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s+-\s+(?:\d{4} )?remaster(?:ed)?(?: \d{4})?$").unwrap());
 static PRIMARY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i),|&|\sfeat\.?\s|\sx\s").unwrap());
 static ARTISTS: LazyLock<Regex> = LazyLock::new(|| {
@@ -20,6 +19,7 @@ pub fn normalize_title(s: &str) -> String {
         .nfkd()
         .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
         .flat_map(char::to_lowercase)
+        .map(|c| if c == 'đ' { 'd' } else { c })
         .collect();
     let featured = FEATURE.replace_all(&lower, "");
     let edition = EDITION.replace_all(&featured, "");
@@ -45,21 +45,15 @@ pub fn artist_matches(artist: &str, candidates: &[String]) -> bool {
     let split = |s: &str| {
         ARTISTS
             .split(s)
-            .map(normalize_title)
-            .filter(|s| s.chars().count() > 1)
+            .map(|name| normalize_title(name.split_once(" (").map_or(name, |(name, _)| name)))
+            .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
     };
     let wanted = split(artist);
-    candidates.iter().flat_map(|s| split(s)).any(|got| {
-        wanted.iter().any(|w| {
-            got == *w
-                || format!(" {got} ").contains(&format!(" {w} "))
-                || format!(" {w} ").contains(&format!(" {got} "))
-                || (got.chars().count() > 3
-                    && w.chars().count() > 3
-                    && (got.contains(w) || w.contains(&got)))
-        })
-    })
+    candidates
+        .iter()
+        .flat_map(|s| split(s))
+        .any(|got| wanted.contains(&got))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -129,8 +123,12 @@ mod tests {
         assert!(!artist_matches("A", &["AB".into()]));
         assert_eq!(
             normalize_title("Corazón (feat. Someone) - Radio Mix"),
-            "corazon"
+            "corazon radio mix"
         );
+        assert!(title_matches("Đầu", "Dau"));
+        assert!(!title_matches("IDK", "IDK - Live"));
+        assert!(!artist_matches("MIN", &["Min Tribute".into()]));
+        assert!(!artist_matches("RPT MCK", &["MCK Cover".into()]));
         assert_eq!(normalize_artist("MIN, Other"), "min");
     }
 }

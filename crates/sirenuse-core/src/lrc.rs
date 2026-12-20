@@ -188,6 +188,22 @@ pub(crate) fn fill_ends(words: &mut [Word], line_end: u64) {
     }
 }
 
+fn trim_words(words: &mut Vec<Word>) {
+    for word in words.iter_mut() {
+        word.text = word.text.trim_start().into();
+        if !word.text.is_empty() {
+            break;
+        }
+    }
+    for word in words.iter_mut().rev() {
+        word.text.truncate(word.text.trim_end().len());
+        if !word.text.is_empty() {
+            break;
+        }
+    }
+    words.retain(|w| !w.text.is_empty());
+}
+
 pub fn finalize_synced(mut lyrics: Lyrics, duration_ms: u64) -> Lyrics {
     for line in &mut lyrics.lines {
         line.text = line.text.trim().to_string();
@@ -196,6 +212,10 @@ pub fn finalize_synced(mut lyrics: Lyrics, duration_ms: u64) -> Lyrics {
                 line.text = bg.text;
                 line.words = bg.words;
             }
+        }
+        trim_words(&mut line.words);
+        if let Some(bg) = &mut line.bg {
+            trim_words(&mut bg.words);
         }
         line.gap = GapMarker::is_marker_text(&line.text);
         if line.gap {
@@ -208,11 +228,11 @@ pub fn finalize_synced(mut lyrics: Lyrics, duration_ms: u64) -> Lyrics {
     lyrics.lines.sort_by_key(|l| l.time_ms);
     lyrics.lines.dedup_by(|b, a| a.time_ms == b.time_ms && a.text == b.text);
     let mut list: Vec<Line> = Vec::new();
-    for line in &lyrics.lines {
+    for line in lyrics.lines {
         if line.gap && list.last().is_some_and(|l| l.gap) {
             continue;
         }
-        list.push(line.clone());
+        list.push(line);
     }
     list = list
         .iter()
@@ -230,24 +250,34 @@ pub fn finalize_synced(mut lyrics: Lyrics, duration_ms: u64) -> Lyrics {
             list.insert(0, Line::gap(0, first.time_ms));
         }
     }
-    for i in 0..list.len() {
-        let end = list
-            .get(i + 1)
-            .map_or(duration_ms.max(list[i].time_ms.saturating_add(5000)), |l| l.time_ms);
-        list[i].end_ms = end;
-        list[i].end_ms = list[i].end_ms.max(list[i].time_ms);
-        let end = list[i].end_ms;
-        fill_ends(&mut list[i].words, end);
-        if let Some(bg) = &mut list[i].bg {
-            fill_ends(&mut bg.words, end);
+    let mut timed = Vec::with_capacity(list.len());
+    let mut lines = list.into_iter().peekable();
+    let mut gap_start = 0;
+    while let Some(mut line) = lines.next() {
+        let next = lines.peek();
+        if line.end_ms <= line.time_ms {
+            line.end_ms = next.map_or(duration_ms.max(line.time_ms.saturating_add(5000)), |l| l.time_ms);
+        }
+        fill_ends(&mut line.words, line.end_ms);
+        if let Some(bg) = &mut line.bg {
+            fill_ends(&mut bg.words, line.end_ms);
+        }
+        // Overlapping duet lines remain active until both singers finish.
+        gap_start = gap_start.max(line.end_ms);
+        let gap_end = next.map_or(duration_ms, |next| next.time_ms);
+        let gap = !line.gap && !next.is_some_and(|next| next.gap)
+            && gap_end.saturating_sub(gap_start) >= GapMarker::MIN_GAP_MS;
+        timed.push(line);
+        if gap {
+            timed.push(Line::gap(gap_start, gap_end));
         }
     }
-    lyrics.sync = if list.iter().any(|l| !l.words.is_empty()) {
+    lyrics.sync = if timed.iter().any(|l| !l.words.is_empty()) {
         LyricsSyncKind::Word
     } else {
         LyricsSyncKind::Line
     };
-    lyrics.lines = list;
+    lyrics.lines = timed;
     lyrics
 }
 
@@ -540,8 +570,9 @@ mod tests {
             [2000]
         );
         assert_eq!(l.lines[0].end_ms, 2000);
-        let l = parse_lrc("[00:01]<00:01>Hello <00:02>world  ", 5000);
-        assert_eq!(l.lines[0].words[1].text, "world  ");
+        let l = parse_lrc("[00:01]<00:01>  Hello <00:02>world  ", 5000);
+        assert_eq!(l.lines[0].words[0].text, "Hello ");
+        assert_eq!(l.lines[0].words[1].text, "world");
         let l = parse_lrc("[offset:9223372036854775807]\n[00:01]<00:01>x", 0);
         assert_eq!(l.lines[0].time_ms, 0);
     }

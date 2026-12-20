@@ -173,6 +173,7 @@ impl Providers {
         }
         let mut result = match id {
             "paxsenix" => self.paxsenix(track).await,
+            "amll" => self.amll(track).await,
             "lyricsplus" => self.lyricsplus(track).await,
             "unison" => self.unison(track).await,
             "musixmatch" => self.musixmatch(track).await,
@@ -189,12 +190,13 @@ impl Providers {
         result
     }
 
-    async fn paxsenix(&self, track: &Track) -> ProviderResult {
-        let key = format!("{}|{}", name_key(track), track.duration_ms);
-        let cached = lock(&self.apple_ids).get(&key).copied();
-        let id = if let Some(id) = cached {
-            id
-        } else {
+    async fn apple_id(&self, track: &Track) -> Result<Option<u64>, ProviderError> {
+        let key = format!("{}|{}|{}", name_key(track), track.album, track.duration_ms);
+        if let Some(id) = lock(&self.apple_ids).get(&key).copied() {
+            return Ok(id);
+        }
+        let mut id = None;
+        for country in ["us", "vn"] {
             if self.paused("itunes") {
                 return Err(ProviderError::skipped("iTunes backoff active"));
             }
@@ -204,22 +206,43 @@ impl Providers {
                     self.client.get("https://itunes.apple.com/search").query(&[
                         ("term", format!("{} {}", track.title, primary(track))),
                         ("entity", "song".into()),
+                        ("country", country.into()),
                         ("limit", "15".into()),
                     ]),
                 )
                 .await?
             else {
-                return Ok(None);
+                continue;
             };
-            let id = pick_itunes_song(list(&search["results"]), track).and_then(|v| v["trackId"].as_u64());
-            let mut ids = lock(&self.apple_ids);
-            if ids.len() >= 150 {
-                ids.clear();
+            id = pick_itunes_song(list(&search["results"]), track).and_then(|v| v["trackId"].as_u64());
+            if id.is_some() {
+                break;
             }
-            ids.insert(key, id);
-            id
+        }
+        let mut ids = lock(&self.apple_ids);
+        if ids.len() >= 150 {
+            ids.clear();
+        }
+        ids.insert(key, id);
+        Ok(id)
+    }
+
+    async fn amll(&self, track: &Track) -> ProviderResult {
+        let Some(id) = self.apple_id(track).await? else {
+            return Ok(None);
         };
-        let Some(id) = id else {
+        let request = self.client.get(format!(
+            "https://raw.githubusercontent.com/amll-dev/amll-ttml-db/main/am-lyrics/{id}.ttml"
+        ));
+        let Some(response) = self.response("amll", request).await? else {
+            return Ok(None);
+        };
+        let text = response.text().await.map_err(|_| ProviderError::error("AMLL: invalid response"))?;
+        Ok(found(parse_ttml(&text, track.duration_ms)))
+    }
+
+    async fn paxsenix(&self, track: &Track) -> ProviderResult {
+        let Some(id) = self.apple_id(track).await? else {
             return Ok(None);
         };
         // The TTML store is independent of the overloaded live lyrics endpoint.
@@ -281,33 +304,28 @@ impl Providers {
         if track.duration_ms > 0 {
             params.push(("duration", seconds(track)));
         }
-        let Some(value) = self
-            .json(
-                "lyricsplus",
-                self.client
-                    .get("https://lyricsplus.binimum.org/v2/lyrics/get")
-                    .timeout(Duration::from_secs(12))
-                    .query(&params),
-            )
-            .await?
-        else {
-            return Ok(None);
-        };
-        let meta = &value["metadata"];
-        if !s(&meta["title"]).is_empty()
-            && !same_song(
-                track,
-                &candidate(
+        // Retry without release metadata, but validate against the original recording.
+        loop {
+            let request = self.client
+                .get("https://lyricsplus.binimum.org/v2/lyrics/get")
+                .timeout(Duration::from_secs(12))
+                .query(&params);
+            if let Some(value) = self.json("lyricsplus", request).await? {
+                let meta = &value["metadata"];
+                let song = candidate(
                     &meta["title"],
                     &meta["artist"],
                     parse_clock(s(&meta["totalDuration"])).unwrap_or(0),
-                ),
-                5000,
-            )
-        {
-            return Ok(None);
+                );
+                if same_song(track, &song, 5000) {
+                    return Ok(found(parse_lyricsplus(&value, track.duration_ms)));
+                }
+            }
+            if params.len() == 3 {
+                return Ok(None);
+            }
+            params.truncate(3);
         }
-        Ok(found(parse_lyricsplus(&value, track.duration_ms)))
     }
 
     async fn unison(&self, track: &Track) -> ProviderResult {
@@ -330,8 +348,11 @@ impl Providers {
                 )
                 .await?
             {
-                if let Some(lyrics) = found(parse_unison(&value, track.duration_ms)) {
-                    return Ok(Some(lyrics));
+                let data = &value["data"];
+                if same_song(track, &candidate(&data["song"], &data["artist"], 0), 0) {
+                    if let Some(lyrics) = found(parse_unison(&value, track.duration_ms)) {
+                        return Ok(Some(lyrics));
+                    }
                 }
             }
             if attempt > 0 || !params.iter().any(|(k, _)| *k == "album") {
@@ -626,7 +647,7 @@ pub fn pick_netease_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Va
             &list(artists).iter().map(|a| s(&a["name"]).into()).collect::<Vec<_>>(),
         );
         let exact = normalize_title(&track.title) == normalize_title(s(&v["name"]));
-        if !artist_ok && !(exact && track.duration_ms > 0 && duration > 0 && diff <= 1500) {
+        if !artist_ok {
             return None;
         }
         let album = if v["album"].is_object() {
@@ -679,6 +700,24 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn vietnamese_recording_guard() {
+        let mut track = Track {
+            title: "chẳng phải tình đầu sao đau đến thế".into(),
+            artist: "MIN".into(),
+            duration_ms: 283333,
+            ..Track::default()
+        };
+        let songs = [
+            json!({"kind":"song","trackName":track.title,"artistName":"Tún Prince Mix","trackTimeMillis":73187}),
+            json!({"kind":"song","trackName":track.title,"artistName":"MIN, Dangrangto & antransax","trackTimeMillis":283333}),
+        ];
+        assert_eq!(pick_itunes_song(&songs, &track), Some(&songs[1]));
+        track.duration_ms = 263000;
+        assert!(pick_itunes_song(&songs, &track).is_none());
+        track.duration_ms = 0;
+        assert!(pick_itunes_song(&songs[..1], &track).is_none());
+    }
+    #[test]
     fn matching_guards_and_token_validation() {
         let track = Track {
             title: "Blinding Lights".into(),
@@ -695,7 +734,7 @@ mod tests {
             json!({"name":"Blinding Lights","artists":[{"name":"Alias"}],"duration":201000}),
             json!({"name":"Wrong","artists":[{"name":"The Weeknd"}],"duration":200040}),
         ];
-        assert_eq!(pick_netease_song(&songs, &track), Some(&songs[0]));
+        assert_eq!(pick_netease_song(&songs, &track), None);
         assert!(!valid_token("UpgradeOnly123"));
         assert!(!valid_token("00000"));
         assert!(valid_token("abc123"));
@@ -740,23 +779,42 @@ mod tests {
         }
     }
     #[tokio::test]
-    #[ignore = "Calls six live external services for two tracks"]
+    #[ignore = "Fetches a known public AMLL file by verified Apple catalog ID"]
+    async fn live_amll_word_sync() {
+        let providers = Providers::new(&std::env::temp_dir().join("sirenuse-live-test")).unwrap();
+        let track = Track {
+            title: "我不離開 (with A-Lin)".into(),
+            artist: "戴愛玲".into(),
+            duration_ms: 258165,
+            ..Track::default()
+        };
+        let key = format!("{}|{}|{}", name_key(&track), track.album, track.duration_ms);
+        lock(&providers.apple_ids).insert(key, Some(1010728767));
+        let lyrics = providers.fetch("amll", &track).await.unwrap().unwrap();
+        assert_eq!(lyrics.quality(), 3);
+        assert!(lyrics.lines.iter().filter(|l| !l.words.is_empty()).count() > 10);
+    }
+    #[tokio::test]
+    #[ignore = "Calls public Apple lyrics, AMLL and LRCLIB endpoints"]
     async fn live_provider_smoke() {
-        for (title, artist, duration_ms) in [
-            ("Blinding Lights", "The Weeknd", 200040),
-            ("chẳng phải tình đầu sao đau đến thế", "MIN", 263000),
+        for (title, artist, album, duration_ms) in [
+            ("IDK", "RPT MCK", "HVL", 196000),
+            ("chẳng phải tình đầu sao đau đến thế", "MIN", "Dear Min", 283333),
         ] {
-            let providers = Providers::new(&store::data_dir()).unwrap();
+            let providers = Providers::new(&std::env::temp_dir().join("sirenuse-live-test")).unwrap();
             let track = Track {
                 title: title.into(),
                 artist: artist.into(),
+                album: album.into(),
                 duration_ms,
                 ..Track::default()
             };
             println!("TRACK {title} / {artist}");
-            for id in sirenuse_core::settings::KNOWN_PROVIDERS {
+            let mut best = 0;
+            for id in ["lyricsplus", "paxsenix", "amll", "lrclib"] {
                 match providers.fetch(id, &track).await {
                     Ok(Some(l)) => {
+                        best = best.max(l.quality());
                         assert!(l.quality() > 0);
                         assert!(l.lines.windows(2).all(|pair| pair[0].time_ms <= pair[1].time_ms));
                         assert!(
@@ -776,6 +834,9 @@ mod tests {
                     Err(e) => println!("{id}: {e}"),
                 }
             }
+            assert!(best >= 2, "no timed lyrics for {title}");
+            let wrong = Track { duration_ms: duration_ms - 20000, ..track };
+            assert!(providers.fetch("lyricsplus", &wrong).await.unwrap().is_none());
         }
     }
 }
