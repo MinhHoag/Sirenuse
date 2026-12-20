@@ -276,14 +276,6 @@ impl Canvas {
         } {
             self.hint(text, x, 39.)?;
         }
-        let grip = (40. + w - 190.) * 0.5 - 8.5;
-        for i in 0..4 {
-            for j in 0..2 {
-                let x = grip + i as f32 * 5.;
-                let y = 17. + j as f32 * 5.;
-                fill(rect(x, y, x + 2., y + 2.), white(0.48));
-            }
-        }
         if alpha < 1. {
             fill(rect(0., h - 2., w * f, h), white(0.85 * (1. - alpha)));
         }

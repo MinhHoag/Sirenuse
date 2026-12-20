@@ -87,6 +87,7 @@ pub(crate) enum ControlHit {
     Stage,
     Translate,
     Close,
+    Maximize,
     Minimize,
     Artwork,
     Words,
@@ -160,6 +161,19 @@ pub(crate) fn control_metrics(w: f32, h: f32) -> ControlMetrics {
         exit_x: right_edge,
         idle_bar_h: (3. * u).max(2.5),
     }
+}
+
+pub(crate) fn windowed_chrome_hit(x: f32, y: f32, w: f32) -> Option<ControlHit> {
+    if !(0.0..38.0).contains(&y) || x < w - 132.0 || x > w {
+        return None;
+    }
+    Some(if x >= w - 44.0 {
+        ControlHit::Close
+    } else if x >= w - 88.0 {
+        ControlHit::Maximize
+    } else {
+        ControlHit::Minimize
+    })
 }
 
 pub(crate) fn hit_test(
@@ -928,7 +942,10 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                             let next_hover = if mini {
                                 Mini::hit(x, y, w, h)
                             } else {
-                                hit_test(x, y, w, h, controls_alpha > 0.15)
+                                (!fullscreen)
+                                    .then(|| windowed_chrome_hit(x, y, w))
+                                    .flatten()
+                                    .or_else(|| hit_test(x, y, w, h, controls_alpha > 0.15))
                             };
                             if next_hover != hover {
                                 hover = next_hover;
@@ -942,17 +959,10 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                         match if mini {
                             Mini::hit(x, y, w, h)
                         } else {
-                            if !fullscreen && y < 38. && x > w - 132. {
-                                Some(if x > w - 44. {
-                                    ControlHit::Close
-                                } else if x > w - 88. {
-                                    ControlHit::Exit
-                                } else {
-                                    ControlHit::Minimize
-                                })
-                            } else {
-                                hit_test(x, y, w, h, was_visible)
-                            }
+                            (!fullscreen)
+                                .then(|| windowed_chrome_hit(x, y, w))
+                                .flatten()
+                                .or_else(|| hit_test(x, y, w, h, was_visible))
                         } {
                             Some(ControlHit::Pin) => {
                                 player.pinned = !player.pinned;
@@ -997,6 +1007,9 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                     player.art = (player.art + 1) % 3;
                                 }
                                 player.lyrics = false;
+                            }
+                            Some(ControlHit::Maximize) => {
+                                toggle_stage(hwnd, &mut fullscreen, &mut restore)?
                             }
                             Some(ControlHit::Exit) if !mini => {
                                 toggle_stage(hwnd, &mut fullscreen, &mut restore)?
@@ -1136,7 +1149,7 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         let near_banner = inside
             && last_cursor
                 .is_some_and(|(x, y)| x > 0 && (x as f32) < w && y > 38 && (y as f32) < h - 60.);
-        if mini && !inside && hover.take().is_some() {
+        if !inside && hover.take().is_some() {
             dirty = true;
         }
         let over_controls =
@@ -1157,7 +1170,12 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                 now.duration_since(fade_start).as_secs_f32() / if mini { 0.18 } else { 0.32 },
             );
             controls_alpha = fade_from + (fade_to - fade_from) * t;
-            if controls_alpha <= 0.15 {
+            if controls_alpha <= 0.15
+                && !matches!(
+                    hover,
+                    Some(ControlHit::Minimize | ControlHit::Maximize | ControlHit::Close)
+                )
+            {
                 hover = None;
             }
             dirty = true;
@@ -1409,5 +1427,18 @@ mod tests {
             hit_test(960., 1076., 1920., 1080., false),
             Some(ControlHit::SeekIdle)
         );
+    }
+
+    #[test]
+    fn windowed_chrome_hit_covers_full_square_regions() {
+        let w = 1280.;
+        assert_eq!(windowed_chrome_hit(w - 133., 10., w), None);
+        assert_eq!(windowed_chrome_hit(w - 132., 0., w), Some(ControlHit::Minimize));
+        assert_eq!(windowed_chrome_hit(w - 89., 37., w), Some(ControlHit::Minimize));
+        assert_eq!(windowed_chrome_hit(w - 88., 0., w), Some(ControlHit::Maximize));
+        assert_eq!(windowed_chrome_hit(w - 45., 37., w), Some(ControlHit::Maximize));
+        assert_eq!(windowed_chrome_hit(w - 44., 0., w), Some(ControlHit::Close));
+        assert_eq!(windowed_chrome_hit(w, 37., w), Some(ControlHit::Close));
+        assert_eq!(windowed_chrome_hit(w - 20., 38., w), None);
     }
 }

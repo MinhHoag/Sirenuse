@@ -182,6 +182,14 @@ fn white(a: f32) -> D2D1_COLOR_F {
     rgba(1., 1., 1., a)
 }
 
+fn text_shadow_passes(size: f32, alpha: f32) -> [(f32, f32, f32); 2] {
+    let a = alpha.clamp(0., 1.);
+    [
+        (0., (size * 0.075).clamp(1.2, 3.2), (0.24 * a).clamp(0., 0.28)),
+        (0., (size * 0.035).clamp(0.8, 1.6), (0.42 * a).clamp(0., 0.48)),
+    ]
+}
+
 fn align_to_dwrite(align: TextAlign) -> DWRITE_TEXT_ALIGNMENT {
     match align {
         TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -427,6 +435,29 @@ impl Canvas {
         }
     }
 
+    unsafe fn draw_text_shadow(
+        &self,
+        layout: &IDWriteTextLayout,
+        origin: Vector2,
+        size: f32,
+        alpha: f32,
+    ) {
+        if alpha <= 0.01 {
+            return;
+        }
+        unsafe {
+            for (dx, dy, sa) in text_shadow_passes(size, alpha) {
+                self.brush.SetColor(&rgba(0., 0., 0., sa));
+                self.rt.DrawTextLayout(
+                    pt(origin.X + dx, origin.Y + dy),
+                    layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn text_aligned(
         &self,
@@ -440,6 +471,7 @@ impl Canvas {
     ) -> Result<()> {
         let (layout, _) = self.layout(text, size, width, size * 1.5, weight, align, 1.0)?;
         unsafe {
+            self.draw_text_shadow(&layout, origin, size, alpha);
             self.brush.SetColor(&white(alpha));
             self.rt
                 .DrawTextLayout(origin, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -1156,8 +1188,16 @@ impl Canvas {
                     break;
                 }
                 unsafe {
+                    let prev_alpha: f32 = if idx == 0 { 0.42 } else { 0.20 };
                     self.brush
-                        .SetColor(&white(if idx == 0 { 0.42 } else { 0.20 }));
+                        .SetColor(&rgba(0., 0., 0., (0.36 * prev_alpha).clamp(0., 0.30)));
+                    self.rt.DrawTextLayout(
+                        pt(lbox.x, top + (active_size * 0.032).clamp(0.8, 1.8)),
+                        &playout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    self.brush.SetColor(&white(prev_alpha));
                     self.rt.DrawTextLayout(
                         pt(lbox.x, top),
                         &playout,
@@ -1207,10 +1247,12 @@ impl Canvas {
                     ..color
                 }
             };
-            self.brush.SetColor(&ink);
             if ty.line_motion == 10 && remaining > 0. && !line.words.is_empty() {
                 self.cascade(&layout, line, pt(lbox.x, y), phase, active_size, ink);
             } else {
+                let shadow_alpha = if sweep { 0.85 * fade } else { ink.a };
+                self.draw_text_shadow(&layout, pt(lbox.x, y), active_size, shadow_alpha);
+                self.brush.SetColor(&ink);
                 self.rt.DrawTextLayout(
                     pt(lbox.x, y),
                     &layout,
@@ -1245,6 +1287,13 @@ impl Canvas {
                 spacing,
             )?;
             unsafe {
+                self.brush.SetColor(&rgba(0., 0., 0., 0.22));
+                self.rt.DrawTextLayout(
+                    pt(lbox.x, bottom + (active_size * 0.025).clamp(0.8, 1.5)),
+                    &slayout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
                 self.brush.SetColor(&white(0.30));
                 self.rt.DrawTextLayout(
                     pt(lbox.x, bottom),
@@ -1285,7 +1334,7 @@ impl Canvas {
                 if bottom + nh > lbox.bottom_limit {
                     break;
                 }
-                let alpha = if plain {
+                let alpha: f32 = if plain {
                     0.72
                 } else if idx == 0 {
                     0.31
@@ -1293,6 +1342,17 @@ impl Canvas {
                     0.20
                 };
                 unsafe {
+                    self.brush
+                        .SetColor(&rgba(0., 0., 0., (0.36 * alpha).clamp(0., 0.30)));
+                    self.rt.DrawTextLayout(
+                        pt(
+                            lbox.x,
+                            bottom + gap * 0.25 + (active_size * 0.032).clamp(0.8, 1.8),
+                        ),
+                        &nlayout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
                     self.brush.SetColor(&white(alpha));
                     self.rt.DrawTextLayout(
                         pt(lbox.x, bottom + gap * 0.25),
@@ -1635,16 +1695,44 @@ impl Canvas {
         let (w, h) = self.size();
         if view.windowed {
             unsafe {
-                self.brush.SetColor(&white(0.9));
-                let stroke = |x1, y1, x2, y2| {
-                    self.rt
-                        .DrawLine(pt(x1, y1), pt(x2, y2), &self.brush, 1.3, None)
+                for (hit, left, right, fill) in [
+                    (ControlHit::Minimize, w - 132., w - 88., white(0.16)),
+                    (ControlHit::Maximize, w - 88., w - 44., white(0.16)),
+                    (
+                        ControlHit::Close,
+                        w - 44.,
+                        w,
+                        rgba(0.77, 0.17, 0.11, 0.92),
+                    ),
+                ] {
+                    if view.hover == Some(hit) {
+                        self.brush.SetColor(&fill);
+                        self.rt.FillRectangle(&rect(left, 0., right, 38.), &self.brush);
+                    }
+                }
+                let draw_glyphs = |dy: f32, color: D2D1_COLOR_F| {
+                    self.brush.SetColor(&color);
+                    let stroke = |x1, y1, x2, y2| {
+                        self.rt.DrawLine(
+                            pt(x1, y1 + dy),
+                            pt(x2, y2 + dy),
+                            &self.brush,
+                            1.3,
+                            None,
+                        )
+                    };
+                    stroke(w - 27., 14., w - 17., 24.);
+                    stroke(w - 17., 14., w - 27., 24.);
+                    self.rt.DrawRectangle(
+                        &rect(w - 71., 14. + dy, w - 61., 24. + dy),
+                        &self.brush,
+                        1.3,
+                        None,
+                    );
+                    stroke(w - 115., 19., w - 105., 19.);
                 };
-                stroke(w - 27., 14., w - 17., 24.);
-                stroke(w - 17., 14., w - 27., 24.);
-                self.rt
-                    .DrawRectangle(&rect(w - 71., 14., w - 61., 24.), &self.brush, 1.3, None);
-                stroke(w - 115., 19., w - 105., 19.);
+                draw_glyphs(1.0, rgba(0., 0., 0., 0.42));
+                draw_glyphs(0.0, white(0.94));
             }
         }
         let m = control_metrics(w, h);
@@ -1958,5 +2046,17 @@ mod tests {
             assert!(b.base_size >= 40.);
         }
         assert_eq!(StageLayout::from_u8(99), StageLayout::Poster);
+    }
+
+    #[test]
+    fn text_shadow_passes_scale_subtly_with_size_and_alpha() {
+        let small = text_shadow_passes(14., 1.0);
+        let large = text_shadow_passes(48., 1.0);
+        assert!(large[0].1 > small[0].1);
+        assert!(large[1].1 > small[1].1);
+        assert!(small[1].2 > small[0].2 && small[1].2 <= 0.48);
+        let faded = text_shadow_passes(32., 0.0);
+        assert_eq!(faded[0].2, 0.0);
+        assert_eq!(faded[1].2, 0.0);
     }
 }
