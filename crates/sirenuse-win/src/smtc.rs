@@ -61,6 +61,16 @@ const MAX_FUTURE_SKEW_MS: i64 = 5_000;
 const ARTWORK_RETRY: Duration = Duration::from_secs(10);
 /// Safety poll for players that miss events.
 const POLL: Duration = Duration::from_secs(2);
+const TRANSITION_POLL: Duration = Duration::from_millis(240);
+
+fn needs_followup(before: Option<&PlaybackSnapshot>, after: Option<&PlaybackSnapshot>) -> bool {
+    match (before, after) {
+        (Some(a),Some(b)) => a.track.key()!=b.track.key() || a.status!=b.status ||
+            (a.track.key()==b.track.key() && b.position_ms.saturating_add(1500)<a.position_ms && b.position_ms<3000),
+        (Some(_),None) | (None,Some(_)) => true,
+        _=>false,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaCommand {
@@ -190,8 +200,13 @@ impl Worker {
     fn run(mut self, rx: Receiver<Msg>) {
         // SAFETY: this thread is dedicated to WinRT; S_FALSE / already-MTA are fine.
         let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let mut followup_until=Instant::now();
+        let mut reacquire_at=None;
         loop {
-            let msg = match rx.recv_timeout(POLL) {
+            let now=Instant::now();
+            let playing=self.last.as_ref().and_then(Option::as_ref).is_some_and(|s|s.status==PlaybackStatus::Playing);
+            let timeout=if now<followup_until {TRANSITION_POLL} else if playing {Duration::from_millis(950)} else {POLL};
+            let msg = match rx.recv_timeout(timeout) {
                 Ok(m) => m,
                 Err(RecvTimeoutError::Timeout) => Msg::Refresh,
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -200,9 +215,22 @@ impl Worker {
             if !std::iter::once(msg).chain(rx.try_iter()).all(|m| self.handle(m)) {
                 break;
             }
-            if self.refresh().is_err() {
-                // Manager or session died (player exit, RPC failure): re-acquire on the next tick.
+            // A player may announce pause or rewind before updating metadata, then omit
+            // the next media event. Re-read promptly and renew a stale subscription once.
+            let before=self.last.clone().flatten();
+            if reacquire_at.is_some_and(|t|Instant::now()>=t) {
                 self.reset();
+                reacquire_at=None;
+            }
+            if self.refresh().is_err() {
+                self.reset();
+                followup_until=Instant::now()+Duration::from_secs(2);
+            } else {
+                let after=self.last.as_ref().and_then(Option::as_ref);
+                if needs_followup(before.as_ref(),after) {
+                    followup_until=Instant::now()+Duration::from_secs(3);
+                    reacquire_at=after.filter(|s|s.status!=PlaybackStatus::Playing).map(|_|Instant::now()+Duration::from_millis(650));
+                }
             }
         }
         self.reset();
@@ -414,6 +442,23 @@ mod tests {
         assert!(wait_async(operation, &shutdown).is_err());
         assert!(start.elapsed() < Duration::from_millis(200));
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn missed_track_events_get_a_short_recheck_window() {
+        let mut old=PlaybackSnapshot::default();
+        old.track.title="stuck losing".into();
+        old.status=PlaybackStatus::Playing;
+        old.position_ms=170000;
+        let mut next=old.clone();
+        assert!(!needs_followup(Some(&old),Some(&next)));
+        next.status=PlaybackStatus::Paused;
+        assert!(needs_followup(Some(&old),Some(&next)));
+        next.status=PlaybackStatus::Playing;
+        next.position_ms=500;
+        assert!(needs_followup(Some(&old),Some(&next)));
+        next.track.title="Glimpse of Us".into();
+        assert!(needs_followup(Some(&old),Some(&next)));
     }
 
     #[test]
