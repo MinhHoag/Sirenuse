@@ -8,7 +8,7 @@ use crate::settings::{BehaviorMode, FullscreenRule, Settings};
 use serde::{Deserialize, Serialize};
 
 /// Extra horizontal reach of the dodge zone beyond the pill edges.
-pub const DODGE_X_MARGIN_PX: i32 = 24;
+pub const DODGE_X_MARGIN_PX: i32 = 48;
 /// Faster cursors are passing through the top rail, not dwelling on it.
 pub const MAX_DWELL_SPEED_PX_PER_MS: f32 = 0.6;
 /// Opacity multiplier for the `DimClickThrough` fullscreen rule.
@@ -155,7 +155,7 @@ impl SmartPolicy {
         let dragging = b.drag_suppression && c.left_button_down;
         let rel_y = c.y - input.pill.top;
         let near_x = c.x >= input.pill.left - DODGE_X_MARGIN_PX && c.x < input.pill.right + DODGE_X_MARGIN_PX;
-        let in_dodge = near_x && rel_y >= 0 && rel_y < b.dodge_zone_px as i32;
+        let in_dodge = near_x && rel_y >= 0 && b.dodge_zone_px > 0 && c.y < input.pill.bottom.saturating_add(b.dodge_zone_px as i32);
         let held = self.last_dodge_ms.is_some_and(|t| now < t + b.return_delay_ms as u64);
         if in_dodge || (dragging && held) {
             self.last_dodge_ms = Some(now);
@@ -317,11 +317,11 @@ mod tests {
         let s = no_peek();
         let mut p = SmartPolicy::default();
         p.step(&input(0, FAR), &s);
-        let out = p.step(&input(10, at(960, 23)), &s);
+        let out = p.step(&input(10, at(960, PILL.bottom + 38)), &s);
         assert_eq!(out.state, IslandState::ThinLip);
         assert_eq!(out.next_timer_ms, Some(220));
         // Margin past the pill edge still dodges; far left does not.
-        assert_eq!(p.step(&input(20, at(PILL.right + 20, 10)), &s).state, IslandState::ThinLip);
+        assert_eq!(p.step(&input(20, at(PILL.right + 46, 10)), &s).state, IslandState::ThinLip);
         let left = at(100, 10);
         let out = p.step(&input(100, left), &s);
         assert_eq!(out.state, IslandState::ThinLip, "held for return delay");
@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn below_dodge_zone_keeps_pill() {
         let s = no_peek();
-        let out = SmartPolicy::default().step(&input(0, at(960, 24)), &s);
+        let out = SmartPolicy::default().step(&input(0, at(960, PILL.bottom + 48)), &s);
         assert_eq!(out.state, IslandState::LyricsPill);
     }
 

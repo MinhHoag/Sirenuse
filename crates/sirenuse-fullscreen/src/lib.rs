@@ -81,6 +81,9 @@ enum PollCommand {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlHit {
+    Pin,
+    Artwork,
+    Words,
     SeekActive,
     SeekIdle,
     Previous,
@@ -255,7 +258,8 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>) {
             consecutive_failures = 0;
             let at = Instant::now();
             let content = (next != revision || revision == 0).then(|| {
-                let settings = settings.unwrap_or_default();
+                let mut settings = settings.unwrap_or_default();
+                sirenuse_win::fonts::resolve_aurora(&mut settings);
                 let prepared_lyrics = lyrics.map(|l| lyrics::prepared(&l, &settings));
                 let art_surfaces = build_art(art.as_deref(), &settings);
                 Content {
@@ -485,9 +489,145 @@ fn launch_settings() {
 
 const CLASS: windows::core::PCWSTR = w!("Sirenuse.Fullscreen.Stage");
 
+const MINI_CLASS: windows::core::PCWSTR = w!("Sirenuse.Mini");
+pub fn stage_in_front() -> bool {
+    unsafe {
+        let active = GetForegroundWindow();
+        FindWindowW(MINI_CLASS, None)
+            .is_ok_and(|h| IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool())
+            || (!active.is_invalid() && {
+                let mut name = [0u16; 64];
+                let n = GetClassNameW(active, &mut name);
+                name[..n as usize]
+                    .iter()
+                    .copied()
+                    .eq("Sirenuse.Fullscreen.Stage".encode_utf16())
+            })
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct Mini {
+    pinned: bool,
+    art: u8,
+    lyrics: bool,
+}
+impl Mini {
+    fn cycle(&mut self) {
+        self.lyrics = !self.lyrics;
+    }
+    fn wide(w: f32, h: f32) -> bool {
+        w >= 500. && w >= h * 1.38
+    }
+    fn hit(x: f32, y: f32, w: f32, h: f32) -> Option<ControlHit> {
+        if y < 38. {
+            return match x {
+                x if x < 40. => Some(ControlHit::Pin),
+                x if x > w - 38. => Some(ControlHit::Exit),
+                x if x > w - 76. => Some(ControlHit::Words),
+                x if x > w - 114. => Some(ControlHit::Artwork),
+                _ => None,
+            };
+        }
+        if (y - (h - 70.)).abs() <= 12. {
+            return Some(ControlHit::SeekActive);
+        }
+        if (y - (h - 34.) * 0.49).abs() < 26. {
+            let dx = x - w * 0.5;
+            if dx.abs() < 25. {
+                return Some(ControlHit::PlayPause);
+            }
+            if (dx + 60.).abs() < 21. {
+                return Some(ControlHit::Previous);
+            }
+            if (dx - 60.).abs() < 21. {
+                return Some(ControlHit::Next);
+            }
+        }
+        None
+    }
+}
+fn seek_bar(mini: bool, x: f32, w: f32, h: f32, duration: u64) -> Option<u64> {
+    if mini {
+        seek_idle(x - 14., w - 28., duration)
+    } else {
+        seek_active(x, w, h, duration)
+    }
+}
+fn toggle_stage(
+    hwnd: HWND,
+    fullscreen: &mut bool,
+    restore: &mut Option<RECT>,
+) -> windows::core::Result<()> {
+    unsafe {
+        let mut m = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m).ok()?;
+        let (style, r) = if *fullscreen {
+            let mut r = m.rcWork;
+            let (dx, dy) = ((r.right - r.left) / 6, (r.bottom - r.top) / 6);
+            r.left += dx;
+            r.right -= dx;
+            r.top += dy;
+            r.bottom -= dy;
+            (WS_OVERLAPPEDWINDOW, restore.unwrap_or(r))
+        } else {
+            if IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r)?;
+            *restore = Some(r);
+            (WS_POPUP, m.rcMonitor)
+        };
+        SetWindowLongW(hwnd, GWL_STYLE, (style | WS_VISIBLE).0 as i32);
+        SetWindowPos(
+            hwnd,
+            None,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_FRAMECHANGED | SWP_NOZORDER,
+        )?;
+        *fullscreen = !*fullscreen;
+        Ok(())
+    }
+}
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_GETMINMAXINFO => {
+                let mini = GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1;
+                (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize = if mini {
+                    POINT { x: 284, y: 284 }
+                } else {
+                    POINT { x: 620, y: 410 }
+                };
+                LRESULT(0)
+            }
+            WM_NCHITTEST if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 => {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let x = l.0 as i16 as i32 - r.left;
+                let y = (l.0 >> 16) as i16 as i32 - r.top;
+                let width = r.right - r.left;
+                let height = r.bottom - r.top;
+                let code = match (x < 6, x >= width - 6, y < 6, y >= height - 6) {
+                    (true, _, true, _) => HTTOPLEFT,
+                    (_, true, true, _) => HTTOPRIGHT,
+                    (true, _, _, true) => HTBOTTOMLEFT,
+                    (_, true, _, true) => HTBOTTOMRIGHT,
+                    (true, _, _, _) => HTLEFT,
+                    (_, true, _, _) => HTRIGHT,
+                    (_, _, true, _) => HTTOP,
+                    (_, _, _, true) => HTBOTTOM,
+                    _ if y < 38 && x >= 40 && x < width - 114 => HTCAPTION,
+                    _ => HTCLIENT,
+                };
+                LRESULT(code as isize)
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -499,9 +639,21 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    open(false)
+}
+pub fn run_mini() -> Result<(), Box<dyn std::error::Error>> {
+    open(true)
+}
+fn open(mini: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let class = if mini { MINI_CLASS } else { CLASS };
     unsafe {
-        if let Ok(existing) = FindWindowW(CLASS, None) {
-            PostMessageW(Some(existing), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+        if let Ok(existing) = FindWindowW(class, None) {
+            if mini {
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+            } else {
+                PostMessageW(Some(existing), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+            }
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -512,11 +664,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ..Default::default()
         };
         GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY), &mut info).ok()?;
-        let r = info.rcMonitor;
+        let r = if mini {
+            let r = info.rcWork;
+            RECT {
+                left: r.right - 374,
+                top: r.bottom - 374,
+                right: r.right - 24,
+                bottom: r.bottom - 24,
+            }
+        } else {
+            info.rcMonitor
+        };
         let instance = GetModuleHandleW(None)?.into();
         if RegisterClassW(&WNDCLASSW {
             hInstance: instance,
-            lpszClassName: CLASS,
+            lpszClassName: class,
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
@@ -526,8 +688,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
-            CLASS,
-            w!("Sirenuse"),
+            class,
+            if mini {
+                w!("Sirenuse Mini")
+            } else {
+                w!("Sirenuse")
+            },
             WS_POPUP,
             r.left,
             r.top,
@@ -538,9 +704,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some(instance),
             None,
         )?;
+        if mini {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+        }
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let result = stage(hwnd);
+        let result = stage(hwnd, mini);
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = DestroyWindow(hwnd);
         }
@@ -549,7 +718,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn stage(hwnd: HWND) -> windows::core::Result<()> {
+fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
     let (tx, rx) = mpsc::sync_channel(1);
     let (send, commands) = mpsc::channel();
     std::thread::spawn(move || poll(tx, commands));
@@ -565,12 +734,28 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
     let mut frame = started;
     let mut last_activity = started;
     let mut last_cursor: Option<(i16, i16)> = None;
-    let mut controls_alpha: f32 = 1.0;
-    let mut hint = true;
+    let mut controls_alpha: f32 = if mini { 0. } else { 1. };
+    let mut fade_start = started;
+    let mut fade_from = controls_alpha;
+    let mut fade_to = controls_alpha;
+    let mut fullscreen = !mini;
+    let mut restore = None;
+    let mut player = Mini::default();
     let mut anim_phase: f32 = 0.0;
     let mut vinyl_angle: f32 = 0.0;
 
     loop {
+        let mut bounds = RECT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut bounds)?;
+        }
+        if bounds.right > 0
+            && bounds.bottom > 0
+            && canvas.size() != (bounds.right as f32, bounds.bottom as f32)
+        {
+            canvas.resize(bounds.right as u32, bounds.bottom as u32)?;
+            dirty = true;
+        }
         let (w, h) = canvas.size();
         let mut msg = MSG::default();
         unsafe {
@@ -588,7 +773,15 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
                         last_activity = Instant::now();
                         dirty = true;
                         match msg.wParam.0 {
-                            27 => return Ok(()),
+                            27 if mini => return Ok(()),
+                            27 | 122
+                                if !mini
+                                    && (fullscreen || msg.wParam.0 == 122)
+                                    && msg.lParam.0 & (1 << 30) == 0 =>
+                            {
+                                toggle_stage(hwnd, &mut fullscreen, &mut restore)?
+                            }
+                            9 if mini => player.cycle(),
                             32 if msg.lParam.0 & (1 << 30) == 0 => {
                                 command = Some(PollCommand::Media(MediaCommand::PlayPause));
                             }
@@ -619,14 +812,18 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
                             let next = if mode.is_idle() {
                                 seek_idle(x, w, duration).map(DragMode::Idle)
                             } else {
-                                seek_active(x, w, h, duration).map(DragMode::Active)
+                                seek_bar(mini, x, w, h, duration).map(DragMode::Active)
                             };
                             if next.is_some() {
                                 drag = next;
                                 dirty = true;
                             }
                         } else {
-                            let next_hover = hit_test(x, y, w, h, controls_alpha > 0.15);
+                            let next_hover = if mini {
+                                Mini::hit(x, y, w, h)
+                            } else {
+                                hit_test(x, y, w, h, controls_alpha > 0.15)
+                            };
                             if next_hover != hover {
                                 hover = next_hover;
                                 dirty = true;
@@ -635,10 +832,41 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
                     }
                     WM_LBUTTONDOWN => {
                         let was_visible = controls_alpha > 0.15;
-                        match hit_test(x, y, w, h, was_visible) {
+                        last_activity = Instant::now();
+                        match if mini {
+                            Mini::hit(x, y, w, h)
+                        } else {
+                            hit_test(x, y, w, h, was_visible)
+                        } {
+                            Some(ControlHit::Pin) => {
+                                player.pinned = !player.pinned;
+                                SetWindowPos(
+                                    hwnd,
+                                    Some(if player.pinned {
+                                        HWND_TOPMOST
+                                    } else {
+                                        HWND_NOTOPMOST
+                                    }),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                )?;
+                            }
+                            Some(ControlHit::Words) => player.cycle(),
+                            Some(ControlHit::Artwork) => {
+                                if !player.lyrics || Mini::wide(w, h) {
+                                    player.art = (player.art + 1) % 3;
+                                }
+                                player.lyrics = false;
+                            }
+                            Some(ControlHit::Exit) if !mini => {
+                                toggle_stage(hwnd, &mut fullscreen, &mut restore)?
+                            }
                             Some(ControlHit::SeekActive) => {
                                 last_activity = Instant::now();
-                                if let Some(p) = seek_active(x, w, h, duration) {
+                                if let Some(p) = seek_bar(mini, x, w, h, duration) {
                                     drag = Some(DragMode::Active(p));
                                     let _ = SetCapture(hwnd);
                                 }
@@ -689,7 +917,7 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
                             let pos = if mode.is_idle() {
                                 seek_idle(x, w, duration)
                             } else {
-                                seek_active(x, w, h, duration)
+                                seek_bar(mini, x, w, h, duration)
                             };
                             if let Some(position_ms) = pos {
                                 command =
@@ -699,6 +927,9 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
                         }
                     }
                     WM_RBUTTONDOWN | WM_MOUSEWHEEL => {
+                        if mini && msg.message == WM_MOUSEWHEEL {
+                            player.cycle();
+                        }
                         last_activity = Instant::now();
                         dirty = true;
                     }
@@ -740,25 +971,24 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
         let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
         last_tick = now;
 
-        if hint && started.elapsed().as_secs() >= 3 {
-            hint = false;
-            dirty = true;
-        }
-
         let menu_open = audio_menu.as_ref().is_some_and(|h| !h.is_finished());
         let active_drag = drag.is_some_and(|d| !d.is_idle());
+        let near_banner = last_cursor
+            .is_some_and(|(x, y)| x > 0 && (x as f32) < w && y > 38 && (y as f32) < h - 60.);
         let want_controls = menu_open
             || active_drag
-            || now.duration_since(last_activity) < Duration::from_millis(IDLE_HIDE_MS);
+            || ((!mini || near_banner)
+                && now.duration_since(last_activity) < Duration::from_millis(IDLE_HIDE_MS));
         let target_alpha = if want_controls { 1.0 } else { 0.0 };
         let transitioning = (controls_alpha - target_alpha).abs() > 0.005;
+        if fade_to != target_alpha {
+            fade_start = now;
+            fade_from = controls_alpha;
+            fade_to = target_alpha;
+        }
         if transitioning {
-            let speed = if want_controls { 7.0 } else { 3.6 };
-            controls_alpha = if want_controls {
-                (controls_alpha + dt * speed).min(1.0)
-            } else {
-                (controls_alpha - dt * speed).max(0.0)
-            };
+            let t = lyrics::aurora_ease(now.duration_since(fade_start).as_secs_f32() / 0.42);
+            controls_alpha = fade_from + (fade_to - fade_from) * t;
             if controls_alpha <= 0.15 {
                 hover = None;
             }
@@ -773,13 +1003,20 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
             c.settings.appearance.animate_background && !c.settings.appearance.low_power
         });
         let is_vinyl = content.as_ref().is_some_and(|c| {
-            c.settings.appearance.stage_layout == 4 && !c.settings.appearance.low_power
+            (if mini {
+                player.art == 2
+            } else {
+                c.settings.appearance.stage_layout == 4
+            }) && !c.settings.appearance.low_power
         });
-        if animate_bg && (playing || transitioning) {
-            anim_phase = (anim_phase + dt * 0.25) % std::f32::consts::TAU;
+        let reduce = content
+            .as_ref()
+            .is_some_and(|c| c.settings.typography.reduced_motion);
+        if animate_bg && !reduce && (playing || transitioning) {
+            anim_phase = (anim_phase + dt * std::f32::consts::TAU / 36.) % std::f32::consts::TAU;
         }
-        if is_vinyl && playing {
-            vinyl_angle = (vinyl_angle + dt * 42.0) % 360.0;
+        if is_vinyl && playing && !reduce {
+            vinyl_angle = (vinyl_angle + dt * 360. / 7.5) % 360.0;
         }
 
         let continuous = playing || transitioning;
@@ -788,7 +1025,7 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
                 drag: drag.map(DragMode::pos),
                 controls_alpha,
                 hover,
-                hint,
+                mini: mini.then_some(player),
                 anim_phase,
                 vinyl_angle,
             };
@@ -842,6 +1079,20 @@ mod tests {
         bytes.into_inner()
     }
 
+    #[test]
+    fn compact_player_routes_modes_and_progress() {
+        assert!(!Mini::wide(350., 350.));
+        assert!(Mini::wide(620., 340.));
+        assert_eq!(Mini::hit(18., 15., 350., 350.), Some(ControlHit::Pin));
+        assert_eq!(
+            Mini::hit(175., 155., 350., 350.),
+            Some(ControlHit::PlayPause)
+        );
+        assert_eq!(seek_bar(true, 175., 350., 350., 100000), Some(50000));
+        let mut p = Mini::default();
+        p.cycle();
+        assert!(p.lyrics);
+    }
     #[test]
     fn scrub_active_and_idle_clamp_and_ignore_unknown_duration() {
         assert_eq!(seek_active(0., 1920., 1080., 0), None);

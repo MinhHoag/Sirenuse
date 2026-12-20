@@ -1,3 +1,4 @@
+mod mini;
 use super::*;
 use sirenuse_core::{
     model::{Line, LyricsSyncKind, Singer},
@@ -18,7 +19,7 @@ pub(crate) struct ViewState {
     pub drag: Option<u64>,
     pub controls_alpha: f32,
     pub hover: Option<ControlHit>,
-    pub hint: bool,
+    pub mini: Option<Mini>,
     pub anim_phase: f32,
     pub vinyl_angle: f32,
 }
@@ -870,34 +871,9 @@ impl Canvas {
         u: f32,
     ) -> Result<()> {
         let (w, h) = self.size();
-        if view.hint && view.controls_alpha > 0.05 {
-            let pill_w = 230. * u;
-            let pill_h = 34. * u;
-            let px = (w - pill_w) * 0.5;
-            let py = h * 0.038;
-            unsafe {
-                self.brush
-                    .SetColor(&rgba(0., 0., 0., 0.36 * view.controls_alpha));
-                self.rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: rect(px, py, px + pill_w, py + pill_h),
-                        radiusX: pill_h * 0.5,
-                        radiusY: pill_h * 0.5,
-                    },
-                    &self.brush,
-                );
-            }
-            self.text_aligned(
-                "Esc   Exit full screen",
-                pt(px, py + 6. * u),
-                16. * u,
-                pill_w,
-                0.88 * view.controls_alpha,
-                600,
-                TextAlign::Center,
-            )?;
+        if let Some(mini) = view.mini {
+            return self.draw_mini(s, c, settings, view, mini);
         }
-
         let Some(s) = s else {
             // Brief startup frame before first IPC sample arrives; never linger on "Waiting".
             return Ok(());
@@ -905,7 +881,15 @@ impl Canvas {
 
         self.draw_stage_art_and_meta(stage_layout, s, view, w, h, u)?;
 
-        let lbox = lyrics_box(stage_layout, w, h, u);
+        let mut lbox = lyrics_box(stage_layout, w, h, u);
+        let limit = match stage_layout {
+            StageLayout::Poster => 0.044,
+            StageLayout::Split | StageLayout::Mirrored | StageLayout::Vinyl => 0.046,
+            _ => 0.074,
+        };
+        lbox.base_size = (settings.typography.stage_font_size as f32)
+            .min(w * limit)
+            .min(h * 0.105);
         if let Some((c, l)) =
             c.and_then(|c| Some((c, c.lyrics.as_ref().filter(|l| !l.lines.is_empty())?)))
         {
@@ -973,7 +957,8 @@ impl Canvas {
         let active_weight = ty.font_weight.clamp(100, 900) as i32;
         let dim_weight = (active_weight - 100).clamp(300, 800);
         let sub_weight = (active_weight - 200).clamp(300, 700);
-        let spacing = ty.line_spacing.clamp(0.8, 1.5);
+        let spacing = 1.;
+        let gap = lbox.base_size * ty.stage_gap_em;
         let show_surrounding = ty.surrounding_lines && stage_layout != StageLayout::Captions;
 
         let active = lyrics::active(l, pos);
@@ -981,7 +966,7 @@ impl Canvas {
         let line = &l.lines[index];
         let plain = l.sync == LyricsSyncKind::Plain;
 
-        let active_size = lbox.base_size * (ty.font_size / 16.).clamp(0.65, 1.6);
+        let active_size = lbox.base_size;
         let text = if line.gap { "♪" } else { &line.text };
         let (layout, height) = self.layout(
             text,
@@ -1000,8 +985,22 @@ impl Canvas {
             lbox.anchor_y
         };
 
+        // Aurora's stack glides only when the cue changes. Word progress never shifts a row.
+        let phase = if ty.reduced_motion || index == 0 || plain {
+            1.
+        } else {
+            lyrics::line_ease(
+                pos.saturating_sub(line.time_ms) as f32 / 850.,
+                ty.line_motion,
+            )
+        };
+        let y = if show_surrounding && ty.line_motion != 1 {
+            y + (1. - phase) * (active_size * 1.16 + gap)
+        } else {
+            y
+        };
         if show_surrounding && lbox.max_prev > 0 {
-            let mut top = y - 28. * u * spacing;
+            let mut top = y - gap;
             for (idx, prev) in l.lines[..index]
                 .iter()
                 .rev()
@@ -1032,7 +1031,7 @@ impl Canvas {
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
-                top -= 30. * u * spacing;
+                top -= gap;
             }
         }
 
@@ -1053,7 +1052,9 @@ impl Canvas {
                 );
             }
             self.brush.SetColor(&D2D1_COLOR_F {
-                a: if sweep {
+                a: if ty.line_motion == 1 {
+                    (0.35 + phase * 0.65) * if sweep { 0.46 } else { 1. }
+                } else if sweep {
                     0.46
                 } else if active.is_none() && !plain {
                     0.65
@@ -1073,7 +1074,7 @@ impl Canvas {
             }
         }
 
-        let mut bottom = y + height + 14. * u * spacing;
+        let mut bottom = y + height + gap * 0.5;
         let secondary = lyrics::second_line(l, index, ty.second_line);
         let bg = line
             .bg
@@ -1144,13 +1145,13 @@ impl Canvas {
                 unsafe {
                     self.brush.SetColor(&white(alpha));
                     self.rt.DrawTextLayout(
-                        pt(lbox.x, bottom + 8. * u * spacing),
+                        pt(lbox.x, bottom + gap * 0.25),
                         &nlayout,
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
-                bottom += nh + 22. * u * spacing;
+                bottom += nh + gap * 0.75;
             }
         }
         Ok(())
@@ -1278,7 +1279,8 @@ impl Canvas {
                 } else {
                     0.55
                 };
-                let mut fill = hits.iter().map(|m| m.width).sum::<f32>() * p;
+                let mut fill =
+                    hits.iter().map(|m| m.width).sum::<f32>() * if glow_level > 0 { 1. } else { p };
                 for m in hits {
                     let width = fill.min(m.width);
                     if width <= 0. {
@@ -1290,7 +1292,7 @@ impl Canvas {
                         m.left
                     };
                     let clip = rect(x, m.top, x + width, m.top + m.height);
-                    if glow_level > 0 {
+                    if glow_level > 0 && p < 1. {
                         self.draw_glyph_glow(
                             layout,
                             origin,

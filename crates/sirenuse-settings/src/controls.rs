@@ -494,10 +494,17 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
         area.center_top() + vec2(0., h / 2. + if a.attached { 0. } else { 10. }),
         vec2(w, h),
     );
+    let bg_time = if a.animate_background && !a.low_power && !t.reduced_motion {
+        time
+    } else {
+        0.
+    };
     let intensity = match a.backdrop {
         BackdropMode::SolidDark => 0.,
-        BackdropMode::SpinningBlur => 0.35 + 0.1 * time.sin(),
-        BackdropMode::LiquidColorWave => 0.25 + 0.08 * (time * 2.).sin(),
+        BackdropMode::SpinningBlur => 0.35 + 0.1 * (bg_time * std::f32::consts::TAU / 120.).sin(),
+        BackdropMode::LiquidColorWave => {
+            0.25 + 0.08 * (bg_time * std::f32::consts::TAU / 36.).sin()
+        }
         BackdropMode::StaticGradient => 0.28,
     };
     let bg = Color32::from_gray(12)
@@ -565,6 +572,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
         };
         let pulse = (progress * std::f32::consts::PI).sin();
         let dy = match t.word_animation {
+            _ if t.reduced_motion => 0.,
             Rise => size * 0.12 * (1. - progress),
             Bounce => -size * 0.15 * pulse,
             Wave => size * 0.1 * (progress * std::f32::consts::TAU).sin(),
@@ -588,7 +596,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
                 );
             }
         }
-        let scale = if t.word_animation == Pop {
+        let scale = if !t.reduced_motion && t.word_animation == Pop {
             1. + 0.1 * pulse
         } else {
             1.
@@ -605,7 +613,9 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             font.clone(),
             color.gamma_multiply(dim),
         );
-        let fraction = if t.word_animation == Typewriter {
+        let fraction = if t.glow > 0 {
+            if progress > 0. { 1. } else { 0. }
+        } else if t.word_animation == Typewriter {
             (progress * word.len() as f32).ceil() / word.len() as f32
         } else {
             progress

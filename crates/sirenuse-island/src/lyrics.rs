@@ -43,14 +43,28 @@ pub fn pan_target(width: f32, viewport: f32, left: f32, right: f32) -> f32 {
     };
     anchor.clamp(0., (width - viewport).max(0.))
 }
-pub fn transition(elapsed: f32) -> (f32, f32) {
-    let p = ((elapsed - 0.08) / 0.08).clamp(0., 1.);
-    let e = p * p * (3. - 2. * p);
-    (e, (1. - e) * 8.)
+/// Aurora styles.css, --aur-ease: cubic-bezier(.22,1,.36,1).
+/// Solve x(t) first, then evaluate y(t), as a CSS timing function does.
+pub fn aurora_ease(x: f32) -> f32 {
+    line_ease(x, 0)
 }
-pub fn outgoing_alpha(elapsed: f32) -> f32 {
-    let p = (elapsed / 0.08).clamp(0., 1.);
-    1. - p * p * (3. - 2. * p)
+pub fn line_ease(x: f32, style: u8) -> f32 {
+    let (x1, y1, x2, y2) = match style {
+        2 => (0.30, 1.12, 0.44, 1.),
+        3 => (0.34, 1.56, 0.64, 1.),
+        _ => (0.22, 1., 0.36, 1.),
+    };
+    let x = x.clamp(0., 1.);
+    let mut t = x;
+    let bezier = |t: f32, a: f32, b: f32| 3. * t * (1. - t) * ((1. - t) * a + t * b) + t * t * t;
+    for _ in 0..5 {
+        let dx = 3. * (x1 * (1. - t).powi(2) + 2. * (x2 - x1) * t * (1. - t) + (1. - x2) * t * t);
+        t = (t - (bezier(t, x1, x2) - x) / dx).clamp(0., 1.);
+    }
+    bezier(t, y1, y2)
+}
+pub fn transition(elapsed: f32) -> (f32, f32) {
+    (0.46 + 0.54 * aurora_ease(elapsed / 0.7), 0.)
 }
 pub fn word_ranges(line: &sirenuse_core::model::Line) -> Vec<(u32, u32)> {
     let mut cursor = 0;
@@ -207,13 +221,15 @@ mod tests {
         assert!(pan_target(1000., 300., 500., 600.) > pan_target(1000., 300., 200., 300.));
     }
     #[test]
-    fn transition_never_overlays_outgoing_and_incoming() {
-        for tick in 0..=200 {
-            let elapsed = tick as f32 / 1000.;
-            assert_eq!(transition(elapsed).0 * outgoing_alpha(elapsed), 0.);
+    fn aurora_line_ease_is_monotone_and_pill_stays_still() {
+        assert_eq!(aurora_ease(0.), 0.);
+        assert_eq!(aurora_ease(1.), 1.);
+        assert!((aurora_ease(0.5) - 0.961).abs() < 0.01);
+        for tick in 0..100 {
+            let t = tick as f32 / 100.;
+            assert!(transition(t).0 <= transition(t + 0.01).0);
+            assert_eq!(transition(t).1, 0.);
         }
-        assert_eq!(transition(0.16), (1., 0.));
-        assert_eq!(outgoing_alpha(0.), 1.);
     }
     #[test]
     fn canonical_ranges_trim_lrc_and_indented_ttml_boundaries() {

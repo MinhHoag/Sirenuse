@@ -599,34 +599,270 @@ impl SettingsApp {
     fn appearance(&mut self, ui: &mut egui::Ui) {
         let a = &mut self.settings.appearance;
         let t = &mut self.settings.typography;
-        ui.label("Color presets");
+        ui.label("Aurora looks");
         ui.horizontal_wrapped(|ui| {
-            for (name, rgb, glow, blur) in [
-                ("Aurora", [122, 240, 198], 1, 24),
-                ("Neon", [181, 255, 67], 2, 14),
-                ("Minimal", [255, 255, 255], 0, 32),
-                ("Karaoke", [255, 216, 88], 2, 18),
-                ("Gothic", [206, 171, 230], 1, 28),
-                ("Black Metal", [183, 194, 204], 0, 40),
-                ("Lounge", [239, 192, 143], 1, 32),
-                ("Retro", [253, 155, 117], 0, 12),
-                ("Synthwave", [255, 107, 204], 2, 22),
-                ("Zen", [188, 218, 175], 0, 28),
-                ("Sunset", [255, 167, 116], 1, 26),
-                ("Midnight", [143, 159, 249], 1, 38),
-                ("Vaporwave", [214, 148, 255], 2, 16),
-                ("Ocean", [99, 205, 255], 1, 22),
-                ("Rain", [157, 197, 216], 1, 30),
+            // Map the Aurora look recipes to native rendering options.
+            for (
+                name,
+                rgb,
+                custom,
+                family,
+                weight,
+                layout,
+                glow,
+                align,
+                ink,
+                word,
+                bg,
+                dark,
+                motion,
+            ) in [
+                (
+                    "Aurora",
+                    [109, 59, 209],
+                    false,
+                    "Spotify Mix",
+                    800,
+                    2,
+                    1,
+                    TextAlign::Left,
+                    TextColorMode::White,
+                    WordAnimation::Fill,
+                    BackdropMode::LiquidColorWave,
+                    0.45,
+                    0,
+                ),
+                (
+                    "Neon",
+                    [255, 47, 179],
+                    false,
+                    "Neon tube",
+                    700,
+                    3,
+                    2,
+                    TextAlign::Center,
+                    TextColorMode::AccentTint,
+                    WordAnimation::Glow,
+                    BackdropMode::StaticGradient,
+                    0.35,
+                    0,
+                ),
+                (
+                    "Minimal",
+                    [143, 152, 171],
+                    false,
+                    "System",
+                    700,
+                    3,
+                    0,
+                    TextAlign::Left,
+                    TextColorMode::White,
+                    WordAnimation::Fill,
+                    BackdropMode::LiquidColorWave,
+                    0.6,
+                    0,
+                ),
+                (
+                    "Karaoke",
+                    [255, 61, 139],
+                    true,
+                    "Rounded",
+                    900,
+                    6,
+                    0,
+                    TextAlign::Center,
+                    TextColorMode::White,
+                    WordAnimation::Karaoke,
+                    BackdropMode::StaticGradient,
+                    0.5,
+                    1,
+                ),
+                (
+                    "Gothic",
+                    [194, 31, 63],
+                    true,
+                    "Gothic",
+                    700,
+                    3,
+                    1,
+                    TextAlign::Center,
+                    TextColorMode::White,
+                    WordAnimation::Glow,
+                    BackdropMode::StaticGradient,
+                    0.62,
+                    1,
+                ),
+                (
+                    "Black Metal",
+                    [174, 191, 205],
+                    true,
+                    "Gothic",
+                    700,
+                    3,
+                    1,
+                    TextAlign::Center,
+                    TextColorMode::White,
+                    WordAnimation::Focus,
+                    BackdropMode::LiquidColorWave,
+                    0.6,
+                    1,
+                ),
+                (
+                    "Lounge",
+                    [227, 163, 90],
+                    true,
+                    "Serif",
+                    700,
+                    4,
+                    1,
+                    TextAlign::Left,
+                    TextColorMode::White,
+                    WordAnimation::Wave,
+                    BackdropMode::LiquidColorWave,
+                    0.45,
+                    2,
+                ),
+                (
+                    "Retro",
+                    [255, 176, 0],
+                    true,
+                    "Mono",
+                    700,
+                    3,
+                    1,
+                    TextAlign::Left,
+                    TextColorMode::AccentTint,
+                    WordAnimation::Typewriter,
+                    BackdropMode::SolidDark,
+                    0.45,
+                    0,
+                ),
+                (
+                    "Synthwave",
+                    [255, 79, 216],
+                    true,
+                    "Outfit",
+                    900,
+                    3,
+                    1,
+                    TextAlign::Center,
+                    TextColorMode::White,
+                    WordAnimation::Fill,
+                    BackdropMode::StaticGradient,
+                    0.3,
+                    0,
+                ),
+                (
+                    "Zen",
+                    [159, 216, 184],
+                    true,
+                    "Serif",
+                    500,
+                    3,
+                    1,
+                    TextAlign::Center,
+                    TextColorMode::White,
+                    WordAnimation::Focus,
+                    BackdropMode::StaticGradient,
+                    0.55,
+                    1,
+                ),
+                (
+                    "Sunset",
+                    [255, 138, 76],
+                    true,
+                    "Inter",
+                    800,
+                    2,
+                    1,
+                    TextAlign::Left,
+                    TextColorMode::AccentTint,
+                    WordAnimation::Glow,
+                    BackdropMode::StaticGradient,
+                    0.4,
+                    3,
+                ),
+                (
+                    "Midnight",
+                    [122, 162, 255],
+                    true,
+                    "Inter",
+                    800,
+                    2,
+                    1,
+                    TextAlign::Left,
+                    TextColorMode::AccentTint,
+                    WordAnimation::Fill,
+                    BackdropMode::StaticGradient,
+                    0.6,
+                    0,
+                ),
+                (
+                    "Vaporwave",
+                    [255, 113, 206],
+                    true,
+                    "Wide",
+                    700,
+                    0,
+                    1,
+                    TextAlign::Left,
+                    TextColorMode::White,
+                    WordAnimation::Glow,
+                    BackdropMode::StaticGradient,
+                    0.3,
+                    0,
+                ),
+                (
+                    "Ocean",
+                    [95, 212, 255],
+                    true,
+                    "Rounded",
+                    800,
+                    0,
+                    1,
+                    TextAlign::Left,
+                    TextColorMode::White,
+                    WordAnimation::Glow,
+                    BackdropMode::StaticGradient,
+                    0.3,
+                    2,
+                ),
+                (
+                    "Rain",
+                    [127, 178, 255],
+                    false,
+                    "Inter",
+                    700,
+                    3,
+                    1,
+                    TextAlign::Center,
+                    TextColorMode::White,
+                    WordAnimation::Glow,
+                    BackdropMode::StaticGradient,
+                    0.55,
+                    1,
+                ),
             ] {
                 let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
                 if ui
                     .add(egui::Button::new(name).stroke(egui::Stroke::new(1_f32, color)))
                     .clicked()
                 {
-                    a.accent = AccentMode::Custom(rgb);
-                    a.blur = blur;
+                    a.accent = if custom {
+                        AccentMode::Custom(rgb)
+                    } else {
+                        AccentMode::AlbumAuto
+                    };
+                    a.stage_layout = layout;
+                    a.backdrop = bg;
+                    a.darkening = dark;
+                    t.font_family = family.into();
+                    t.font_weight = weight;
+                    t.text_align = align;
+                    t.text_color = ink;
+                    t.word_animation = word;
+                    t.line_motion = motion;
                     t.glow = glow;
-                    t.text_color = TextColorMode::AccentTint;
                 }
             }
         });
@@ -804,10 +1040,14 @@ impl SettingsApp {
                 }
             });
         ui.horizontal_wrapped(|ui| {
-            for family in ["Segoe UI", "Georgia", "Arial", "Consolas", "Trebuchet MS"] {
+            for &(family, _) in sirenuse_win::fonts::AURORA_FONTS {
                 ui.selectable_value(&mut t.font_family, family.to_string(), family);
             }
         });
+        ui.weak(format!(
+            "Windows font · {}",
+            sirenuse_win::fonts::resolved_family(&t.font_family, &self.fonts)
+        ));
         choice(
             ui,
             "Singing word glow",
@@ -818,16 +1058,29 @@ impl SettingsApp {
             ui,
             "Long pill lyrics",
             &mut t.single_line,
-            &[(false, "Fit or wrap"), (true, "One line")],
+            &[(false, "Wrap at width"), (true, "One line")],
         );
         switch(
             ui,
             &mut t.surrounding_lines,
             "Surrounding lyrics in fullscreen",
         );
-        slider(ui, "Line spacing", &mut t.line_spacing, 0.8..=1.5);
-        slider(ui, "Font size", &mut t.font_size, 8.0..=72.0);
-        slider(ui, "Font weight", &mut t.font_weight, 100..=900);
+        slider(ui, "Stage size (px)", &mut t.stage_font_size, 24..=104);
+        slider(ui, "Stage gap (em)", &mut t.stage_gap_em, 0.1..=1.5);
+        slider(ui, "Mini size (px)", &mut t.mini_font_size, 14..=32);
+        slider(ui, "Pill spacing", &mut t.line_spacing, 0.8..=1.5);
+        slider(ui, "Pill size (px)", &mut t.font_size, 8.0..=72.0);
+        choice(
+            ui,
+            "Weight",
+            &mut t.font_weight,
+            &[
+                (500, "Medium"),
+                (700, "Bold"),
+                (800, "Heavy"),
+                (900, "Black"),
+            ],
+        );
         choice(
             ui,
             "Alignment",
@@ -867,6 +1120,13 @@ impl SettingsApp {
     fn motion(&mut self, ui: &mut egui::Ui) {
         let t = &mut self.settings.typography;
         switch(ui, &mut t.word_by_word, "Highlight each word");
+        choice(
+            ui,
+            "Line motion",
+            &mut t.line_motion,
+            &[(0, "Slide"), (1, "Fade"), (2, "Flow"), (3, "Spring")],
+        );
+        switch(ui, &mut t.reduced_motion, "Reduce motion");
         animation_choices(ui, &mut t.word_animation);
         switch(
             ui,

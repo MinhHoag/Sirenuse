@@ -136,7 +136,9 @@ pub fn ease(current: f32, target: f32, dt: f32) -> f32 {
     if (current - target).abs() < 0.04 {
         target
     } else {
-        current + (target - current) * (1.0 - (-18.0 * dt.min(0.1)).exp())
+        // Convert one 60 Hz sample of the Aurora curve to a time-based response.
+        let decay = 1. - lyrics::aurora_ease(1. / (60. * 0.28));
+        current + (target - current) * (1. - decay.powf(dt.min(0.1) * 60.))
     }
 }
 fn approach(c: Capsule, target: Capsule, dt: f32, retract: bool) -> Capsule {
@@ -503,6 +505,13 @@ impl Island {
         self.dirty |= next != self.indicators;
         self.indicators = next;
     }
+    pub fn pill_bounds(&self, s: &Settings) -> Capsule {
+        let mut pill = target(IslandState::LyricsPill, s);
+        if let Some(desired) = self.gpu.as_ref().and_then(|gpu| gpu.desired_pill) {
+            pill.h = desired.h;
+        }
+        pill
+    }
     pub fn scrubbing(&self) -> bool {
         self.input.scrubbing
     }
@@ -553,7 +562,11 @@ impl Island {
             if self.current.w == 0. {
                 self.current.x = t.x + t.w / 2.;
             }
-            self.current = approach(self.current, t, motion, retract);
+            self.current = if s.typography.reduced_motion {
+                t
+            } else {
+                approach(self.current, t, motion, retract)
+            };
             self.opacity = ease(self.opacity, p.target_opacity, motion);
             self.input.capsule = self.current;
             if p.state == IslandState::ExpandedDrawer && !self.input.drawer {
@@ -752,6 +765,7 @@ struct Renderer {
     shade: ID2D1LinearGradientBrush,
     rim: ID2D1LinearGradientBrush,
     art: Option<ID2D1Bitmap>,
+    poster_art: Option<ID2D1Bitmap>,
     blur: Option<ID2D1Bitmap>,
     background_key: (u32, Option<std::path::PathBuf>),
     art_bytes: Vec<u8>,
@@ -903,6 +917,7 @@ impl Renderer {
                 shade,
                 rim,
                 art: None,
+                poster_art: None,
                 blur: None,
                 background_key: (u32::MAX, None),
                 art_bytes: Vec::new(),
@@ -1118,6 +1133,7 @@ impl Renderer {
                 self.art_bytes = bytes.to_vec();
                 self.palette = sirenuse_core::color_wave::extract_palette(bytes);
                 self.art = None;
+                self.poster_art = None;
                 self.blur = None;
                 if let Ok(img) = image::load_from_memory(bytes) {
                     let rgba = img
@@ -1132,6 +1148,20 @@ impl Renderer {
                         p[2] = (r as u16 * a / 255) as u8;
                     }
                     self.art = Some(bitmap(&rt, 224, 224, Some(&bgra))?);
+                    // Feather once in premultiplied space. The poster has its own cached texture.
+                    for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
+                        let x = (i % 224) as f32;
+                        let y = (i / 224) as f32;
+                        let smooth = |f: f32| {
+                            let t = f.clamp(0., 1.);
+                            t * t * (3. - 2. * t)
+                        };
+                        let a = smooth((145. - x) / 51.) * (1. - 0.78 * smooth((y - 64.) / 90.));
+                        for channel in p {
+                            *channel = (*channel as f32 * a).round() as u8;
+                        }
+                    }
+                    self.poster_art = Some(bitmap(&rt, 224, 224, Some(&bgra))?);
                 }
             }
             let a = &s.appearance;
@@ -1195,17 +1225,22 @@ impl Renderer {
                 };
                 rt.PushLayer(&layer, None);
                 std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
-                let motion_time = if a.animate_background && !a.low_power {
-                    time
-                } else {
-                    0.
-                };
+                let motion_time =
+                    if a.animate_background && !a.low_power && !s.typography.reduced_motion {
+                        time
+                    } else {
+                        0.
+                    };
                 match s.appearance.backdrop {
                     BackdropMode::LiquidColorWave if self.blur.is_some() => {
                         let side = c.w.max(c.h) * 1.18;
-                        let x = c.x + (c.w - side) * 0.5 + (motion_time * 0.16).sin() * c.w * 0.07;
-                        let y =
-                            (c.h - side) * 0.5 + (motion_time * 0.11).sin() * (side - c.h) * 0.38;
+                        let x = c.x
+                            + (c.w - side) * 0.5
+                            + (motion_time * std::f32::consts::TAU / 36.).sin() * c.w * 0.07;
+                        let y = (c.h - side) * 0.5
+                            + (motion_time * std::f32::consts::PI / 36.).sin()
+                                * (side - c.h)
+                                * 0.38;
                         rt.DrawBitmap(
                             self.blur.as_ref().unwrap(),
                             Some(&rect(x, y, side, side)),
@@ -1237,7 +1272,7 @@ impl Renderer {
                             X: c.x + c.w / 2.,
                             Y: c.h / 2.,
                         };
-                        let angle = motion_time * 0.08;
+                        let angle = motion_time * std::f32::consts::TAU / 120.;
                         let (cos, sin) = (angle.cos(), angle.sin());
                         rt.SetTransform(&Matrix3x2 {
                             M11: cos,
@@ -1389,7 +1424,8 @@ impl Renderer {
                     let mut shown = false;
                     if let Some(lyrics) = lyrics {
                         let mut preview = s.clone();
-                        preview.typography.font_size = 16.;
+                        preview.typography.font_size = s.typography.font_size.clamp(14., 16.);
+                        preview.typography.line_spacing = 1.;
                         preview.typography.text_align = TextAlign::Left;
                         preview.typography.single_line = false;
                         preview.typography.second_line =
@@ -1516,7 +1552,7 @@ impl Renderer {
                         fitted(cap, cap.w - available + text_width + 4., text_height + 16.);
                     // A taller lyric must not change the wrap width by growing its cover.
                     let cover_size = (s.appearance.cover_art_size as f32).min(cap.h - 16.);
-                    desired.h = desired.h.min(124.);
+                    desired.h = desired.h.min(256.);
                     self.desired_pill = Some(desired);
                     // The glyph layout belongs to the destination, never the in-flight mask.
                     let mut view = pill_text_viewport(
@@ -1574,21 +1610,15 @@ impl Renderer {
         }
     }
     fn poster(&self, rt: &ID2D1RenderTarget, c: Capsule) -> Result<()> {
-        if let Some(art) = &self.art {
-            // Crop the square artwork to a tall panel and fade its right edge.
-            for i in 0..35 {
-                let x = i as f32 * 4.;
-                let opacity = ((140. - x) / 32.).clamp(0., 1.);
-                let src_x = 50. + x * 124. / 140.;
-                unsafe {
-                    rt.DrawBitmap(
-                        art,
-                        Some(&rect(c.x + x, 0., 4., c.h)),
-                        opacity,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        Some(&rect(src_x, 0., 4. * 124. / 140., 224.)),
-                    );
-                }
+        if let Some(art) = &self.poster_art {
+            unsafe {
+                rt.DrawBitmap(
+                    art,
+                    Some(&rect(c.x, 0., 156., 256.)),
+                    1.,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&rect(8., 0., 137., 224.)),
+                );
             }
         }
         Ok(())

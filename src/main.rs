@@ -108,13 +108,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let request = match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Sirenuse [--status | --shutdown | --toggle-controls | --settings | --fullscreen]"
+                    "Sirenuse [--status | --shutdown | --toggle-controls | --settings | --fullscreen | --mini]"
                 );
                 return Ok(());
             }
             "--settings" => {
                 return sirenuse_settings::run_settings_window();
             }
+            "--mini" => return sirenuse_fullscreen::run_mini(),
             "--fullscreen" => {
                 return sirenuse_fullscreen::run();
             }
@@ -289,6 +290,8 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut monitors = fullscreen::enumerate_monitors();
     let mut monitor_check = start;
     let mut applied = settings.clone();
+    let mut render_settings = settings.clone();
+    sirenuse_win::fonts::resolve_aurora(&mut render_settings);
     let mut lyrics_worker = lyrics::LyricsWorker::new()?;
     let mut lyric_settings = settings.clone();
     let mut fetch_lyrics = false;
@@ -333,6 +336,8 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 eprintln!("Hotkey unavailable: {combo}");
             }
             applied = settings.clone();
+            render_settings = settings.clone();
+            sirenuse_win::fonts::resolve_aurora(&mut render_settings);
             island.dirty = true;
         }
         if now.duration_since(monitor_check) >= Duration::from_secs(1) {
@@ -438,6 +443,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 Action::Mode => requests.push(IpcRequest::ToggleMode),
                 Action::Settings => launch("--settings"),
                 Action::Fullscreen => launch("--fullscreen"),
+                Action::MiniPlayer => launch("--mini"),
                 Action::Audio => {
                     if audio_menu.as_ref().is_none_or(|menu| menu.is_finished()) {
                         audio_menu = Some(std::thread::spawn(sirenuse_win::audio::show_menu));
@@ -701,7 +707,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             let _ = GetCursorPos(&mut cursor);
         }
         let scale = mon.dpi as f32 / 96.;
-        let pill = sirenuse_island::target(IslandState::LyricsPill, &settings);
+        let pill = island.pill_bounds(&settings);
         let drawer = sirenuse_island::target(IslandState::ExpandedDrawer, &settings);
         let screen = |c: sirenuse_island::Capsule| Rect {
             left: island.origin.0 + (c.x * scale) as i32,
@@ -743,6 +749,11 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             && fullscreen::detect_fullscreen() == FullscreenKind::None
         {
             output.state = IslandState::LyricsPill;
+            output.click_through = true;
+        }
+        if sirenuse_fullscreen::stage_in_front() {
+            output.state = IslandState::Hidden;
+            output.target_opacity = 0.;
             output.click_through = true;
         }
         toggle = false;
@@ -817,7 +828,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         if (island.dirty || moving || animating) && now.duration_since(last_frame) >= frame_interval
         {
             if let Err(e) = island.render(
-                &settings,
+                &render_settings,
                 output,
                 &snapshot.track,
                 display_status,

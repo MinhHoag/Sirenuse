@@ -74,7 +74,7 @@ impl Default for BehaviorSettings {
         Self {
             mode: BehaviorMode::InvertedSmart,
             fullscreen_rule: FullscreenRule::Hide,
-            dodge_zone_px: 24,
+            dodge_zone_px: 48,
             edge_trigger_px: 4,
             dwell_open_ms: 140,
             leave_retract_ms: 180,
@@ -147,7 +147,7 @@ impl Default for AppearanceSettings {
         Self {
             theme: ThemeMode::Dark,
             attached: false,
-            stage_layout: 0,
+            stage_layout: 2,
             animate_background: true,
             blur: 20,
             custom_background: None,
@@ -219,6 +219,11 @@ pub struct TypographySettings {
     pub line_spacing: f32,
     pub single_line: bool,
     pub font_size: f32,
+    pub stage_font_size: u32,
+    pub stage_gap_em: f32,
+    pub mini_font_size: u32,
+    pub reduced_motion: bool,
+    pub line_motion: u8,
     /// DirectWrite weight, 100..=900.
     pub font_weight: u32,
     pub text_align: TextAlign,
@@ -234,14 +239,19 @@ pub struct TypographySettings {
 impl Default for TypographySettings {
     fn default() -> Self {
         Self {
-            font_family: "Segoe UI".into(),
+            font_family: "Spotify Mix".into(),
             glow: 1,
             surrounding_lines: true,
             line_spacing: 1.,
             single_line: false,
             font_size: 16.0,
-            font_weight: 600,
-            text_align: TextAlign::Center,
+            stage_font_size: 56,
+            stage_gap_em: 0.55,
+            mini_font_size: 19,
+            reduced_motion:false,
+            line_motion:0,
+            font_weight: 800,
+            text_align: TextAlign::Left,
             text_color: TextColorMode::White,
             second_line: SecondLineMode::Off,
             word_by_word: true,
@@ -376,6 +386,10 @@ impl Settings {
         t.line_spacing = clamp_f32(t.line_spacing, 0.8, 1.5, 1.);
         t.font_size = clamp_f32(t.font_size, 8.0, 72.0, 16.0);
         t.font_weight = t.font_weight.clamp(100, 900);
+        t.stage_font_size=t.stage_font_size.clamp(24,104);
+        t.stage_gap_em=clamp_f32(t.stage_gap_em,0.1,1.5,0.55);
+        t.mini_font_size=t.mini_font_size.clamp(14,32);
+        t.line_motion=t.line_motion.min(3);
 
         let l = &mut self.lyrics;
         // Upgrade the old built-in order only. Keep custom ordering and opt-outs intact.
@@ -435,7 +449,7 @@ mod tests {
         assert_eq!(s.behavior.mode, BehaviorMode::InvertedSmart);
         assert_eq!(
             (s.behavior.dodge_zone_px, s.behavior.dwell_open_ms, s.behavior.leave_retract_ms, s.behavior.return_delay_ms),
-            (24, 140, 180, 220)
+            (48, 140, 180, 220)
         );
         assert_eq!(s.behavior.pause_retract_sec, 3);
         assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
@@ -469,7 +483,7 @@ mod tests {
         std::fs::write(&path, r#"{"behavior":{"mode":"classic"},"appearance":{"opacity":0.5}}"#).unwrap();
         let s = Settings::load(&path);
         assert_eq!(s.behavior.mode, BehaviorMode::Classic);
-        assert_eq!(s.behavior.dodge_zone_px, 24);
+        assert_eq!(s.behavior.dodge_zone_px, 48);
         assert_eq!(s.appearance.opacity, 0.5);
         std::fs::write(&path, b"garbage").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
@@ -505,7 +519,7 @@ mod tests {
         assert_eq!(s.appearance.darkening, 0.35);
         assert_eq!(s.appearance.pill_radius, 20);
         assert_eq!(s.appearance.fps_cap, 60);
-        assert_eq!(s.typography.font_family, "Segoe UI");
+        assert_eq!(s.typography.font_family, "Spotify Mix");
         assert_eq!(s.typography.font_weight, 900);
         assert_eq!(s.lyrics.global_offset_ms, -5000);
         assert_eq!(s.lyrics.bridge_port, 1024);

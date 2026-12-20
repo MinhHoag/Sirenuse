@@ -14,7 +14,7 @@ impl Renderer {
             size,
             s,
             width,
-            if s.typography.single_line { 1 } else { 2 },
+            if s.typography.single_line { 1 } else { 3 },
         )
     }
     fn layout_lines(
@@ -72,7 +72,7 @@ impl Renderer {
                     .CreateTextLayout(&utf, &format, width, spacing * lines as f32)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
-            if lines == 2 && metrics.lineCount == 2 {
+            if lines >= 2 && metrics.lineCount == 2 {
                 // Find the narrowest two-line layout to keep the visual lines balanced.
                 let (mut low, mut high) = (width * 0.45, width);
                 for _ in 0..8 {
@@ -173,27 +173,9 @@ impl Renderer {
                 }
             })
             .filter(|t| !t.is_empty());
-        let mut size = s.typography.font_size;
-        let natural = self.layout_lines(&line.text, size, s, 16384., 1)?.1.width;
-        if natural > view_width && (s.typography.single_line || natural <= view_width * 1.35) {
-            size = (size * (view_width - 2.) / natural).max(size.min(10.));
-        }
-        let mut metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
-        // Keep both main lines and the optional subtitle within the compact surface.
-        let limit = match (metrics.lineCount > 1, subtitle.is_some()) {
-            (true, true) => 25.,
-            (true, false) => 36.,
-            (false, true) => 40.,
-            (false, false) => 72.,
-        };
-        if size > limit {
-            size = limit;
-            metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
-        }
-        while metrics.lineCount > 2 && size > 10. {
-            size = (size - 1.).max(10.);
-            metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
-        }
+        // Keep the same em size for every cue. Width decides wrapping, never font size.
+        let size = s.typography.font_size;
+        let metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
         let sub = subtitle
             .map(|text| self.layout_lines(text, (size * 0.72).max(8.), s, view_width, 1))
             .transpose()?;
@@ -221,7 +203,7 @@ impl Renderer {
             };
             self.active_line = Some(index);
         }
-        let elapsed = if playing {
+        let elapsed = if playing && !s.typography.reduced_motion {
             self.line_entered.elapsed().as_secs_f32()
         } else {
             1.
@@ -256,12 +238,34 @@ impl Renderer {
             std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
             // Always pop the text clip, including a failed DirectWrite allocation.
             let result = (|| -> Result<()> {
+                if self.content == IslandState::ExpandedDrawer {
+                    let prev = lyrics.lines[..index].iter().rev().find(|l| !l.gap);
+                    let next = lyrics.lines[index + 1..].iter().find(|l| !l.gap);
+                    let brush = &self.lyric_brushes[1];
+                    brush.SetColor(&self.warm_color(0.49));
+                    for (neighbor, top) in [(prev, y - 19.), (next, y + main_height + 1.)] {
+                        if let Some(cue) = neighbor {
+                            let (layout, _) =
+                                self.layout_lines(&cue.text, 11., s, view_width, 1)?;
+                            rt.DrawTextLayout(
+                                Vector2 {
+                                    X: viewport.left,
+                                    Y: top,
+                                },
+                                &layout,
+                                brush,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                        }
+                    }
+                }
                 if line.gap {
                     let p = lyrics::progress(pos, line.time_ms, line.end_ms);
                     let center = (viewport.left + viewport.right) * 0.5;
                     for i in 0..3 {
                         let fill = (p * 3. - i as f32).clamp(0., 1.);
-                        let breath = 0.5 + 0.5 * (time * 3. - i as f32 * 0.7).sin();
+                        let breath =
+                            0.5 + 0.5 * (time * std::f32::consts::TAU / 3. - i as f32 * 0.7).sin();
                         let brush = &self.lyric_brushes[0];
                         brush.SetColor(&color(1., 1., 1., 0.2 + fill * 0.6 + breath * 0.12));
                         rt.FillEllipse(
@@ -408,11 +412,14 @@ impl Renderer {
                 let (start, len) = ranges[i];
                 let p = lyrics::progress(pos, word.time_ms, word.end_ms);
                 let long = word.end_ms.saturating_sub(word.time_ms) > 900;
-                let split = s.typography.word_animation == WordAnimation::Typewriter
-                    || (s.typography.word_animation == WordAnimation::Wave && long);
+                let split = s.typography.glow == 0
+                    && (s.typography.word_animation == WordAnimation::Typewriter
+                        || (s.typography.word_animation == WordAnimation::Wave && long));
                 let segments: Vec<(u32, u32, f32)> = if split {
                     let count = word.text.trim().graphemes(true).count();
-                    let wave = if s.typography.word_animation == WordAnimation::Typewriter {
+                    let wave = if s.typography.glow == 0
+                        && s.typography.word_animation == WordAnimation::Typewriter
+                    {
                         1.1
                     } else {
                         2.6
@@ -437,7 +444,7 @@ impl Renderer {
                     vec![(start, len, p)]
                 };
                 for (segment_start, segment_len, segment_p) in segments {
-                    let frame = lyrics::word_frame(
+                    let mut frame = lyrics::word_frame(
                         s.typography.word_animation,
                         segment_p,
                         time,
@@ -445,6 +452,10 @@ impl Renderer {
                         line.words.len(),
                         long,
                     );
+                    if s.typography.glow > 0 && pos >= word.time_ms {
+                        frame.fill = 1.;
+                        frame.alpha = 1.;
+                    }
                     if frame.fill * frame.alpha <= 0. {
                         continue;
                     }
@@ -467,7 +478,11 @@ impl Renderer {
                                         hi.r,
                                         hi.g,
                                         hi.b,
-                                        alpha * opacity * s.typography.glow as f32,
+                                        alpha
+                                            * opacity
+                                            * if s.typography.glow == 2 { 1.7 } else { 1. }
+                                            * (0.65
+                                                + 0.35 * (segment_p * std::f32::consts::PI).sin()),
                                     ));
                                     for i in 0..8 {
                                         let angle = i as f32 * std::f32::consts::FRAC_PI_4;
@@ -561,7 +576,8 @@ impl Renderer {
                                     bright,
                                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                                 );
-                                if s.typography.word_animation == WordAnimation::Typewriter
+                                if s.typography.glow == 0
+                                    && s.typography.word_animation == WordAnimation::Typewriter
                                     && pos >= word.time_ms
                                     && p < 1.
                                 {
@@ -657,7 +673,8 @@ mod tests {
     #[test]
     fn wrapped_layout_uses_one_origin_and_canonical_hit_ranges() {
         let mut island = Island::new().unwrap();
-        let settings = Settings::default();
+        let mut settings = Settings::default();
+        settings.typography.font_family = "Segoe UI Variable Display".into();
         island.configure(&settings, (0, 0, 1920), 96).unwrap();
         let renderer =
             Renderer::new(island.hwnd, island.width, island.height, island.scale).unwrap();
@@ -665,11 +682,14 @@ mod tests {
             "[00:21]Do you mind me sayin' \"I don't know how to feel?\"",
             25000,
         );
-        let (_, m, _) = renderer
-            .lyric_metrics(&example, 0, &settings, 320.)
+        let index = lyrics::active(&example, 21_100).unwrap();
+        assert!(example.lines[index].text.starts_with("Do you mind"));
+        let (fixed, m, _) = renderer
+            .lyric_metrics(&example, index, &settings, 240.)
             .unwrap();
-        assert_eq!(m.lineCount, 1);
-        assert!(m.width <= 320.);
+        assert_eq!(fixed, settings.typography.font_size);
+        assert_eq!(m.lineCount, 2);
+        assert!(m.width <= 240.);
         let text = "Hello world with enough words to wrap cleanly";
         let (layout, metrics) = renderer.lyric_layout(text, 16., &settings, 250.).unwrap();
         assert_eq!(metrics.lineCount, 2);
