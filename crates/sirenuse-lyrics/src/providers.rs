@@ -280,9 +280,9 @@ impl Providers {
         Ok(id)
     }
 
-    /// Guarded fallback for Spotify SMTC durations reported ~10s shorter than Apple's catalog.
-    pub(crate) async fn spotify_retry_duration(&self, track: &Track) -> Result<Option<u64>, ProviderError> {
-        if !is_spotify(track) || track.duration_ms == 0 || track.album.trim().is_empty() {
+    /// Recover a duration only when catalog metadata identifies the same recording.
+    pub(crate) async fn catalog_retry_duration(&self, track: &Track) -> Result<Option<u64>, ProviderError> {
+        if track.duration_ms == 0 || track.album.trim().is_empty() {
             return Ok(None);
         }
         for country in ["us", "vn"] {
@@ -293,7 +293,7 @@ impl Providers {
             if pick_itunes_song(results, track).is_some() {
                 return Ok(None);
             }
-            if let Some(song) = pick_itunes_spotify_short_song(results, track) {
+            if let Some(song) = pick_itunes_retry_song(results, track) {
                 let duration_ms = n(&song["trackTimeMillis"]);
                 if let Some(id) = song["trackId"].as_u64() {
                     let retry_track = Track {
@@ -691,6 +691,29 @@ fn valid_token(token: &str) -> bool {
     !token.is_empty() && !token.starts_with("UpgradeOnly") && !token.chars().all(|c| c == '0')
 }
 
+fn pick_itunes_retry_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Value> {
+    if track.duration_ms == 0 || track.album.trim().is_empty() || pick_itunes_song(songs, track).is_some() {
+        return None;
+    }
+    let mut matches = songs.iter().filter(|v| {
+        let duration = n(&v["trackTimeMillis"]);
+        s(&v["kind"]) == "song"
+            && (5001..=30000).contains(&duration.abs_diff(track.duration_ms))
+            && (duration.abs_diff(track.duration_ms) <= track.duration_ms / 6
+                || (is_spotify(track) && duration.saturating_sub(track.duration_ms).abs_diff(SPOTIFY_SHORT_DELTA_MS) <= SPOTIFY_SHORT_TOLERANCE_MS))
+            && title_matches(&track.title, s(&v["trackName"]))
+            && normalize_artist(&track.artist) == normalize_artist(s(&v["artistName"]))
+            && !normalize_artist(&track.artist).is_empty()
+            && album_matches(&track.album, s(&v["collectionName"]))
+    });
+    let first = matches.next()?;
+    // Multiple catalog recordings are safe only if their durations agree.
+    if matches.any(|v| n(&v["trackTimeMillis"]).abs_diff(n(&first["trackTimeMillis"])) > 3000) {
+        return None;
+    }
+    Some(first)
+}
+
 pub fn pick_itunes_spotify_short_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Value> {
     if !is_spotify(track) || track.duration_ms == 0 || track.album.trim().is_empty() {
         return None;
@@ -918,6 +941,20 @@ mod tests {
         assert!(!valid_token("UpgradeOnly123"));
         assert!(!valid_token("00000"));
         assert!(valid_token("abc123"));
+    }
+    #[test]
+    fn catalog_retry_requires_same_unambiguous_recording() {
+        let track = Track { title: "23:40".into(), artist: "H\u{e0}o".into(), album: "23:40".into(), duration_ms: 198906, source_app: "MusicBee.exe".into() };
+        let song = json!({"kind":"song", "trackName":"23:40", "artistName":"Hao", "collectionName":"23:40 - Single", "trackTimeMillis":224000});
+        assert!(pick_itunes_retry_song(&[song.clone()], &track).is_some());
+        for (key, value) in [("artistName", json!("Other")), ("trackName", json!("23:40 - Live")), ("trackName", json!("23:40 (Sped Up)")), ("trackName", json!("23:40 Remix")), ("trackName", json!("23:40 Cover")), ("collectionName", json!("Other"))] {
+            let mut bad = song.clone();
+            bad[key] = value;
+            assert!(pick_itunes_retry_song(&[bad], &track).is_none());
+        }
+        let mut other = song.clone();
+        other["trackTimeMillis"] = json!(218000);
+        assert!(pick_itunes_retry_song(&[song, other], &track).is_none());
     }
     #[test]
     fn spotify_short_duration_match_and_guards() {

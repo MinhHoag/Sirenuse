@@ -233,6 +233,35 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
+    async fn catalog_retry_upgrades_existing_line_lyrics_for_any_player() {
+        let (engine, mut track, mut settings, dir) = setup();
+        track.album = "23:40".into();
+        track.duration_ms = 198906;
+        track.source_app = "MusicBee.exe".into();
+        settings.lyrics.providers.truncate(1);
+        settings.lyrics.quality_target = QualityTarget::Word;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut stream = engine.resolve_with_retry(track, &settings, move |_, t| {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::Relaxed);
+                if t.duration_ms == 224000 {
+                    Ok(Some(sirenuse_core::lrc::parse_lrc("[00:01]<00:01>word", 224000)))
+                } else {
+                    Ok(Some(parse_lrc("[00:01]line", 198906)))
+                }
+            }
+        }, |_| async { Ok(Some(224000)) });
+        let mut qualities = Vec::new();
+        while let Some(event) = stream.recv().await {
+            if let ResolveEvent::Lyrics(lyrics) = event { qualities.push(lyrics.quality()); }
+        }
+        assert_eq!(qualities, vec![2, 3]);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
     async fn spotify_retry_error_is_not_negative_cached() {
         let (engine, mut track, mut settings, dir) = setup();
         track.album = "dopamine".into();
@@ -284,11 +313,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn cache_key(track: &Track, settings: &Settings) -> String {
-    let spotify = if providers::is_spotify(track) {
-        "|spotify-retry-v2"
-    } else {
-        ""
-    };
+    let spotify = "|catalog-retry-v1";
     format!(
         "{}|{}|{}{}|{}",
         name_key(track),
@@ -322,8 +347,8 @@ impl LyricsEngine {
         let mut cache = lock(&self.inner.cache);
         cache.remove(&key);
         if providers::is_spotify(track) {
-            for old in ["|spotify-retry-v1|", "|"] {
-                cache.remove(&key.replacen("|spotify-retry-v2|", old, 1));
+            for old in ["|spotify-retry-v2|", "|spotify-retry-v1|", "|"] {
+                cache.remove(&key.replacen("|catalog-retry-v1|", old, 1));
             }
         }
     }
@@ -350,7 +375,7 @@ impl LyricsEngine {
             },
             move |track| {
                 let retry_providers = retry_providers.clone();
-                async move { retry_providers.spotify_retry_duration(&track).await }
+                async move { retry_providers.catalog_retry_duration(&track).await }
             },
         )
     }
@@ -470,8 +495,8 @@ impl LyricsEngine {
             let mut cache = lock(&self.inner.cache);
             cache.get(key).or_else(|| {
                 if !providers::is_spotify(&track) { return None; }
-                ["|spotify-retry-v1|", "|"].into_iter().find_map(|old| {
-                    cache.get(&key.replacen("|spotify-retry-v2|", old, 1))
+                ["|spotify-retry-v2|", "|spotify-retry-v1|", "|"].into_iter().find_map(|old| {
+                    cache.get(&key.replacen("|catalog-retry-v1|", old, 1))
                         .filter(|entry| entry.lyrics.is_some())
                 })
             })
@@ -513,7 +538,7 @@ impl LyricsEngine {
                 }
             }
         }
-        if tried > 0 && best.is_none() && providers::is_spotify(&track) && track.duration_ms > 0 && !track.album.trim().is_empty() {
+        if tried > 0 && rank < target && track.duration_ms > 0 && !track.album.trim().is_empty() {
             match spotify_retry(track.clone()).await {
                 Ok(Some(retry_ms)) if retry_ms != track.duration_ms => {
                     let retry_track = Track {
