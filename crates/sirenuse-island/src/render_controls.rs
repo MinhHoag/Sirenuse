@@ -1,37 +1,215 @@
 use super::*;
 
+use sirenuse_core::color_wave::Rgb;
+
+pub(super) fn tint(s: &Settings, palette: &[Rgb]) -> D2D1_COLOR_F {
+    let rgb = match s.appearance.accent {
+        sirenuse_core::settings::AccentMode::Custom(rgb) => rgb,
+        _ => palette.first().map_or([180, 210, 255], |c| [c.r, c.g, c.b]),
+    };
+    let [r, g, b] = rgb.map(|v| 0.72 + 0.28 * v as f32 / 255.);
+    color(r, g, b, 1.)
+}
+pub(super) fn foreground(s: &Settings, palette: &[Rgb]) -> D2D1_COLOR_F {
+    if s.typography.text_color == TextColorMode::White {
+        color(1., 1., 1., 1.)
+    } else {
+        tint(s, palette)
+    }
+}
 impl Renderer {
     pub(super) fn warm_color(&self, alpha: f32) -> D2D1_COLOR_F {
-        let c = self
-            .palette
-            .first()
-            .copied()
-            .unwrap_or(sirenuse_core::color_wave::Rgb {
-                r: 255,
-                g: 230,
-                b: 205,
-            });
-        color(
-            0.8 + c.r as f32 / 1275.,
-            0.8 + c.g as f32 / 1275.,
-            0.8 + c.b as f32 / 1275.,
-            alpha,
-        )
+        D2D1_COLOR_F {
+            a: alpha,
+            ..self.ink
+        }
     }
 
+    pub(super) fn header(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        text: &str,
+        r: D2D_RECT_F,
+        size: f32,
+        muted: bool,
+        s: &Settings,
+    ) -> Result<()> {
+        let width = self.lyric_layout(text, size, s, 10000.)?.1.width.ceil() + 3.;
+        if width <= r.right - r.left {
+            return self.text(text, r, size, muted, s);
+        }
+        self.marquee = true;
+        let stride = width + 32.;
+        let shift =
+            ((self.track_entered.elapsed().as_secs_f32() * 28.) % (stride + 36.) - 36.).max(0.);
+        unsafe {
+            rt.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        let result = [0., stride].into_iter().try_for_each(|dx| {
+            self.text(
+                text,
+                rect(r.left + dx - shift, r.top, width, r.bottom - r.top),
+                size,
+                muted,
+                s,
+            )
+        });
+        unsafe {
+            rt.PopAxisAlignedClip();
+        }
+        result
+    }
+    pub(super) fn dots(&self, rt: &ID2D1RenderTarget, mut x: f32, y: f32) {
+        let mic = self.indicators.mic.map(|active| {
+            if active {
+                color(1., 0.61, 0.12, 1.)
+            } else {
+                color(1., 0.31, 0.28, 1.)
+            }
+        });
+        let camera = self.indicators.camera.then_some(color(0.25, 0.9, 0.46, 1.));
+        let radius = (y - 0.25).min(3.25);
+        for ink in [camera, mic].into_iter().flatten() {
+            x -= 6.;
+            unsafe {
+                let b = &self.lyric_brushes[0];
+                b.SetColor(&ink);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 { X: x, Y: y },
+                        radiusX: radius,
+                        radiusY: radius,
+                    },
+                    b,
+                );
+            }
+            x -= 6.;
+        }
+    }
+    pub(super) fn waveform(&self, rt: &ID2D1RenderTarget, x: f32, y: f32, playing: bool) {
+        unsafe {
+            let b = &self.lyric_brushes[0];
+            b.SetColor(&color(0.8, 0.8, 0.8, 0.19));
+            rt.FillRectangle(&rect(x - 75., y - 0.5, 150., 1.), b);
+            b.SetColor(&self.warm_color(0.46));
+            for i in -18i32..=18 {
+                let t = i.abs() as f32 / 18.;
+                let band = t * 3.;
+                let k = band as usize;
+                let amp = self.indicators.bands[k]
+                    + (self.indicators.bands[(k + 1).min(3)] - self.indicators.bands[k])
+                        * band.fract();
+                let h = 2.
+                    + if playing {
+                        10. * amp * (1. - t * t)
+                    } else {
+                        0.
+                    };
+                rt.FillRoundedRectangle(
+                    &Capsule {
+                        x: x + i as f32 * 4. - 1.,
+                        y: y - h * 0.5,
+                        w: 2.,
+                        h,
+                        radius: 1.,
+                    }
+                    .rounded(),
+                    b,
+                );
+            }
+        }
+    }
+    pub(super) fn controls(
+        &self,
+        rt: &ID2D1RenderTarget,
+        c: Capsule,
+        hover: (Option<usize>, Option<usize>),
+        playing: bool,
+    ) -> Result<()> {
+        for (i, &(x, y, w, h, _)) in BUTTONS[..MENU_START].iter().enumerate() {
+            let (x, y) = (c.x + x + w / 2., y + h / 2.);
+            if i == 1 || hover.0 == Some(i) || hover.1 == Some(i) {
+                unsafe {
+                    let b = &self.lyric_brushes[0];
+                    b.SetColor(&color(
+                        1.,
+                        1.,
+                        1.,
+                        if hover.1 == Some(i) {
+                            0.25
+                        } else if hover.0 == Some(i) {
+                            0.18
+                        } else {
+                            0.1
+                        },
+                    ));
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2 { X: x, Y: y },
+                            radiusX: 19.,
+                            radiusY: 19.,
+                        },
+                        b,
+                    );
+                }
+            }
+            self.control(rt, i, x, y, playing)?;
+        }
+        Ok(())
+    }
+    pub(super) fn overflow(
+        &self,
+        rt: &ID2D1RenderTarget,
+        c: Capsule,
+        hover: (Option<usize>, Option<usize>),
+        s: &Settings,
+    ) -> Result<()> {
+        unsafe {
+            let b = &self.lyric_brushes[0];
+            b.SetColor(&color(0.09, 0.09, 0.1, 0.99));
+            rt.FillRoundedRectangle(
+                &Capsule {
+                    x: c.x + 270.,
+                    y: 52.,
+                    w: 182.,
+                    h: 136.,
+                    radius: 13.,
+                }
+                .rounded(),
+                b,
+            );
+            for (i, &(x, y, w, h, label)) in BUTTONS.iter().enumerate().skip(MENU_START) {
+                if hover.0 == Some(i) || hover.1 == Some(i) {
+                    b.SetColor(&color(1., 1., 1., 0.12));
+                    rt.FillRoundedRectangle(
+                        &Capsule {
+                            x: c.x + x,
+                            y,
+                            w,
+                            h,
+                            radius: 9.,
+                        }
+                        .rounded(),
+                        b,
+                    );
+                }
+                self.text(label, rect(c.x + x + 10., y, w - 20., h), 12., false, s)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn equalizer(
         &self,
         rt: &ID2D1RenderTarget,
         x: f32,
         y: f32,
-        time: f32,
         playing: bool,
     ) -> Result<()> {
         unsafe {
             let brush = rt.CreateSolidColorBrush(&self.warm_color(0.8), None)?;
             for i in 0..4 {
                 let h = if playing {
-                    5. + 13. * (0.5 + 0.5 * (time * (3.4 + i as f32 * 0.43) + i as f32 * 1.7).sin())
+                    3. + 15. * self.indicators.bands[i]
                 } else {
                     3.
                 };
@@ -76,7 +254,6 @@ impl Renderer {
         x: f32,
         y: f32,
         playing: bool,
-        s: &Settings,
     ) -> Result<()> {
         unsafe {
             let brush = rt.CreateSolidColorBrush(&self.warm_color(0.85), None)?;
@@ -158,69 +335,19 @@ impl Renderer {
                     ],
                     &brush,
                 )?,
-                3 | 4 => {
-                    line((-4., 0.), (4., 0.));
-                    if index == 4 {
-                        line((0., -4.), (0., 4.));
-                    }
-                }
-                6 => {
-                    for dy in [-5., 0., 5.] {
-                        line((-7., dy), (7., dy));
-                    }
-                    let dy = if s.behavior.mode == sirenuse_core::settings::BehaviorMode::Classic {
-                        5.
-                    } else {
-                        -5.
-                    };
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 {
-                                X: x + 2.,
-                                Y: y + dy,
+                MORE => {
+                    for dx in [-6., 0., 6.] {
+                        rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: Vector2 { X: x + dx, Y: y },
+                                radiusX: 1.8,
+                                radiusY: 1.8,
                             },
-                            radiusX: 2.7,
-                            radiusY: 2.7,
-                        },
-                        &brush,
-                    );
-                }
-                7 => {
-                    for i in 0..8 {
-                        let a = i as f32 * std::f32::consts::TAU / 8.;
-                        line((a.cos() * 5.5, a.sin() * 5.5), (a.cos() * 8., a.sin() * 8.));
+                            &brush,
+                        );
                     }
-                    rt.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 { X: x, Y: y },
-                            radiusX: 5.5,
-                            radiusY: 5.5,
-                        },
-                        &brush,
-                        1.7,
-                        &stroke,
-                    );
-                    rt.DrawEllipse(
-                        &D2D1_ELLIPSE {
-                            point: Vector2 { X: x, Y: y },
-                            radiusX: 2.,
-                            radiusY: 2.,
-                        },
-                        &brush,
-                        1.5,
-                        &stroke,
-                    );
                 }
-                8 => {
-                    for i in 0..24 {
-                        let a = (i as f32 / 24. * 1.65 + 0.15) * std::f32::consts::PI;
-                        let b = ((i + 1) as f32 / 24. * 1.65 + 0.15) * std::f32::consts::PI;
-                        line((a.cos() * 7., a.sin() * 7.), (b.cos() * 7., b.sin() * 7.));
-                    }
-                    line((5., -7.), (5., -2.));
-                    line((5., -2.), (0., -2.));
-                }
-                9 => {
+                4 => {
                     line((-5., -5.), (5., 5.));
                     line((-5., 5.), (5., -5.));
                 }
