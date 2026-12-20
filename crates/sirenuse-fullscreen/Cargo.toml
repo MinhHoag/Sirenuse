@@ -1,0 +1,12 @@
+[package]
+name = "sirenuse-fullscreen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sirenuse-core.workspace = true
+sirenuse-island = { path = "../sirenuse-island" }
+windows.workspace = true
+windows-numerics = "0.3"
+image.workspace = true
