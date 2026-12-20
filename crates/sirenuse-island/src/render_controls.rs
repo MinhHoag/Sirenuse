@@ -235,7 +235,7 @@ impl Renderer {
             let brush = rt.CreateSolidColorBrush(&self.warm_color(0.8), None)?;
             for i in 0..4 {
                 let h = if playing {
-                    3. + 15. * self.indicators.bands[i]
+                    3. + 17. * self.indicators.bands[i].sqrt()
                 } else {
                     3.
                 };

@@ -1,4 +1,4 @@
-//! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
+﻿//! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
 pub mod lyrics;
 mod render_controls;
 use render_controls::{foreground, tint};
@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
+    core::{w, Interface, Result},
     Win32::{
         Foundation::*,
         Graphics::{
@@ -33,7 +34,6 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{Interface, Result, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -99,7 +99,7 @@ fn fitted(mut c: Capsule, width: f32, height: f32) -> Capsule {
 fn notch(c: Capsule) -> Vec<Vector2> {
     let mut points = Vec::with_capacity(44);
     let r = c.radius.min(c.h * 0.5);
-    let lip = r.min(12.);
+    let lip = r.min(16.);
     let right = c.x + c.w;
     for (cx, cy, r, start, step) in [
         (c.x - lip, c.y + lip, lip, -1., 1.),
@@ -1424,9 +1424,9 @@ impl Renderer {
                     let mut shown = false;
                     if let Some(lyrics) = lyrics {
                         let mut preview = s.clone();
-                        preview.typography.font_size = s.typography.font_size.clamp(14., 16.);
+                        preview.typography.font_size = 18.5;
                         preview.typography.line_spacing = 1.;
-                        preview.typography.text_align = TextAlign::Left;
+                        preview.typography.text_align = TextAlign::Center;
                         preview.typography.single_line = false;
                         preview.typography.second_line =
                             sirenuse_core::settings::SecondLineMode::Off;
@@ -1532,19 +1532,15 @@ impl Renderer {
                     {
                         let (_, metrics, subtitle) =
                             self.lyric_metrics(lyrics, index, s, available)?;
-                        let w = subtitle
-                            .as_ref()
-                            .map_or(metrics.width, |(_, m)| metrics.width.max(m.width));
                         (
-                            w,
+                            metrics.width,
                             metrics.height + subtitle.map_or(0., |(_, m)| m.height + 2.),
                         )
                     } else {
                         (
                             self.lyric_layout(title, s.typography.font_size, s, 10000.)?
                                 .1
-                                .width
-                                .max(self.lyric_layout(&artist, 10., s, 10000.)?.1.width),
+                                .width,
                             s.typography.font_size * 1.35 + 14.,
                         )
                     };

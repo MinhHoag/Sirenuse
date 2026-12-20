@@ -210,11 +210,27 @@ impl Renderer {
         };
         let (alpha, _) = lyrics::transition(elapsed);
 
+        let mut neutral = s.clone();
+        neutral.typography.text_align = TextAlign::Center;
+        neutral.typography.duet_colors = false;
+        neutral.typography.text_color = TextColorMode::White;
+        let s = &neutral;
         let height = viewport.bottom - viewport.top;
         let view_width = viewport.right - viewport.left;
         let (size, metrics, subtitle) = self.lyric_metrics(lyrics, index, s, view_width)?;
         let main_height = metrics.height;
-        let content_height = main_height + subtitle.as_ref().map_or(0., |(_, m)| m.height + 2.);
+        let next = if self.content == IslandState::ExpandedDrawer {
+            lyrics.lines[index + 1..]
+                .iter()
+                .find(|l| !l.gap)
+                .map(|line| self.layout_lines(&line.text, 12., s, view_width, 1))
+                .transpose()?
+        } else {
+            None
+        };
+        let content_height = main_height
+            + subtitle.as_ref().map_or(0., |(_, m)| m.height + 2.)
+            + next.as_ref().map_or(0., |(_, m)| m.height + 6.);
         let y = viewport.top + ((height - content_height) * 0.5).max(0.);
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
@@ -238,27 +254,6 @@ impl Renderer {
             std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
             // Always pop the text clip, including a failed DirectWrite allocation.
             let result = (|| -> Result<()> {
-                if self.content == IslandState::ExpandedDrawer {
-                    let prev = lyrics.lines[..index].iter().rev().find(|l| !l.gap);
-                    let next = lyrics.lines[index + 1..].iter().find(|l| !l.gap);
-                    let brush = &self.lyric_brushes[1];
-                    brush.SetColor(&self.warm_color(0.49));
-                    for (neighbor, top) in [(prev, y - 19.), (next, y + main_height + 1.)] {
-                        if let Some(cue) = neighbor {
-                            let (layout, _) =
-                                self.layout_lines(&cue.text, 11., s, view_width, 1)?;
-                            rt.DrawTextLayout(
-                                Vector2 {
-                                    X: viewport.left,
-                                    Y: top,
-                                },
-                                &layout,
-                                brush,
-                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            );
-                        }
-                    }
-                }
                 if line.gap {
                     let p = lyrics::progress(pos, line.time_ms, line.end_ms);
                     let center = (viewport.left + viewport.right) * 0.5;
@@ -282,9 +277,22 @@ impl Renderer {
                     }
                 } else {
                     self.draw_lyric_line(line, viewport, y, size, s, pos, time, alpha, 0.)?;
+                    if let Some((layout, metrics)) = next {
+                        let brush = &self.lyric_brushes[1];
+                        brush.SetColor(&color(1., 1., 1., alpha * 0.5));
+                        rt.DrawTextLayout(
+                            Vector2 {
+                                X: viewport.left + (view_width - metrics.layoutWidth).max(0.) * 0.5,
+                                Y: y + main_height + 6.,
+                            },
+                            &layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        );
+                    }
                     if let Some((layout, metrics)) = subtitle {
                         let brush = &self.lyric_brushes[1];
-                        brush.SetColor(&self.warm_color(0.58));
+                        brush.SetColor(&color(1., 1., 1., alpha * 0.58));
                         rt.DrawTextLayout(
                             Vector2 {
                                 X: viewport.left + (view_width - metrics.layoutWidth).max(0.) * 0.5,
@@ -332,7 +340,7 @@ impl Renderer {
             let width = metrics.layoutWidth;
             let x = viewport.left + (view_width - width).max(0.) * 0.5 - pan;
             let origin = Vector2 { X: x, Y: y };
-            let mut hi = self.warm_color(alpha);
+            let mut hi = color(1., 1., 1., alpha);
             if s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right {
                 hi = tint(s, &self.palette);
                 hi.a = alpha;
