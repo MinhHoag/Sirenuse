@@ -29,6 +29,8 @@ pub enum MediaCommand {
 pub enum IpcRequest {
     Status,
     GetState,
+    Preview { enabled: bool },
+    Stage { revision: u64 },
     PatchSettings {
         patch: serde_json::Value,
     },
@@ -71,6 +73,14 @@ pub enum IpcResponse {
     Ok,
     Status {
         status: DaemonStatus,
+    },
+    Stage {
+        status: DaemonStatus,
+        revision: u64,
+        lyrics: Option<crate::model::Lyrics>,
+        art: Option<Vec<u8>>,
+        settings: Option<Settings>,
+        lyric_position_ms: u64,
     },
     State {
         status: DaemonStatus,

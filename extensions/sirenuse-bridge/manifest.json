@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Sirenuse timing",
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "description": "Send the current song and playback time from Spotify Web or YouTube Music to Sirenuse on this computer.",
+  "permissions": ["storage"],
+  "background": { "service_worker": "worker.js" },
+  "options_ui": { "page": "options.html", "open_in_tab": false },
+  "content_scripts": [{
+    "matches": ["https://music.youtube.com/*", "https://open.spotify.com/*"],
+    "js": ["timing.js"]
+  }]
+}

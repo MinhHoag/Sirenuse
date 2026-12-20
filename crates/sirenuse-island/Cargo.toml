@@ -10,3 +10,4 @@ sirenuse-core.workspace = true
 windows.workspace = true
 windows-numerics = "0.3"
 image.workspace = true
+unicode-segmentation = "1"

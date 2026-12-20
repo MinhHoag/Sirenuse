@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod bridge;
 mod lyrics;
 use sirenuse_core::{
     clock::{OffsetStore, PlaybackClock},
@@ -115,10 +116,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 return sirenuse_settings::run_settings_window();
             }
             "--fullscreen" => {
-                println!(
-                    "Sirenuse Fullscreen arrives in Milestone 3. Use Alt+I for island controls."
-                );
-                return Ok(());
+                return sirenuse_fullscreen::run();
             }
             "--status" => IpcRequest::Status,
             "--shutdown" => IpcRequest::Shutdown,
@@ -144,7 +142,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match response {
             IpcResponse::Status { status } => println!("{}", serde_json::to_string(&status)?),
             IpcResponse::Error { message } => return Err(message.into()),
-            IpcResponse::State { .. } => {}
+            IpcResponse::State { .. } | IpcResponse::Stage { .. } => {}
             IpcResponse::Ok => {}
         }
         return Ok(());
@@ -297,6 +295,13 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut refresh_lyrics = false;
     let mut import_lyrics = None;
     let mut motion_time = 0.;
+    let mut bridge = bridge::Bridge::new(settings.lyrics.bridge_port);
+    let mut revision = 1u64;
+    let mut preview_start: Option<Instant> = None;
+    let sample = preview_lyrics();
+    let mut audio = sirenuse_win::audio::Analyzer::new();
+    let mut privacy = (None, false);
+    let mut privacy_due = start;
     let mut last_hover = island.hover();
     let mut output = PolicyOutput {
         state: IslandState::Hidden,
@@ -308,10 +313,14 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         let now = Instant::now();
         let dt = now.duration_since(previous);
         previous = now;
-        if snapshot.status == PlaybackStatus::Playing {
+        if snapshot.status == PlaybackStatus::Playing || preview_start.is_some() {
             motion_time += dt.as_secs_f32();
         }
         if settings != applied {
+            revision += 1;
+            if settings.lyrics.bridge_port != applied.lyrics.bridge_port {
+                bridge = bridge::Bridge::new(settings.lyrics.bridge_port);
+            }
             worker.set_preferred_players(settings.system.preferred_players.clone());
             failed_hotkeys = tray.set_hotkeys(&settings.behavior.hotkeys);
             for combo in &failed_hotkeys {
@@ -353,7 +362,8 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                             true,
                         );
                     }
-                    if changed {
+                    if track_changed {
+                        revision += 1;
                         track_animation_until = now + Duration::from_millis(300);
                         art = None;
                     }
@@ -366,10 +376,19 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 SmtcEvent::Artwork { track, bytes } => {
                     if track.key() == snapshot.track.key() {
                         art = bytes;
+                        revision += 1;
                         island.dirty = true;
                     }
                 }
             }
+        }
+        let position = bridge
+            .position(&snapshot, now)
+            .unwrap_or_else(|| clock.position_ms(now));
+        if snapshot.status == PlaybackStatus::Playing
+            || preview_start.is_some_and(|at| now.duration_since(at) > Duration::from_secs(300))
+        {
+            preview_start = None;
         }
         let mut requests = Vec::new();
         for action in tray_rx.try_iter() {
@@ -412,72 +431,88 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 Action::ResetOffset => requests.push(IpcRequest::ResetOffset),
                 Action::Mode => requests.push(IpcRequest::ToggleMode),
                 Action::Settings => launch("--settings"),
+                Action::Fullscreen => launch("--fullscreen"),
+                Action::Audio => sirenuse_win::audio::show_menu(),
                 Action::RefetchLyrics => requests.push(IpcRequest::RefetchLyrics),
             }
         }
         let mut incoming: Vec<_> = ipc_rx.try_iter().map(|(r, tx)| (r, Some(tx))).collect();
         incoming.extend(requests.into_iter().map(|r| (r, None)));
         for (request, reply) in incoming {
-            let mutation = !matches!(request, IpcRequest::Status | IpcRequest::GetState);
+            let stage = match request {
+                IpcRequest::Stage { revision } => Some(revision),
+                _ => None,
+            };
+            let mutation =
+                stage.is_none() && !matches!(request, IpcRequest::Status | IpcRequest::GetState);
             let get_state = matches!(request, IpcRequest::GetState);
             let response = match request {
-                IpcRequest::Status | IpcRequest::GetState => IpcResponse::Status {
-                    status: DaemonStatus {
-                        click_through: output.click_through,
-                        mode: settings.behavior.mode,
-                        fps_cap: settings.appearance.fps_cap,
-                        duration_ms: snapshot.track.duration_ms,
-                        lyrics_status: lyrics_worker.status.into(),
-                        lyrics_source: lyrics_worker
-                            .lyrics
-                            .as_ref()
-                            .and_then(|l| l.source.as_ref())
-                            .map(|s| s.provider.clone()),
-                        lyrics_sync: lyrics_worker
-                            .lyrics
-                            .as_ref()
-                            .map(|l| format!("{:?}", l.sync).to_lowercase())
-                            .unwrap_or("none".into()),
-                        lyrics_line_count: lyrics_worker
-                            .lyrics
-                            .as_ref()
-                            .map_or(0, |l| l.lines.len()),
-                        active_line_text: lyrics_worker.lyrics.as_ref().and_then(|l| {
-                            l.line_index_at(effective_position(
-                                island.preview_position(
-                                    snapshot.track.duration_ms,
-                                    clock.position_ms(now),
-                                ),
-                                &offsets,
-                                &settings,
-                                &snapshot.track.key(),
-                            ))
-                            .map(|i| l.lines[i].text.clone())
-                        }),
-                        hotkey_status: HotkeyStatus {
-                            toggle_controls: !failed_hotkeys
-                                .contains(&settings.behavior.hotkeys.toggle_controls),
-                            toggle_fullscreen: !failed_hotkeys
-                                .contains(&settings.behavior.hotkeys.toggle_fullscreen),
+                IpcRequest::Preview { enabled } => {
+                    if enabled && snapshot.status == PlaybackStatus::Playing {
+                        IpcResponse::Error {
+                            message: "Pause playback to preview the island".into(),
+                        }
+                    } else {
+                        preview_start = enabled.then_some(now);
+                        IpcResponse::Ok
+                    }
+                }
+                IpcRequest::Status | IpcRequest::GetState | IpcRequest::Stage { .. } => {
+                    IpcResponse::Status {
+                        status: DaemonStatus {
+                            click_through: output.click_through,
+                            mode: settings.behavior.mode,
+                            fps_cap: settings.appearance.fps_cap,
+                            duration_ms: snapshot.track.duration_ms,
+                            lyrics_status: lyrics_worker.status.into(),
+                            lyrics_source: lyrics_worker
+                                .lyrics
+                                .as_ref()
+                                .and_then(|l| l.source.as_ref())
+                                .map(|s| s.provider.clone()),
+                            lyrics_sync: lyrics_worker
+                                .lyrics
+                                .as_ref()
+                                .map(|l| format!("{:?}", l.sync).to_lowercase())
+                                .unwrap_or("none".into()),
+                            lyrics_line_count: lyrics_worker
+                                .lyrics
+                                .as_ref()
+                                .map_or(0, |l| l.lines.len()),
+                            active_line_text: lyrics_worker.lyrics.as_ref().and_then(|l| {
+                                l.line_index_at(effective_position(
+                                    island.preview_position(snapshot.track.duration_ms, position),
+                                    &offsets,
+                                    &settings,
+                                    &snapshot.track.key(),
+                                ))
+                                .map(|i| l.lines[i].text.clone())
+                            }),
+                            hotkey_status: HotkeyStatus {
+                                toggle_controls: !failed_hotkeys
+                                    .contains(&settings.behavior.hotkeys.toggle_controls),
+                                toggle_fullscreen: !failed_hotkeys
+                                    .contains(&settings.behavior.hotkeys.toggle_fullscreen),
+                            },
+                            pid: std::process::id(),
+                            version: env!("CARGO_PKG_VERSION").into(),
+                            track: if snapshot.track.title.is_empty() {
+                                None
+                            } else {
+                                Some(snapshot.track.clone())
+                            },
+                            playback: snapshot.status,
+                            position_ms: position,
+                            island: output.state,
+                            lyrics_provider: lyrics_worker
+                                .lyrics
+                                .as_ref()
+                                .and_then(|l| l.source.as_ref())
+                                .map(|s| s.provider.clone()),
+                            offset_ms: resolved_offset(&offsets, &settings, &snapshot.track.key()),
                         },
-                        pid: std::process::id(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        track: if snapshot.track.title.is_empty() {
-                            None
-                        } else {
-                            Some(snapshot.track.clone())
-                        },
-                        playback: snapshot.status,
-                        position_ms: clock.position_ms(now),
-                        island: output.state,
-                        lyrics_provider: lyrics_worker
-                            .lyrics
-                            .as_ref()
-                            .and_then(|l| l.source.as_ref())
-                            .map(|s| s.provider.clone()),
-                        offset_ms: resolved_offset(&offsets, &settings, &snapshot.track.key()),
-                    },
-                },
+                    }
+                }
                 IpcRequest::Shutdown | IpcRequest::Quit => {
                     quit = true;
                     IpcResponse::Ok
@@ -601,7 +636,27 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 }
             };
             island.dirty |= mutation;
-            let response = if get_state {
+            let response = if let (Some(last), IpcResponse::Status { status }) = (stage, &response)
+            {
+                let changed = last != revision;
+                IpcResponse::Stage {
+                    status: status.clone(),
+                    revision,
+                    lyrics: if changed {
+                        lyrics_worker.lyrics.clone()
+                    } else {
+                        None
+                    },
+                    art: if changed { art.clone() } else { None },
+                    settings: changed.then(|| settings.clone()),
+                    lyric_position_ms: effective_position(
+                        position,
+                        &offsets,
+                        &settings,
+                        &snapshot.track.key(),
+                    ),
+                }
+            } else if get_state {
                 if let IpcResponse::Status { status } = response {
                     IpcResponse::State {
                         status,
@@ -644,10 +699,16 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             right: island.origin.0 + ((c.x + c.w) * scale) as i32,
             bottom: island.origin.1 + ((c.y + c.h) * scale) as i32,
         };
+        let preview = preview_start.map(|at| now.duration_since(at).as_millis() as u64 % 12000);
+        let display_status = if preview.is_some() {
+            PlaybackStatus::Playing
+        } else {
+            snapshot.status
+        };
         output = policy.step(
             &PolicyInput {
                 now_ms: start.elapsed().as_millis() as u64,
-                status: snapshot.status,
+                status: display_status,
                 cursor: CursorSample {
                     x: cursor.x,
                     y: cursor.y,
@@ -665,10 +726,20 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             },
             &settings,
         );
+        if preview.is_some()
+            && output.state == IslandState::ThinLip
+            && settings.behavior.mode == BehaviorMode::Classic
+            && !screen(pill).contains(cursor.x, cursor.y)
+            && fullscreen::detect_fullscreen() == FullscreenKind::None
+        {
+            output.state = IslandState::LyricsPill;
+            output.click_through = true;
+        }
         toggle = false;
         changed = false;
         if settings.lyrics.providers != lyric_settings.lyrics.providers
             || settings.lyrics.quality_target != lyric_settings.lyrics.quality_target
+            || settings.lyrics.translation_language != lyric_settings.lyrics.translation_language
             || settings.typography.second_line != lyric_settings.typography.second_line
         {
             fetch_lyrics = true;
@@ -686,21 +757,46 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             refresh_lyrics = false;
             island.dirty = true;
         }
-        island.dirty |= lyrics_worker.poll();
-        island.set_lyrics(
-            lyrics_worker.lyrics.as_ref(),
-            lyrics_worker.status,
-            &settings,
+        if lyrics_worker.poll() {
+            revision += 1;
+            island.dirty = true;
+        }
+        if preview.is_some() {
+            island.set_lyrics(Some(&sample), "loaded", &settings);
+        } else {
+            island.set_lyrics(
+                lyrics_worker.lyrics.as_ref(),
+                lyrics_worker.status,
+                &settings,
+            );
+        }
+        let visible = matches!(
+            output.state,
+            IslandState::LyricsPill | IslandState::SongPeek | IslandState::ExpandedDrawer
+        );
+        let bands = audio.update(
+            visible
+                && settings.appearance.show_waveform
+                && snapshot.status == PlaybackStatus::Playing,
+            settings.system.wasapi_sensitivity,
+        );
+        if now >= privacy_due
+            && (settings.system.show_mic_indicator || settings.system.show_camera_indicator)
+        {
+            privacy = sirenuse_win::privacy::read();
+            privacy_due = now + Duration::from_secs(2);
+        }
+        island.set_indicators(
+            bands,
+            privacy.0.filter(|_| settings.system.show_mic_indicator),
+            privacy.1 && settings.system.show_camera_indicator,
         );
         let animating = island.update(output, &settings, dt);
         let hover = island.hover();
         island.dirty |= hover != last_hover;
         last_hover = hover;
-        let moving = matches!(
-            output.state,
-            IslandState::LyricsPill | IslandState::SongPeek | IslandState::ExpandedDrawer
-        ) && (now < track_animation_until
-            || snapshot.status == PlaybackStatus::Playing);
+        let moving =
+            visible && (now < track_animation_until || display_status == PlaybackStatus::Playing);
         let frame_interval = Duration::from_secs_f64(1. / settings.appearance.fps_cap as f64);
         if (island.dirty || moving || animating) && now.duration_since(last_frame) >= frame_interval
         {
@@ -708,9 +804,15 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 &settings,
                 output,
                 &snapshot.track,
-                snapshot.status,
-                island.preview_position(snapshot.track.duration_ms, clock.position_ms(now)),
-                resolved_offset(&offsets, &settings, &snapshot.track.key()),
+                display_status,
+                preview.unwrap_or_else(|| {
+                    island.preview_position(snapshot.track.duration_ms, position)
+                }),
+                if preview.is_some() {
+                    0
+                } else {
+                    resolved_offset(&offsets, &settings, &snapshot.track.key())
+                },
                 None,
                 art.as_deref(),
                 motion_time,
@@ -735,6 +837,22 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     drop(island);
     drop(worker);
     Ok(restart)
+}
+
+fn preview_lyrics() -> sirenuse_core::model::Lyrics {
+    let mut lyrics = sirenuse_core::lrc::parse_lrc(
+        "[00:00.00]<00:00.00>Light <00:00.65>on <00:01.10>the <00:01.55>water\n[00:03.00]<00:03.00>Follow <00:03.85>the <00:04.40>sound\n[00:06.00]<00:06.00>Out <00:06.65>to <00:07.10>the <00:07.65>islands\n[00:09.00]<00:09.00>And <00:09.70>back <00:10.45>again",
+        12000,
+    );
+    for (line, text) in lyrics.lines.iter_mut().zip([
+        "Luz sobre el agua",
+        "Sigue el sonido",
+        "Hacia las islas",
+        "Y de vuelta",
+    ]) {
+        line.translated = Some(text.into());
+    }
+    lyrics
 }
 
 fn resolved_offset(

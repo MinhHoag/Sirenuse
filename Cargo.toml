@@ -5,6 +5,7 @@ members = [
     "crates/sirenuse-win",
     "crates/sirenuse-island",
     "crates/sirenuse-settings",
+    "crates/sirenuse-fullscreen",
 ]
 resolver = "3"
 
@@ -75,7 +76,10 @@ sirenuse-core.workspace = true
 sirenuse-win.workspace = true
 sirenuse-island = { path = "crates/sirenuse-island" }
 sirenuse-lyrics = { path = "crates/sirenuse-lyrics" }
+sirenuse-fullscreen = { path = "crates/sirenuse-fullscreen" }
 sirenuse-settings = { path = "crates/sirenuse-settings" }
+serde.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 windows.workspace = true
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

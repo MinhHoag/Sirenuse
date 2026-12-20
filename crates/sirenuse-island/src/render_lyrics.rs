@@ -1,4 +1,5 @@
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
 
 impl Renderer {
     pub(super) fn lyric_layout(
@@ -401,7 +402,7 @@ impl Renderer {
                 let split = s.typography.word_animation == WordAnimation::Typewriter
                     || (s.typography.word_animation == WordAnimation::Wave && long);
                 let segments: Vec<(u32, u32, f32)> = if split {
-                    let count = word.text.trim().chars().count();
+                    let count = word.text.trim().graphemes(true).count();
                     let wave = if s.typography.word_animation == WordAnimation::Typewriter {
                         1.1
                     } else {
@@ -410,10 +411,10 @@ impl Renderer {
                     let mut at = start;
                     word.text
                         .trim()
-                        .chars()
+                        .graphemes(true)
                         .enumerate()
                         .map(|(j, ch)| {
-                            let n = ch.len_utf16() as u32;
+                            let n = ch.encode_utf16().count() as u32;
                             let item = (
                                 at,
                                 n,

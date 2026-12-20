@@ -351,9 +351,9 @@ mod tests {
         let mut p = SmartPolicy::default();
         let out = p.step(&input(0, at(960, 0)), &s);
         assert_eq!(out.state, IslandState::ThinLip);
-        assert_eq!(out.next_timer_ms, Some(180));
+        assert_eq!(out.next_timer_ms, Some(140));
         assert_eq!(p.step(&input(100, at(960, 1)), &s).state, IslandState::ThinLip);
-        let out = p.step(&input(180, at(960, 1)), &s);
+        let out = p.step(&input(140, at(960, 1)), &s);
         assert_eq!(out.state, IslandState::ExpandedDrawer);
         assert!(!out.click_through);
         assert_eq!(out.target_opacity, 1.0);

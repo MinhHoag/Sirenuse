@@ -46,7 +46,6 @@ pub enum TrayAction {
     RefetchLyrics,
     Restart,
     Quit,
-    /// Hotkey only (`Hotkeys::toggle_fullscreen`).
     ToggleFullscreen,
 }
 
@@ -73,6 +72,7 @@ struct State {
     on_action: RefCell<Box<dyn FnMut(TrayAction)>>,
     mode: Cell<BehaviorMode>,
     controls_hotkey: RefCell<String>,
+    fullscreen_hotkey: RefCell<String>,
     icon: HICON,
     taskbar_created: u32,
 }
@@ -108,6 +108,7 @@ impl Tray {
                 on_action: RefCell::new(Box::new(on_action)),
                 mode: Cell::new(mode),
                 controls_hotkey: RefCell::new(Hotkeys::default().toggle_controls),
+                fullscreen_hotkey: RefCell::new(Hotkeys::default().toggle_fullscreen),
                 icon: create_icon(size)?,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
@@ -152,6 +153,7 @@ impl Tray {
     /// (Re)registers both global hotkeys. Returns the combos that could not be registered
     /// (unparseable or already taken by another app).
     pub fn set_hotkeys(&self, hotkeys: &Hotkeys) -> Vec<String> {
+        self.state.fullscreen_hotkey.replace(hotkeys.toggle_fullscreen.clone());
         self.state.controls_hotkey.replace(hotkeys.toggle_controls.clone());
         [(HOTKEY_CONTROLS, &hotkeys.toggle_controls), (HOTKEY_FULLSCREEN, &hotkeys.toggle_fullscreen)]
             .into_iter()
@@ -228,20 +230,22 @@ fn add_icon(hwnd: HWND, icon: HICON) {
 
 fn show_menu(hwnd: HWND, st: &State, at: POINT) {
     let mode = match st.mode.get() {
-        BehaviorMode::InvertedSmart => "Mode: Inverted Smart",
-        BehaviorMode::Classic => "Mode: Classic",
+        BehaviorMode::InvertedSmart => "Auto-dodge tabs (switch mode)",
+        BehaviorMode::Classic => "Click or hover (switch mode)",
     };
     let controls = format!("Toggle Controls ({})", st.controls_hotkey.borrow());
-    let items: [Option<(TrayAction, &str)>; 12] = [
+    let stage = format!("Fullscreen lyrics ({})", st.fullscreen_hotkey.borrow());
+    let items: [Option<(TrayAction, &str)>; 13] = [
         Some((TrayAction::OpenSettings, "Settings...")),
         None,
         Some((TrayAction::ToggleControls, &controls)),
+        Some((TrayAction::ToggleFullscreen, &stage)),
         Some((TrayAction::ToggleMode, mode)),
         None,
         Some((TrayAction::OffsetMinus, "Offset -100ms")),
         Some((TrayAction::OffsetPlus, "Offset +100ms")),
         Some((TrayAction::ResetOffset, "Reset Offset")),
-        Some((TrayAction::RefetchLyrics, "Refetch Lyrics")),
+        Some((TrayAction::RefetchLyrics, "Find lyrics again")),
         None,
         Some((TrayAction::Restart, "Restart Sirenuse")),
         Some((TrayAction::Quit, "Quit")),
@@ -320,32 +324,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Monochrome Sirenuse mark: a white island pill with three lyric bars cut out and a
 /// soft dark rim so it reads on light taskbars. Straight-alpha BGRA, top-down rows.
 pub fn icon_pixels(size: i32) -> Vec<u32> {
-    let s = size as f32;
-    let rounded_box = |px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32| {
-        let r = hw.min(hh);
-        let qx = (px - cx).abs() - hw + r;
-        let qy = (py - cy).abs() - hh + r;
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-    };
-    let cover = |d: f32| (0.5 - d).clamp(0.0, 1.0);
-    let mut out = Vec::with_capacity((size * size) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let pill = rounded_box(px, py, s * 0.5, s * 0.5, s * 0.46, s * 0.24);
-            let bars = [(-0.18, 0.07), (0.0, 0.13), (0.18, 0.09)]
-                .iter()
-                .map(|&(dx, hh)| rounded_box(px, py, s * (0.5 + dx), s * 0.5, s * 0.045, s * hh))
-                .fold(f32::MAX, f32::min);
-            let white = cover(pill) * (1.0 - cover(bars));
-            let rim = (cover(pill - 1.0) - cover(pill)).max(0.0) * 0.55;
-            let a = white + rim * (1.0 - white);
-            let c = if a > 0.0 { (255.0 * white + 25.0 * rim * (1.0 - white)) / a } else { 0.0 };
-            let (a, c) = ((a * 255.0).round() as u32, c.round() as u32);
-            out.push(a << 24 | c << 16 | c << 8 | c);
-        }
-    }
-    out
+    sirenuse_core::icon_rgba(size as u32).chunks_exact(4)
+        .map(|p| u32::from_le_bytes([p[2], p[1], p[0], p[3]])).collect()
 }
 
 fn create_icon(size: i32) -> Result<HICON> {

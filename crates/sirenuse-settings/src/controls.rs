@@ -314,6 +314,7 @@ pub fn provider(
     let (name, info) = match id {
         "paxsenix" => ("Apple Music", "Via Paxsenix"),
         "lyricsplus" => ("Apple Music (LyricsPlus)", "Via LyricsPlus"),
+        "amll" => ("AMLL", "Community word timing for Apple Music tracks"),
         "musixmatch" => ("Musixmatch", "Line and word timing"),
         "lrclib" => ("LRCLIB", "Community lyrics and line timing"),
         "unison" => ("Unison", "Community TTML lyrics"),

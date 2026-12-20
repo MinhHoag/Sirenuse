@@ -7,7 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Known lyrics providers in default priority order.
-pub const KNOWN_PROVIDERS: [&str; 6] = ["paxsenix", "lyricsplus", "unison", "musixmatch", "netease", "lrclib"];
+pub const KNOWN_PROVIDERS: [&str; 7] = ["lyricsplus", "paxsenix", "amll", "unison", "musixmatch", "netease", "lrclib"];
 pub const FPS_CAPS: [u32; 3] = [15, 30, 60];
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -75,8 +75,8 @@ impl Default for BehaviorSettings {
             mode: BehaviorMode::InvertedSmart,
             fullscreen_rule: FullscreenRule::Hide,
             dodge_zone_px: 48,
-            edge_trigger_px: 2,
-            dwell_open_ms: 180,
+            edge_trigger_px: 4,
+            dwell_open_ms: 140,
             leave_retract_ms: 180,
             return_delay_ms: 220,
             pause_retract_sec: 3,
@@ -120,6 +120,7 @@ pub enum AccentMode {
 #[serde(default)]
 pub struct AppearanceSettings {
     pub theme: ThemeMode,
+    pub attached: bool,
     pub pill_width: u32,
     pub pill_height: u32,
     pub pill_radius: u32,
@@ -140,6 +141,7 @@ impl Default for AppearanceSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::Dark,
+            attached: false,
             pill_width: 420,
             pill_height: 44,
             pill_radius: 22,
@@ -257,6 +259,7 @@ pub struct LyricsSettings {
     pub global_offset_ms: i32,
     /// Localhost port of the browser timing bridge.
     pub bridge_port: u16,
+    pub translation_language: String,
 }
 
 impl Default for LyricsSettings {
@@ -266,6 +269,7 @@ impl Default for LyricsSettings {
             quality_target: QualityTarget::Word,
             global_offset_ms: 0,
             bridge_port: 47821,
+            translation_language: "en".into(),
         }
     }
 }
@@ -352,6 +356,11 @@ impl Settings {
         t.font_weight = t.font_weight.clamp(100, 900);
 
         let l = &mut self.lyrics;
+        // Upgrade the old built-in order only. Keep custom ordering and opt-outs intact.
+        if l.providers.iter().all(|p| p.enabled) && l.providers.iter().map(|p| p.id.as_str())
+            .eq(["paxsenix", "lyricsplus", "unison", "musixmatch", "netease", "lrclib"]) {
+            l.providers = LyricsSettings::default().providers;
+        }
         let mut seen = Vec::new();
         l.providers.retain(|p| KNOWN_PROVIDERS.contains(&p.id.as_str()) && !seen.contains(&p.id) && {
             seen.push(p.id.clone());
@@ -364,6 +373,13 @@ impl Settings {
         }
         l.global_offset_ms = clamp_offset(l.global_offset_ms as i64);
         l.bridge_port = l.bridge_port.max(1024);
+        if !(2..=10).contains(&l.translation_language.len())
+            || !l.translation_language.split('-').all(|part| {
+                (2..=4).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic())
+            })
+        {
+            l.translation_language = "en".into();
+        }
 
         let s = &mut self.system;
         let mut players: Vec<String> = Vec::new();
@@ -379,6 +395,16 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn older_settings_gain_preview_defaults_and_safe_translation() {
+        let mut s: Settings = serde_json::from_str(r#"{"lyrics":{"translation_language":"invalid&x"},"appearance":{"pill_width":501}}"#).unwrap();
+        s.validate();
+        assert_eq!(s.appearance.pill_width, 501);
+        assert!(!s.appearance.attached);
+        assert_eq!(s.lyrics.translation_language, "en");
+        assert_eq!(s.behavior.edge_trigger_px, 4);
+    }
+
     use super::*;
 
     #[test]
@@ -387,7 +413,7 @@ mod tests {
         assert_eq!(s.behavior.mode, BehaviorMode::InvertedSmart);
         assert_eq!(
             (s.behavior.dodge_zone_px, s.behavior.dwell_open_ms, s.behavior.leave_retract_ms, s.behavior.return_delay_ms),
-            (48, 180, 180, 220)
+            (48, 140, 180, 220)
         );
         assert_eq!(s.behavior.pause_retract_sec, 3);
         assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
@@ -476,7 +502,7 @@ mod tests {
         ];
         s.validate();
         let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["lrclib", "netease", "paxsenix", "lyricsplus", "unison", "musixmatch"]);
+        assert_eq!(ids, ["lrclib", "netease", "lyricsplus", "paxsenix", "amll", "unison", "musixmatch"]);
         assert!(!s.lyrics.providers[0].enabled);
     }
 
