@@ -93,6 +93,34 @@ fn candidate(title: &Value, artist: &Value, duration_ms: u64) -> Candidate {
     }
 }
 
+const SPOTIFY_SHORT_DELTA_MS: u64 = 10_000;
+const SPOTIFY_SHORT_TOLERANCE_MS: u64 = 1_500;
+
+pub fn is_spotify(track: &Track) -> bool {
+    track.source_app.to_ascii_lowercase().contains("spotify")
+}
+
+fn album_matches(track_album: &str, candidate_album: &str) -> bool {
+    let strip = |s: &str| {
+        let trimmed = s.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let base = if lower.ends_with(" - single") {
+            &trimmed[..trimmed.len() - " - single".len()]
+        } else if lower.ends_with(" - ep") {
+            &trimmed[..trimmed.len() - " - ep".len()]
+        } else {
+            trimmed
+        };
+        normalize_title(base)
+    };
+    let wanted = normalize_title(track_album);
+    !wanted.is_empty() && wanted == strip(candidate_album)
+}
+
+fn apple_id_key(track: &Track) -> String {
+    format!("{}|{}|{}", name_key(track), track.album, track.duration_ms)
+}
+
 impl Providers {
     pub fn new(data_dir: &std::path::Path) -> Result<Self, reqwest::Error> {
         let token_path = data_dir.join("cache/musixmatch-token.json");
@@ -190,28 +218,30 @@ impl Providers {
         result
     }
 
+    async fn itunes_search(&self, track: &Track, country: &str) -> Result<Option<Value>, ProviderError> {
+        if self.paused("itunes") {
+            return Err(ProviderError::skipped("iTunes backoff active"));
+        }
+        self.json(
+            "itunes",
+            self.client.get("https://itunes.apple.com/search").query(&[
+                ("term", format!("{} {}", track.title, primary(track))),
+                ("entity", "song".into()),
+                ("country", country.into()),
+                ("limit", "15".into()),
+            ]),
+        )
+        .await
+    }
+
     async fn apple_id(&self, track: &Track) -> Result<Option<u64>, ProviderError> {
-        let key = format!("{}|{}|{}", name_key(track), track.album, track.duration_ms);
+        let key = apple_id_key(track);
         if let Some(id) = lock(&self.apple_ids).get(&key).copied() {
             return Ok(id);
         }
         let mut id = None;
         for country in ["us", "vn"] {
-            if self.paused("itunes") {
-                return Err(ProviderError::skipped("iTunes backoff active"));
-            }
-            let Some(search) = self
-                .json(
-                    "itunes",
-                    self.client.get("https://itunes.apple.com/search").query(&[
-                        ("term", format!("{} {}", track.title, primary(track))),
-                        ("entity", "song".into()),
-                        ("country", country.into()),
-                        ("limit", "15".into()),
-                    ]),
-                )
-                .await?
-            else {
+            let Some(search) = self.itunes_search(track, country).await? else {
                 continue;
             };
             id = pick_itunes_song(list(&search["results"]), track).and_then(|v| v["trackId"].as_u64());
@@ -225,6 +255,38 @@ impl Providers {
         }
         ids.insert(key, id);
         Ok(id)
+    }
+
+    /// Guarded fallback for Spotify SMTC durations reported ~10s shorter than Apple's catalog.
+    pub(crate) async fn spotify_retry_duration(&self, track: &Track) -> Result<Option<u64>, ProviderError> {
+        if !is_spotify(track) || track.duration_ms == 0 || track.album.trim().is_empty() {
+            return Ok(None);
+        }
+        for country in ["us", "vn"] {
+            let Some(search) = self.itunes_search(track, country).await? else {
+                continue;
+            };
+            let results = list(&search["results"]);
+            if pick_itunes_song(results, track).is_some() {
+                return Ok(None);
+            }
+            if let Some(song) = pick_itunes_spotify_short_song(results, track) {
+                let duration_ms = n(&song["trackTimeMillis"]);
+                if let Some(id) = song["trackId"].as_u64() {
+                    let retry_track = Track {
+                        duration_ms,
+                        ..track.clone()
+                    };
+                    let mut ids = lock(&self.apple_ids);
+                    if ids.len() >= 150 {
+                        ids.clear();
+                    }
+                    ids.insert(apple_id_key(&retry_track), Some(id));
+                }
+                return Ok(Some(duration_ms));
+            }
+        }
+        Ok(None)
     }
 
     async fn amll(&self, track: &Track) -> ProviderResult {
@@ -592,6 +654,39 @@ fn valid_token(token: &str) -> bool {
     !token.is_empty() && !token.starts_with("UpgradeOnly") && !token.chars().all(|c| c == '0')
 }
 
+pub fn pick_itunes_spotify_short_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Value> {
+    if !is_spotify(track) || track.duration_ms == 0 || track.album.trim().is_empty() {
+        return None;
+    }
+    if pick_itunes_song(songs, track).is_some() {
+        return None;
+    }
+    songs
+        .iter()
+        .filter(|v| {
+            let candidate_ms = n(&v["trackTimeMillis"]);
+            let Some(delta) = candidate_ms.checked_sub(track.duration_ms) else {
+                return false;
+            };
+            s(&v["kind"]) == "song"
+                && delta.abs_diff(SPOTIFY_SHORT_DELTA_MS) <= SPOTIFY_SHORT_TOLERANCE_MS
+                && title_matches(&track.title, s(&v["trackName"]))
+                && artist_matches(&track.artist, &[s(&v["artistName"]).into()])
+                && album_matches(&track.album, s(&v["collectionName"]))
+        })
+        .min_by(|a, b| {
+            let score = |v: &Value| {
+                let delta = n(&v["trackTimeMillis"]).saturating_sub(track.duration_ms);
+                (
+                    delta.abs_diff(SPOTIFY_SHORT_DELTA_MS),
+                    normalize_title(s(&v["trackName"])) != normalize_title(&track.title),
+                    normalize_title(s(&v["collectionName"])) != normalize_title(&track.album),
+                )
+            };
+            score(a).cmp(&score(b))
+        })
+}
+
 pub fn pick_itunes_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Value> {
     songs
         .iter()
@@ -734,10 +829,72 @@ mod tests {
             json!({"name":"Blinding Lights","artists":[{"name":"Alias"}],"duration":201000}),
             json!({"name":"Wrong","artists":[{"name":"The Weeknd"}],"duration":200040}),
         ];
-        assert_eq!(pick_netease_song(&songs, &track), None);
+        assert!(pick_netease_song(&songs, &track).is_none());
         assert!(!valid_token("UpgradeOnly123"));
         assert!(!valid_token("00000"));
         assert!(valid_token("abc123"));
+    }
+    #[test]
+    fn spotify_short_duration_match_and_guards() {
+        let base = Track {
+            title: "summer".into(),
+            artist: "raph".into(),
+            album: "summer".into(),
+            duration_ms: 122484,
+            source_app: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
+        };
+        let exact_album = vec![json!({"kind":"song","trackId":1,"trackName":"summer","artistName":"raph","collectionName":"summer","trackTimeMillis":132484})];
+        assert_eq!(pick_itunes_spotify_short_song(&exact_album, &base), Some(&exact_album[0]));
+        let single_album = vec![json!({"kind":"song","trackId":2,"trackName":"summer","artistName":"raph","collectionName":"summer - Single","trackTimeMillis":132484})];
+        assert_eq!(pick_itunes_spotify_short_song(&single_album, &base), Some(&single_album[0]));
+        let ep_album = vec![json!({"kind":"song","trackId":3,"trackName":"summer","artistName":"raph","collectionName":"summer - EP","trackTimeMillis":132484})];
+        assert_eq!(pick_itunes_spotify_short_song(&ep_album, &base), Some(&ep_album[0]));
+
+        // Prefer exact recording first when available.
+        let with_exact = vec![
+            json!({"kind":"song","trackId":10,"trackName":"summer","artistName":"raph","collectionName":"summer","trackTimeMillis":122484}),
+            json!({"kind":"song","trackId":11,"trackName":"summer","artistName":"raph","collectionName":"summer","trackTimeMillis":132484}),
+        ];
+        assert!(pick_itunes_spotify_short_song(&with_exact, &base).is_none());
+
+        // Reject non-Spotify source or empty album.
+        let non_spotify = Track {
+            source_app: "MusicBee.exe".into(),
+            ..base.clone()
+        };
+        assert!(pick_itunes_spotify_short_song(&exact_album, &non_spotify).is_none());
+        let no_album = Track {
+            album: "".into(),
+            ..base.clone()
+        };
+        assert!(pick_itunes_spotify_short_song(&exact_album, &no_album).is_none());
+
+        // Reject mismatched album, artist, or title.
+        for bad in [
+            json!({"kind":"song","trackId":4,"trackName":"summer","artistName":"raph","collectionName":"summer - Deluxe","trackTimeMillis":132484}),
+            json!({"kind":"song","trackId":5,"trackName":"summer","artistName":"raph","collectionName":"other","trackTimeMillis":132484}),
+            json!({"kind":"song","trackId":6,"trackName":"winter","artistName":"raph","collectionName":"summer","trackTimeMillis":132484}),
+            json!({"kind":"song","trackId":7,"trackName":"summer","artistName":"someone else","collectionName":"summer","trackTimeMillis":132484}),
+        ] {
+            assert!(pick_itunes_spotify_short_song(&[bad], &base).is_none());
+        }
+
+        // Reject unrelated durations.
+        for ms in [0u64, 112484, 122484, 127484, 130484, 134484, 142484, 152484] {
+            let song = json!({"kind":"song","trackId":8,"trackName":"summer","artistName":"raph","collectionName":"summer","trackTimeMillis":ms});
+            assert!(
+                pick_itunes_spotify_short_song(&[song], &base).is_none(),
+                "should reject duration {ms} for reported {}",
+                base.duration_ms
+            );
+        }
+
+        // Prefer delta closest to 10000ms.
+        let multi = vec![
+            json!({"kind":"song","trackId":20,"trackName":"summer","artistName":"raph","collectionName":"summer","trackTimeMillis":133484}),
+            json!({"kind":"song","trackId":21,"trackName":"summer","artistName":"raph","collectionName":"summer","trackTimeMillis":132500}),
+        ];
+        assert_eq!(pick_itunes_spotify_short_song(&multi, &base), Some(&multi[1]));
     }
     #[tokio::test]
     async fn http_backoff_is_independent_and_retry_after_is_clamped() {

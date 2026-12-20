@@ -47,7 +47,12 @@ impl Tick {
             || self.position > self.duration
             || !(0.1..=4.0).contains(&self.rate)
             || (track.duration_ms != 0 && track.duration_ms.abs_diff(self.duration) > 2500)
-            || TrackKey::new(&self.artist, &self.title) != track.key()
+            || (TrackKey::new(&self.artist, &self.title) != track.key()
+                && !(sirenuse_core::match_track::title_matches(&self.title, &track.title)
+                    && sirenuse_core::match_track::artist_matches(
+                        &track.artist,
+                        std::slice::from_ref(&self.artist),
+                    )))
         {
             return None;
         }
@@ -177,6 +182,10 @@ fn receive(stream: TcpStream, latest: Latest, stop: Arc<AtomicBool>) {
                     *slot = Some((Instant::now(), tick));
                 }
             }
+            Ok(Message::Close(_)) => {
+                let _ = ws.flush();
+                break;
+            }
             Ok(Message::Pong(_) | Message::Ping(_)) => {}
             _ => break,
         }
@@ -239,6 +248,7 @@ mod tests {
         ))
         .unwrap();
         ws.close(None).unwrap();
+        assert!(matches!(ws.read(), Ok(Message::Close(_))));
         server.join().unwrap();
         assert_eq!(latest.lock().unwrap().as_ref().unwrap().1.position, 41321);
     }

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 /// Words light up this early to hide frame latency.
 pub const MINI_LEAD_MS: i64 = 40;
-/// Coarse ticks within this distance of the extrapolated clock are ignored, so jitter never shows.
+/// Small drift is corrected over one second. Larger seeks re-anchor immediately.
 pub const DRIFT_TOLERANCE_MS: u64 = 300;
 /// `LastUpdatedTime` older than this is treated as unknown (bogus or skewed clock).
 pub const MAX_STAMP_AGE_MS: i64 = 24 * 60 * 60 * 1000;
@@ -22,6 +22,7 @@ pub struct PlaybackClock {
     status: PlaybackStatus,
     duration_ms: u64,
     anchor_pos_ms: u64,
+    correction_ms: i64,
     anchor_instant: Instant,
     /// Newest `LastUpdatedTime` applied to the current track.
     timeline_stamp: i64,
@@ -36,6 +37,7 @@ impl PlaybackClock {
             status: PlaybackStatus::Stopped,
             duration_ms: 0,
             anchor_pos_ms: 0,
+            correction_ms: 0,
             anchor_instant: now,
             timeline_stamp: 0,
             stale_stamp: None,
@@ -59,6 +61,9 @@ impl PlaybackClock {
         }
 
         let stamp = snap.last_updated_unix_ms;
+        if !new_track && stamp > 0 && stamp < self.timeline_stamp && self.status == snap.status {
+            return;
+        }
         let leftover = self.stale_stamp.is_some_and(|s| stamp > 0 && stamp <= s);
         if !leftover && snap.track.duration_ms > 0 {
             self.duration_ms = snap.track.duration_ms;
@@ -81,7 +86,12 @@ impl PlaybackClock {
         };
 
         let steady = !new_track && snap.status == PlaybackStatus::Playing && self.status == PlaybackStatus::Playing;
-        if steady && self.position_ms(now).abs_diff(target) <= DRIFT_TOLERANCE_MS {
+        let current = self.position_ms(now);
+        if steady && current.abs_diff(target) <= DRIFT_TOLERANCE_MS {
+            if current.abs_diff(target) > 35 {
+                self.anchor(current, now, snap.status);
+                self.correction_ms = target as i64 - current as i64;
+            }
             return;
         }
         self.anchor(target, now, snap.status);
@@ -93,7 +103,8 @@ impl PlaybackClock {
             return self.anchor_pos_ms;
         }
         let elapsed = now.saturating_duration_since(self.anchor_instant).as_millis() as u64;
-        self.clamp_end(self.anchor_pos_ms.saturating_add(elapsed))
+        let slew = self.correction_ms * elapsed.min(1000) as i64 / 1000;
+        self.clamp_end(self.anchor_pos_ms.saturating_add(elapsed).saturating_add_signed(slew))
     }
 
     /// Position used to pick lyric lines and words: lead plus resolved offset
@@ -103,6 +114,7 @@ impl PlaybackClock {
     }
 
     fn anchor(&mut self, pos: u64, now: Instant, status: PlaybackStatus) {
+        self.correction_ms = 0;
         self.anchor_pos_ms = pos;
         self.anchor_instant = now;
         self.status = status;
@@ -258,6 +270,9 @@ mod tests {
         let t1 = t0 + ms(1000);
         c.update(&snap("x", PlaybackStatus::Playing, 10_800, NOW_UNIX + 1000), t1, NOW_UNIX + 1000);
         assert_eq!(c.position_ms(t1), 11_000);
+        // Correct persistent 200 ms drift over a second without a visible jump.
+        assert_eq!(c.position_ms(t1 + ms(500)), 11_400);
+        assert_eq!(c.position_ms(t1 + ms(1000)), 11_800);
         // A seek far away re-anchors.
         c.update(&snap("x", PlaybackStatus::Playing, 60_000, NOW_UNIX + 1000), t1, NOW_UNIX + 1000);
         assert_eq!(c.position_ms(t1), 60_000);

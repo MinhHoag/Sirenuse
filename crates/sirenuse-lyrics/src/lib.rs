@@ -175,6 +175,86 @@ mod tests {
         assert_eq!(lyrics.lines[0].romanized.as_deref(), Some("saranghae"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[tokio::test]
+    async fn spotify_retry_bypasses_legacy_negative_cache_and_caches_match() {
+        let (engine, mut track, mut settings, dir) = setup();
+        track.album = "summer".into();
+        track.duration_ms = 122484;
+        track.source_app = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into();
+        settings.lyrics.providers.truncate(1);
+
+        settings.lyrics.quality_target=QualityTarget::Line;
+        // Pre-populate negative cache under legacy pre-fix key (without |spotify-retry-v1).
+        let legacy_key = format!(
+            "{}|{}|{}|{}",
+            name_key(&track),
+            track.album,
+            track.duration_ms,
+            serde_json::to_string(&settings.lyrics).unwrap_or_default()
+        );
+        lock(&engine.inner.cache).put(legacy_key, None).unwrap();
+
+        let retry_calls = Arc::new(AtomicUsize::new(0));
+        let rc = retry_calls.clone();
+        let mut stream = engine.resolve_with_retry(
+            track.clone(),
+            &settings,
+            |_, t| async move {
+                if t.duration_ms == 132484 {
+                    Ok(Some(parse_lrc("[00:01]summer line", 132484)))
+                } else {
+                    Ok(None)
+                }
+            },
+            move |_| {
+                let rc = rc.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::Relaxed);
+                    Ok(Some(132484))
+                }
+            },
+        );
+        let Some(ResolveEvent::Lyrics(lyrics)) = stream.recv().await else {
+            panic!("expected retried lyrics");
+        };
+        assert_eq!(lyrics.lines[0].text, "summer line");
+        while stream.recv().await.is_some() {}
+        assert_eq!(retry_calls.load(Ordering::Relaxed), 1);
+
+        // Second lookup must hit the positive cache without calling fetch or retry.
+        let mut cached = engine.resolve_with_retry(
+            track,
+            &settings,
+            |_, _| async { panic!("should hit positive cache") },
+            |_| async { panic!("should hit positive cache") },
+        );
+        assert!(matches!(cached.recv().await, Some(ResolveEvent::Lyrics(_))));
+        while cached.recv().await.is_some() {}
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn spotify_retry_error_is_not_negative_cached() {
+        let (engine, mut track, mut settings, dir) = setup();
+        track.album = "dopamine".into();
+        track.duration_ms = 127960;
+        track.source_app = "Spotify.exe".into();
+        settings.lyrics.providers.truncate(1);
+
+        let mut stream = engine.resolve_with_retry(
+            track.clone(),
+            &settings,
+            |_, _| async { Ok(None) },
+            |_| async {
+                Err(providers::ProviderError {
+                    message: "itunes backoff".into(),
+                    skipped: true,
+                })
+            },
+        );
+        while stream.recv().await.is_some() {}
+        assert!(!dir.join("cache").exists());
+        if dir.exists(){std::fs::remove_dir_all(dir).unwrap();}
+    }
 }
 struct Flight {
     generation: u64,
@@ -203,6 +283,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn cache_key(track: &Track, settings: &Settings) -> String {
+    let spotify = if providers::is_spotify(track) {
+        "|spotify-retry-v1"
+    } else {
+        ""
+    };
+    format!(
+        "{}|{}|{}{}|{}",
+        name_key(track),
+        track.album,
+        track.duration_ms,
+        spotify,
+        serde_json::to_string(&settings.lyrics).unwrap_or_default()
+    )
+}
+
 impl LyricsEngine {
     pub fn new() -> Result<Self, reqwest::Error> {
         Self::with_data_dir(store::data_dir())
@@ -222,8 +318,10 @@ impl LyricsEngine {
     }
     /// Bypass the current provider cache on an explicit refetch; local overrides still win.
     pub fn invalidate(&self, track: &Track, settings: &Settings) {
-        let key = format!("{}|{}|{}|{}", name_key(track), track.album, track.duration_ms, serde_json::to_string(&settings.lyrics).unwrap_or_default());
-        lock(&self.inner.cache).remove(&key);
+        let key = cache_key(track, settings);
+        let mut cache = lock(&self.inner.cache);
+        cache.remove(&key);
+        if providers::is_spotify(track) { cache.remove(&key.replacen("|spotify-retry-v1|", "|", 1)); }
     }
     pub fn cancel(&self) {
         let mut state = lock(&self.inner.state);
@@ -238,22 +336,44 @@ impl LyricsEngine {
     }
     pub fn resolve_stream(&self, track: Track, settings: &Settings) -> mpsc::UnboundedReceiver<ResolveEvent> {
         let providers = self.inner.providers.clone();
-        self.resolve_with(track, settings, move |id, track| {
-            let providers = providers.clone();
-            async move { providers.fetch(&id, &track).await }
-        })
+        let retry_providers = providers.clone();
+        self.resolve_with_retry(
+            track,
+            settings,
+            move |id, track| {
+                let providers = providers.clone();
+                async move { providers.fetch(&id, &track).await }
+            },
+            move |track| {
+                let retry_providers = retry_providers.clone();
+                async move { retry_providers.spotify_retry_duration(&track).await }
+            },
+        )
     }
+    #[cfg(test)]
     fn resolve_with<F, Fut>(&self, track: Track, settings: &Settings, fetch: F) -> mpsc::UnboundedReceiver<ResolveEvent>
     where
         F: Fn(String, Track) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ProviderResult> + Send,
     {
+        self.resolve_with_retry(track, settings, fetch, |_| async { Ok(None) })
+    }
+    fn resolve_with_retry<F, Fut, R, RFut>(
+        &self,
+        track: Track,
+        settings: &Settings,
+        fetch: F,
+        spotify_retry: R,
+    ) -> mpsc::UnboundedReceiver<ResolveEvent>
+    where
+        F: Fn(String, Track) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ProviderResult> + Send,
+        R: Fn(Track) -> RFut + Send + Sync + 'static,
+        RFut: Future<Output = Result<Option<u64>, providers::ProviderError>> + Send,
+    {
         let (sender, receiver) = mpsc::unbounded_channel();
         let identity = format!("{}|{}|{}", name_key(&track), track.album, track.duration_ms);
-        let key = format!(
-            "{identity}|{}",
-            serde_json::to_string(&settings.lyrics).unwrap_or_default()
-        );
+        let key = cache_key(&track, settings);
         let mut state = lock(&self.inner.state);
         if state.active != identity {
             state.active = identity;
@@ -286,7 +406,7 @@ impl LyricsEngine {
         let engine = self.clone();
         let settings = settings.clone();
         tokio::spawn(async move {
-            tokio::select! {biased;_=changed.changed()=>{},_=engine.run(&key,generation,track,&settings,fetch)=>{},}
+            tokio::select! {biased;_=changed.changed()=>{},_=engine.run(&key,generation,track,&settings,fetch,spotify_retry)=>{},}
             let mut state = lock(&engine.inner.state);
             if state.flights.get(&key).is_some_and(|f| f.generation == generation) {
                 state.flights.remove(&key);
@@ -306,10 +426,19 @@ impl LyricsEngine {
             flight.subscribers.retain(|sub| sub.send(event.clone()).is_ok());
         }
     }
-    async fn run<F, Fut>(&self, key: &str, generation: u64, track: Track, settings: &Settings, fetch: F)
-    where
+    async fn run<F, Fut, R, RFut>(
+        &self,
+        key: &str,
+        generation: u64,
+        track: Track,
+        settings: &Settings,
+        fetch: F,
+        spotify_retry: R,
+    ) where
         F: Fn(String, Track) -> Fut,
         Fut: Future<Output = ProviderResult>,
+        R: Fn(Track) -> RFut,
+        RFut: Future<Output = Result<Option<u64>, providers::ProviderError>>,
     {
         if let Some(lyrics) =
             local::load_local_lyrics(&self.inner.dir.join("local-lyrics"), &track.key(), track.duration_ms)
@@ -333,7 +462,13 @@ impl LyricsEngine {
         let mut best = None;
         let mut rank = 0;
         let mut upgraded = false;
-        let cached = lock(&self.inner.cache).get(key);
+        let cached = {
+            let mut cache = lock(&self.inner.cache);
+            cache.get(key).or_else(|| {
+                if !providers::is_spotify(&track) { return None; }
+                cache.get(&key.replacen("|spotify-retry-v1|", "|", 1)).filter(|entry| entry.lyrics.is_some())
+            })
+        };
         if let Some(entry) = cached {
             if let Some(lyrics) = entry.lyrics {
                 rank = lyrics.quality();
@@ -368,6 +503,36 @@ impl LyricsEngine {
                     }
                     Ok(_) => {}
                     Err(error) => errors.push(format!("{}: {}", provider.id, error)),
+                }
+            }
+        }
+        if tried > 0 && best.is_none() && providers::is_spotify(&track) && track.duration_ms > 0 && !track.album.trim().is_empty() {
+            match spotify_retry(track.clone()).await {
+                Ok(Some(retry_ms)) if retry_ms != track.duration_ms => {
+                    let retry_track = Track {
+                        duration_ms: retry_ms,
+                        ..track.clone()
+                    };
+                    for provider in settings.lyrics.providers.iter().filter(|p| p.enabled) {
+                        tried += 1;
+                        match fetch(provider.id.clone(), retry_track.clone()).await {
+                            Ok(Some(lyrics)) if lyrics.quality() > rank => {
+                                upgraded = true;
+                                rank = lyrics.quality();
+                                best = Some(lyrics.clone());
+                                self.emit(key, generation, ResolveEvent::Lyrics(lyrics));
+                                if rank >= target {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => errors.push(format!("{}: {}", provider.id, error)),
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    errors.push(format!("itunes: {error}"));
                 }
             }
         }
