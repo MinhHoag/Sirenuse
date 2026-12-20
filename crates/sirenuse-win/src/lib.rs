@@ -2,8 +2,10 @@
 //! hotkeys, Start with Windows, and DirectWrite font enumeration.
 #![cfg(windows)]
 
+pub mod audio;
 pub mod fonts;
 pub mod fullscreen;
+pub mod privacy;
 pub mod smtc;
 pub mod startup;
 pub mod tray;
