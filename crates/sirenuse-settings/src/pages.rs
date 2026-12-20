@@ -28,10 +28,10 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
         "split mirrored poster vinyl stage captions",
     ),
     (1, "Singers", "duet colors backing background vocals"),
-    (1, "Stage text size", "fullscreen lyrics font"),
-    (1, "Mini player text size", "small player"),
+    (1, "Full screen text size", "fullscreen lyrics font stage"),
+    (2, "Mini player text size", "small player font"),
     (1, "Nearby lines", "surrounding context"),
-    (1, "Lyric alignment", "left center right stage mini"),
+    (2, "Lyric alignment", "left center right stage mini island"),
     (2, "Font", "typeface family aa"),
     (2, "Island text size", "font size pill"),
     (2, "Weight", "bold heavy black medium"),
@@ -70,16 +70,21 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
         "Lyric sources",
         "providers order musixmatch lrclib apple netease",
     ),
-    (5, "Keep searching until", "quality word line sync"),
+    (5, "Preferred timing", "quality word line sync"),
     (6, "Open controls", "hover click dodge tabs"),
-    (6, "In fullscreen", "hide strip dim click through"),
+    (1, "In fullscreen", "hide strip dim click through"),
     (6, "Hide when paused", "retract"),
     (6, "Song peek", "seconds show title"),
-    (6, "Monitor", "screen display"),
-    (6, "Hotkeys", "shortcut keys"),
+    (
+        6,
+        "Monitor",
+        "screen display position floating move detach snap top dock",
+    ),
+    (6, "Hide near pointer", "dodge distance padding margin"),
+    (6, "Keyboard shortcuts", "hotkeys keys"),
     (7, "Island size", "width height radius pill cover"),
     (7, "Frame rate", "fps cap"),
-    (7, "Pointer and timing", "dodge edge dwell delay"),
+    (7, "Pointer and timing", "edge dwell delay"),
     (7, "Browser port", "bridge extension spotify web youtube"),
     (8, "Media players", "preferred spotify"),
     (8, "Start with Windows", "startup boot login"),
@@ -127,17 +132,20 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             s.appearance.stage_layout = d.appearance.stage_layout;
             let (t, u) = (&mut s.typography, &d.typography);
             t.stage_font_size = u.stage_font_size;
+            t.text_align = u.text_align;
             t.stage_gap_em = u.stage_gap_em;
-            t.mini_font_size = u.mini_font_size;
+            s.behavior.fullscreen_rule = d.behavior.fullscreen_rule;
+            s.behavior.dim_dodge = d.behavior.dim_dodge;
             t.surrounding_lines = u.surrounding_lines;
             t.duet_colors = u.duet_colors;
             t.bg_vocals = u.bg_vocals;
-            t.text_align = u.text_align;
         }
         2 => {
             let (t, u) = (&mut s.typography, &d.typography);
             t.font_family = u.font_family.clone();
             t.font_size = u.font_size;
+            t.mini_font_size = u.mini_font_size;
+            t.text_align = u.text_align;
             t.font_weight = u.font_weight;
             t.line_spacing = u.line_spacing;
             t.text_color = u.text_color;
@@ -165,7 +173,12 @@ pub fn reset_page(s: &mut Settings, page: usize) {
         6 => {
             let (b, defaults) = (&mut s.behavior, d.behavior);
             b.mode = defaults.mode;
-            b.fullscreen_rule = defaults.fullscreen_rule;
+            b.floating = defaults.floating;
+            b.floating_x = defaults.floating_x;
+            b.floating_y = defaults.floating_y;
+            b.dodge_zone_px = defaults.dodge_zone_px;
+            s.typography.font_size = d.typography.font_size;
+            s.typography.text_align = d.typography.text_align;
             b.pause_retract_to_hidden = defaults.pause_retract_to_hidden;
             b.song_peek_sec = defaults.song_peek_sec;
             b.drag_suppression = defaults.drag_suppression;
@@ -179,7 +192,6 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             a.cover_art_size = b.cover_art_size;
             a.fps_cap = b.fps_cap;
             let (x, y) = (&mut s.behavior, &d.behavior);
-            x.dodge_zone_px = y.dodge_zone_px;
             x.edge_trigger_px = y.edge_trigger_px;
             x.dwell_open_ms = y.dwell_open_ms;
             x.leave_retract_ms = y.leave_retract_ms;
@@ -525,6 +537,63 @@ impl Look {
     }
 }
 
+fn alignment(ui: &mut Ui, t: &mut TypographySettings) {
+    choice(
+        ui,
+        "Lyric alignment",
+        &mut t.text_align,
+        &[
+            (TextAlign::Left, "Left"),
+            (TextAlign::Center, "Center"),
+            (TextAlign::Right, "Right"),
+        ],
+    );
+}
+
+// Map the two halves separately so the original size always sits at the midpoint.
+fn size_slider(ui: &mut Ui, label: &str, px: &mut f32, default: f32, min: f32, max: f32) {
+    let span = if *px < default {
+        default - min
+    } else {
+        max - default
+    };
+    let mut delta = ((*px - default) / span * 100.).round() as i32;
+    ui.horizontal(|ui| {
+        let caption = ui
+            .allocate_ui(egui::vec2(114., 26.), |ui| {
+                ui.set_min_width(114.);
+                ui.label(label)
+            })
+            .inner;
+        ui.label("Smaller");
+        ui.spacing_mut().slider_width = (ui.available_width() - 122.).max(80.);
+        if ui
+            .add(egui::Slider::new(&mut delta, -100..=100).show_value(false))
+            .labelled_by(caption.id)
+            .changed()
+        {
+            let span = if delta < 0 {
+                default - min
+            } else {
+                max - default
+            };
+            *px = (default + delta as f32 * span / 100.).round();
+        }
+        ui.label("Larger");
+        if ui
+            .button(if *px == default {
+                "0".into()
+            } else {
+                format!("{:+}", (*px - default) as i32)
+            })
+            .on_hover_text("Reset text size")
+            .clicked()
+        {
+            *px = default;
+        }
+    });
+}
+
 impl SettingsApp {
     fn look_page(&mut self, ui: &mut Ui) {
         group(ui, "Style", |ui| {
@@ -556,7 +625,11 @@ impl SettingsApp {
             }
         });
         group(ui, "Island shape", |ui| {
-            shapes(ui, &mut self.settings.appearance.attached);
+            if self.settings.behavior.floating {
+                ui.weak("Floating islands stay rounded. Choose Top center on the Island page to use a notch.");
+            } else {
+                shapes(ui, &mut self.settings.appearance.attached);
+            }
             let mut percent = (self.settings.appearance.opacity * 100.).round() as i32;
             slider(ui, "Opacity (%)", &mut percent, 20..=100);
             if percent != (self.settings.appearance.opacity * 100.).round() as i32 {
@@ -658,11 +731,36 @@ impl SettingsApp {
     }
 
     fn layout_page(&mut self, ui: &mut Ui) {
-        group(ui, "Full screen layout", |ui| {
+        group(ui, "When another app fills the screen", |ui| {
+            let b = &mut self.settings.behavior;
+            choice(
+                ui,
+                "Island visibility",
+                &mut b.fullscreen_rule,
+                &[
+                    (FullscreenRule::Hide, "Hide"),
+                    (FullscreenRule::ThinLip, "Thin strip"),
+                    (FullscreenRule::DimClickThrough, "Dim"),
+                ],
+            );
+            if b.fullscreen_rule == FullscreenRule::DimClickThrough {
+                switch(ui, &mut b.dim_dodge, "Hide when the pointer gets close");
+                ui.weak("Clicks pass through the dimmed island to the app underneath.");
+            }
+        });
+        group(ui, "Full screen lyrics", |ui| {
+            let t = &mut self.settings.typography;
+            let mut size = t.stage_font_size as f32;
+            size_slider(ui, "Text size", &mut size, 56., 24., 104.);
+            t.stage_font_size = size as u32;
+            alignment(ui, t);
+            switch(ui, &mut t.surrounding_lines, "Show nearby lines");
+        });
+        group(ui, "Layout", |ui| {
             const ORDER: [(u8, &str, &str); 7] = [
                 (0, "Split", "Cover left"),
                 (1, "Mirrored", "Cover right"),
-                (2, "Poster", "Full bleed art"),
+                (2, "Poster", "Art fills the screen"),
                 (4, "Vinyl", "Spinning record"),
                 (5, "Stage", "Cover on top"),
                 (6, "Captions", "Big art, 2 lines"),
@@ -682,29 +780,24 @@ impl SettingsApp {
                 self.settings.appearance.stage_layout = index;
             }
         });
-        group(ui, "Stage and mini player", |ui| {
+        group(ui, "Spacing and singers", |ui| {
             let t = &mut self.settings.typography;
-            ui.weak("These only change the full screen stage and the mini player. The island stays centered.");
-            choice(
-                ui,
-                "Lyric alignment",
-                &mut t.text_align,
-                &[
-                    (TextAlign::Left, "Left"),
-                    (TextAlign::Center, "Center"),
-                    (TextAlign::Right, "Right"),
-                ],
-            );
-            slider(ui, "Fullscreen text size", &mut t.stage_font_size, 24..=104);
             slider(ui, "Line spacing", &mut t.stage_gap_em, 0.1..=1.5);
-            slider(ui, "Mini text size (px)", &mut t.mini_font_size, 14..=32);
-            switch(ui, &mut t.surrounding_lines, "Show nearby lines");
             switch(ui, &mut t.duet_colors, "Different color for each singer");
             switch(ui, &mut t.bg_vocals, "Show backing singers");
         });
     }
 
     fn text_page(&mut self, ui: &mut Ui) {
+        group(ui, "Size and alignment", |ui| {
+            let t = &mut self.settings.typography;
+            size_slider(ui, "Island", &mut t.font_size, 16., 8., 72.);
+            let mut mini = t.mini_font_size as f32;
+            size_slider(ui, "Mini player", &mut mini, 19., 14., 32.);
+            t.mini_font_size = mini as u32;
+            alignment(ui, t);
+            ui.weak("Zero uses the original size. Alignment applies to all players.");
+        });
         group(ui, "Font", |ui| {
             let t = &mut self.settings.typography;
             let mut picked = None;
@@ -746,13 +839,12 @@ impl SettingsApp {
                     }
                 });
             ui.weak(format!(
-                "Windows font: {}",
+                "Using {}",
                 sirenuse_win::fonts::resolved_family(&t.font_family, &self.fonts)
             ));
         });
         group(ui, "Size and style", |ui| {
             let t = &mut self.settings.typography;
-            slider(ui, "Island text size (px)", &mut t.font_size, 8.0..=72.0);
             slider(ui, "Line spacing", &mut t.line_spacing, 0.8..=1.5);
             choice(
                 ui,
@@ -869,62 +961,111 @@ impl SettingsApp {
     }
 
     fn island_page(&mut self, ui: &mut Ui) {
-        group(ui, "Island controls", |ui| {
+        group(ui, "Position", |ui| {
+            let b = &mut self.settings.behavior;
+            let display = |m: &MonitorInfo| {
+                format!(
+                    "Display {} ({} x {})",
+                    m.name.trim_start_matches(r"\\.\DISPLAY"),
+                    m.bounds.right - m.bounds.left,
+                    m.bounds.bottom - m.bounds.top
+                )
+            };
+            ui.horizontal(|ui| {
+                ui.label("Monitor");
+                let selected = self
+                    .monitors
+                    .iter()
+                    .find(|m| Some(&m.name) == b.monitor_id.as_ref())
+                    .map(display)
+                    .unwrap_or_else(|| {
+                        if b.monitor_id.is_none() {
+                            "Main display".into()
+                        } else {
+                            "Disconnected, using main display".into()
+                        }
+                    });
+                egui::ComboBox::from_id_salt("monitor")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut b.monitor_id, None, "Main display");
+                        for m in &self.monitors {
+                            ui.selectable_value(
+                                &mut b.monitor_id,
+                                Some(m.name.clone()),
+                                display(m),
+                            );
+                        }
+                    });
+            });
+            let was_floating = b.floating;
+            choice(
+                ui,
+                "Placement",
+                &mut b.floating,
+                &[(false, "Top center"), (true, "Floating pill")],
+            );
+            if b.floating && !was_floating && b.floating_y == 0. && b.floating_x == 0.5 {
+                b.floating_y = 0.25;
+            }
+            ui.weak("Hold Alt and drag the island. It snaps to edges and docks at the top center.");
+        });
+        group(ui, "Lyrics", |ui| {
+            let t = &mut self.settings.typography;
+            size_slider(ui, "Text size", &mut t.font_size, 16., 8., 72.);
+            alignment(ui, t);
+            ui.horizontal(|ui| {
+                ui.label("Style");
+                if ui.button("Browse styles").clicked() {
+                    self.tab = 0;
+                }
+                if ui.button("Fonts and colors").clicked() {
+                    self.tab = 2;
+                }
+            });
+        });
+        group(ui, "Playback controls", |ui| {
             let b = &mut self.settings.behavior;
             choice(
                 ui,
-                "Open controls",
+                "When the pointer approaches",
                 &mut b.mode,
                 &[
-                    (BehaviorMode::InvertedSmart, "Auto dodge tabs"),
-                    (BehaviorMode::Classic, "Click or hover"),
+                    (BehaviorMode::InvertedSmart, "Hide the island"),
+                    (
+                        BehaviorMode::Classic,
+                        if b.floating {
+                            "Open controls"
+                        } else {
+                            "Show a thin strip"
+                        },
+                    ),
                 ],
             );
-            ui.weak(match b.mode {
-                BehaviorMode::InvertedSmart => {
-                    "Move toward your tabs to hide the island. Hold at the top edge to open it."
-                }
-                BehaviorMode::Classic => {
-                    "Point at the island or click it to open playback controls."
-                }
-            });
-            ui.separator();
-            choice(
-                ui,
-                "In fullscreen",
-                &mut b.fullscreen_rule,
-                &[
-                    (FullscreenRule::Hide, "Hide"),
-                    (FullscreenRule::ThinLip, "Thin strip"),
-                    (FullscreenRule::DimClickThrough, "Dim, ignore clicks"),
-                ],
-            );
+            if !b.floating {
+                ui.weak("Hold the pointer at the top edge to open the controls.");
+            }
+            if b.mode == BehaviorMode::InvertedSmart || b.dim_dodge {
+                slider(ui, "Hide distance (px)", &mut b.dodge_zone_px, 0..=200);
+            }
             switch(ui, &mut b.pause_retract_to_hidden, "Hide when paused");
-            slider(ui, "Song preview (seconds)", &mut b.song_peek_sec, 0..=30);
-            switch(ui, &mut b.drag_suppression, "Stay closed while dragging");
-            egui::ComboBox::from_label("Monitor")
-                .selected_text(b.monitor_id.as_deref().unwrap_or("Primary monitor"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut b.monitor_id, None, "Primary monitor");
-                    for m in &self.monitors {
-                        ui.selectable_value(
-                            &mut b.monitor_id,
-                            Some(m.name.clone()),
-                            format!("{} ({} DPI)", m.name, m.dpi),
-                        );
-                    }
-                });
-            ui.separator();
-            if let Some(s) = &self.status {
-                ui.label(format!(
-                    "Controls  {} ({})     Fullscreen  {} ({})",
-                    b.hotkeys.toggle_controls,
-                    registration(s.hotkey_status.toggle_controls),
-                    b.hotkeys.toggle_fullscreen,
-                    registration(s.hotkey_status.toggle_fullscreen)
-                ));
-            } else {
-                ui.weak("Hotkey status is unavailable while Sirenuse is offline");
+            slider(ui, "Song preview (sec)", &mut b.song_peek_sec, 0..=30);
+            switch(
+                ui,
+                &mut b.drag_suppression,
+                "Stay closed while dragging files",
+            );
+            ui.weak(format!(
+                "{} opens full screen lyrics.",
+                b.hotkeys.toggle_fullscreen
+            ));
+            if let Some(status) = &self.status {
+                let keys = &status.hotkey_status;
+                if !keys.toggle_controls || !keys.toggle_fullscreen {
+                    ui.label(
+                        "A keyboard shortcut is in use by another app. Use the tray menu instead.",
+                    );
+                }
             }
         });
     }
@@ -951,7 +1092,8 @@ impl SettingsApp {
             .frame(egui::Frame::new().fill(p.surface).inner_margin(6))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
-                for (i, page) in PAGES.iter().enumerate() {
+                for i in [6, 0, 2, 1, 4, 3, 5, 8, 7] {
+                    let page = PAGES[i];
                     if nav(
                         ui,
                         i,
@@ -973,7 +1115,7 @@ impl SettingsApp {
                     "Offline, saving locally"
                 });
                 if self.preview
-                    && !matches!(self.tab, 0 | 2 | 3)
+                    && !matches!(self.tab, 0 | 2 | 3 | 6)
                     && ui.button("Stop preview").clicked()
                 {
                     self.action(IpcRequest::Preview { enabled: false });
@@ -1021,7 +1163,7 @@ impl SettingsApp {
                 }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search settings")
+                        .hint_text(RichText::new("Search settings").color(p.muted))
                         .desired_width(f32::INFINITY)
                         .margin(egui::vec2(10., 7.)),
                 );
@@ -1037,14 +1179,27 @@ impl SettingsApp {
                                 ui.weak("Nothing matches that. Try a shorter word.");
                             }
                             for (page, label) in hits {
+                                let mut result = egui::text::LayoutJob::default();
+                                result.append(
+                                    label,
+                                    0.,
+                                    egui::TextFormat::simple(
+                                        egui::FontId::proportional(14.),
+                                        p.ink,
+                                    ),
+                                );
+                                result.append(
+                                    PAGES[page].1,
+                                    14.,
+                                    egui::TextFormat::simple(
+                                        egui::FontId::proportional(12.),
+                                        p.muted,
+                                    ),
+                                );
                                 if ui
                                     .add_sized(
-                                        [ui.available_width(), 34.],
-                                        egui::Button::new(format!(
-                                            "{label}   in {}",
-                                            PAGES[page].1
-                                        ))
-                                        .corner_radius(9.),
+                                        [ui.available_width(), 38.],
+                                        egui::Button::new(result).corner_radius(8.),
                                     )
                                     .clicked()
                                 {
@@ -1054,7 +1209,7 @@ impl SettingsApp {
                             }
                             return;
                         }
-                        if matches!(self.tab, 0 | 2 | 3) {
+                        if matches!(self.tab, 0 | 2 | 3 | 6) {
                             sample(ui, &self.settings);
                             ui.horizontal_wrapped(|ui| {
                                 if ui
@@ -1073,7 +1228,7 @@ impl SettingsApp {
                                     });
                                 }
                                 ui.weak(format!(
-                                    "Hold at the top edge or press {} for controls.",
+                                    "Press {} for playback controls.",
                                     self.settings.behavior.hotkeys.toggle_controls
                                 ));
                             });

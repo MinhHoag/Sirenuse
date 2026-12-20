@@ -338,25 +338,14 @@ impl SettingsApp {
                         .push(file.into());
                 }
             }
-            // Use local typefaces for the small style and type samples.
-            for file in [
-                "segoeuib.ttf",
-                "consolab.ttf",
-                "ARIALNB.TTF",
-                "georgiab.ttf",
-                "OLDENGL.TTF",
-                "arialbd.ttf",
-                "seguisb.ttf",
-                "seguili.ttf",
-            ] {
-                if let Ok(bytes) = std::fs::read(windows_dir.join("Fonts").join(file)) {
-                    fonts
-                        .font_data
-                        .insert(file.into(), egui::FontData::from_owned(bytes).into());
-                    fonts
-                        .families
-                        .insert(egui::FontFamily::Name(file.into()), vec![file.into()]);
-                }
+            for &(label, _, data, _) in sirenuse_win::fonts::BUNDLED {
+                fonts
+                    .font_data
+                    .insert(label.into(), egui::FontData::from_static(data).into());
+                fonts.families.insert(
+                    egui::FontFamily::Name(label.into()),
+                    vec![label.into(), "Segoe UI".into()],
+                );
             }
             ctx.set_fonts(fonts);
         }
@@ -382,7 +371,7 @@ impl SettingsApp {
             offline_patch: serde_json::json!({}),
             online: false,
             note: String::new(),
-            tab: 0,
+            tab: 6,
             search: String::new(),
             players: String::new(),
             font_filter: String::new(),
@@ -595,7 +584,6 @@ impl SettingsApp {
         });
         group(ui, "Pointer and timing", |ui| {
             let b = &mut self.settings.behavior;
-            slider(ui, "Hide near tabs (px)", &mut b.dodge_zone_px, 0..=200);
             slider(ui, "Top edge height (px)", &mut b.edge_trigger_px, 1..=8);
             slider(ui, "Hold to open (ms)", &mut b.dwell_open_ms, 0..=2000);
             slider(
@@ -631,16 +619,28 @@ impl SettingsApp {
             } else {
                 ui.label("No current track");
             }
-            ui.label(format!(
-                "{} | Provider: {} | Sync: {} | {} lines",
-                s.lyrics_status,
-                s.lyrics_source
-                    .as_deref()
-                    .or(s.lyrics_provider.as_deref())
-                    .unwrap_or("none"),
-                s.lyrics_sync,
-                s.lyrics_line_count
-            ));
+            let source = s
+                .lyrics_source
+                .as_deref()
+                .or(s.lyrics_provider.as_deref())
+                .unwrap_or("Local file");
+            let timing = match s.lyrics_sync.as_str() {
+                "word" => "Word by word",
+                "line" => "Line by line",
+                _ => "Plain text",
+            };
+            if s.lyrics_line_count > 0 {
+                ui.weak(format!(
+                    "{source}   /   {timing}   /   {} lines",
+                    s.lyrics_line_count
+                ));
+            } else if s.track.is_some() {
+                ui.weak(match s.lyrics_status.as_str() {
+                    "not_found" => "No lyrics found. Try another source or open a lyrics file.",
+                    "error" => "Could not load lyrics. Try refreshing in a moment.",
+                    _ => "Looking for lyrics...",
+                });
+            }
             if let Some(line) = &s.active_line_text {
                 ui.weak(line);
             }
@@ -656,31 +656,31 @@ impl SettingsApp {
         ui.separator();
         slider(
             ui,
-            "Global offset (ms)",
+            "All songs (ms)",
             &mut self.settings.lyrics.global_offset_ms,
             -5000..=5000,
         );
-        ui.weak("Positive offsets show lyrics earlier.");
+        ui.weak("Move right if the words appear late. Move left if they appear early.");
         let offset = self
             .status
             .as_ref()
             .map(|s| s.offset_ms - self.settings.lyrics.global_offset_ms)
             .unwrap_or(0);
-        ui.label(format!("Current track offset: {}", format_offset(offset)));
+        ui.label(format!("This song: {}", format_offset(offset)));
         ui.add_enabled_ui(
             self.online && self.status.as_ref().is_some_and(|s| s.track.is_some()),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("-100 ms").clicked() {
+                    if ui.button("Later by 100 ms").clicked() {
                         self.action(IpcRequest::AdjustOffset { delta_ms: -100 });
                     }
-                    if ui.button("+100 ms").clicked() {
+                    if ui.button("Earlier by 100 ms").clicked() {
                         self.action(IpcRequest::AdjustOffset { delta_ms: 100 });
                     }
-                    if ui.button("Reset track offset").clicked() {
+                    if ui.button("Reset this song").clicked() {
                         self.action(IpcRequest::ResetOffset);
                     }
-                    if ui.button("Import .lrc or .ttml").clicked() {
+                    if ui.button("Open lyrics file").clicked() {
                         match select_file(false) {
                             Ok(Some(path)) => self.action(IpcRequest::ImportLocalLyrics { path }),
                             Ok(None) => {}
@@ -691,7 +691,7 @@ impl SettingsApp {
             },
         );
         if ui
-            .add_enabled(self.online, egui::Button::new("Clear all track offsets"))
+            .add_enabled(self.online, egui::Button::new("Reset timing for all songs"))
             .clicked()
         {
             self.confirm_offsets = true;
@@ -710,7 +710,7 @@ impl SettingsApp {
         }
     }
     fn sources(&mut self, ui: &mut egui::Ui) {
-        ui.label("Try enabled sources from top to bottom.");
+        ui.label("Sirenuse tries the first source, then works down the list.");
         let mut movement = None;
         let count = self.settings.lyrics.providers.len();
         for (i, p) in self.settings.lyrics.providers.iter_mut().enumerate() {
@@ -723,20 +723,16 @@ impl SettingsApp {
         }
         choice(
             ui,
-            "Keep searching until",
+            "Preferred timing",
             &mut self.settings.lyrics.quality_target,
             &[
-                (QualityTarget::Word, "Word sync"),
-                (QualityTarget::Line, "Line sync"),
+                (QualityTarget::Word, "Each word"),
+                (QualityTarget::Line, "Each line"),
                 (QualityTarget::Any, "Any lyrics"),
             ],
         );
     }
     fn system(&mut self, ui: &mut egui::Ui) {
-        ui.label("Preferred media players (comma-separated, empty allows all)");
-        if ui.text_edit_singleline(&mut self.players).changed() {
-            self.settings.system.preferred_players = parse_players(&self.players);
-        }
         let mut startup = self.settings.system.start_with_windows;
         if switch(ui, &mut startup, "Start with Windows") {
             let result = if startup {
@@ -761,6 +757,13 @@ impl SettingsApp {
             0.1..=4.0,
         );
         ui.weak("The waveform follows the sound coming out of your speakers.");
+        ui.separator();
+        ui.label("Music apps");
+        ui.weak("Leave blank to use any player, or separate app names with commas.");
+        if ui.text_edit_singleline(&mut self.players).changed() {
+            self.settings.system.preferred_players = parse_players(&self.players);
+        }
+        ui.separator();
         if ui
             .add_enabled(self.online, egui::Button::new("Restart Sirenuse"))
             .clicked()
@@ -802,13 +805,6 @@ impl SettingsApp {
                 .display()
                 .to_string(),
         );
-    }
-}
-fn registration(registered: bool) -> &'static str {
-    if registered {
-        "registered"
-    } else {
-        "unavailable / in use"
     }
 }
 fn slider<T: egui::emath::Numeric>(

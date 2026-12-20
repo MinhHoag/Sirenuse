@@ -51,11 +51,12 @@ impl Default for Hotkeys {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BehaviorSettings {
     pub mode: BehaviorMode,
     pub fullscreen_rule: FullscreenRule,
+    pub dim_dodge: bool,
     pub dodge_zone_px: u32,
     pub edge_trigger_px: u32,
     pub dwell_open_ms: u32,
@@ -65,6 +66,11 @@ pub struct BehaviorSettings {
     pub pause_retract_to_hidden: bool,
     pub song_peek_sec: u32,
     pub drag_suppression: bool,
+    pub floating: bool,
+    /// Horizontal position on the selected monitor when floating, 0.0..=1.0.
+    pub floating_x: f32,
+    /// Vertical position on the selected monitor when floating, 0.0..=1.0.
+    pub floating_y: f32,
     /// Monitor device name (`\\.\DISPLAY1`); `None` follows the primary monitor.
     pub monitor_id: Option<String>,
     pub hotkeys: Hotkeys,
@@ -75,7 +81,8 @@ impl Default for BehaviorSettings {
         Self {
             mode: BehaviorMode::InvertedSmart,
             fullscreen_rule: FullscreenRule::Hide,
-            dodge_zone_px: 48,
+            dim_dodge: false,
+            dodge_zone_px: 8,
             edge_trigger_px: 4,
             dwell_open_ms: 140,
             leave_retract_ms: 180,
@@ -84,6 +91,9 @@ impl Default for BehaviorSettings {
             pause_retract_to_hidden: false,
             song_peek_sec: 2,
             drag_suppression: true,
+            floating: false,
+            floating_x: 0.5,
+            floating_y: 0.0,
             monitor_id: None,
             hotkeys: Hotkeys::default(),
         }
@@ -173,8 +183,8 @@ impl Default for AppearanceSettings {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextAlign {
-    Left,
     #[default]
+    Left,
     Center,
     Right,
 }
@@ -340,7 +350,14 @@ impl Settings {
 
     /// Loads and validates; a missing or malformed file yields defaults.
     pub fn load(path: &Path) -> Self {
-        let mut s: Self = store::read_json(path).unwrap_or_default();
+        let mut raw: serde_json::Value = store::read_json(path).unwrap_or_default();
+        // Previous releases measured a fixed band from the top of the screen.
+        if let Some(b) = raw.get_mut("behavior") {
+            if b.get("floating").is_none() && b["dodge_zone_px"] == 48 {
+                b["dodge_zone_px"] = BehaviorSettings::default().dodge_zone_px.into();
+            }
+        }
+        let mut s: Self = serde_json::from_value(raw).unwrap_or_default();
         s.validate();
         s
     }
@@ -359,6 +376,8 @@ impl Settings {
         b.return_delay_ms = b.return_delay_ms.min(3000);
         b.pause_retract_sec = b.pause_retract_sec.min(600);
         b.song_peek_sec = b.song_peek_sec.min(30);
+        b.floating_x = clamp_f32(b.floating_x, 0.0, 1.0, 0.5);
+        b.floating_y = clamp_f32(b.floating_y, 0.0, 1.0, 0.0);
         if b.monitor_id.as_deref().is_some_and(|m| m.trim().is_empty()) {
             b.monitor_id = None;
         }
@@ -436,6 +455,21 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn only_legacy_default_margin_is_migrated() {
+        let path = store::test_path("old-margin.json");
+        for (json, expected) in [
+            (r#"{"behavior":{"dodge_zone_px":48}}"#, 8),
+            (r#"{"behavior":{"dodge_zone_px":17}}"#, 17),
+            (r#"{"behavior":{"dodge_zone_px":48,"floating":false}}"#, 48),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, json).unwrap();
+            assert_eq!(Settings::load(&path).behavior.dodge_zone_px, expected);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn older_settings_gain_preview_defaults_and_safe_translation() {
         let mut s: Settings = serde_json::from_str(r#"{"lyrics":{"translation_language":"invalid&x"},"appearance":{"pill_width":501}}"#).unwrap();
         s.validate();
@@ -453,8 +487,11 @@ mod tests {
         assert_eq!(s.behavior.mode, BehaviorMode::InvertedSmart);
         assert_eq!(
             (s.behavior.dodge_zone_px, s.behavior.dwell_open_ms, s.behavior.leave_retract_ms, s.behavior.return_delay_ms),
-            (48, 140, 180, 220)
+            (8, 140, 180, 220)
         );
+        assert!(!s.behavior.floating && !s.behavior.dim_dodge);
+        assert_eq!((s.behavior.floating_x, s.behavior.floating_y), (0.5, 0.0));
+        assert_eq!(s.typography.text_align, TextAlign::Left);
         assert_eq!(s.behavior.pause_retract_sec, 3);
         assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
         assert_eq!(s.appearance.backdrop, BackdropMode::LiquidColorWave);
@@ -487,7 +524,7 @@ mod tests {
         std::fs::write(&path, r#"{"behavior":{"mode":"classic"},"appearance":{"opacity":0.5}}"#).unwrap();
         let s = Settings::load(&path);
         assert_eq!(s.behavior.mode, BehaviorMode::Classic);
-        assert_eq!(s.behavior.dodge_zone_px, 48);
+        assert_eq!(s.behavior.dodge_zone_px, 8);
         assert_eq!(s.appearance.opacity, 0.5);
         std::fs::write(&path, b"garbage").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
@@ -499,6 +536,8 @@ mod tests {
         let mut s = Settings::default();
         s.behavior.edge_trigger_px = 0;
         s.behavior.dodge_zone_px = 9999;
+        s.behavior.floating_x = 1.8;
+        s.behavior.floating_y = f32::NAN;
         s.behavior.monitor_id = Some("  ".into());
         s.behavior.hotkeys.toggle_controls = String::new();
         s.appearance.pill_width = 165;
@@ -516,6 +555,8 @@ mod tests {
         s.validate();
         assert_eq!(s.behavior.edge_trigger_px, 1);
         assert_eq!(s.behavior.dodge_zone_px, 200);
+        assert_eq!(s.behavior.floating_x, 1.0);
+        assert_eq!(s.behavior.floating_y, 0.0);
         assert_eq!(s.behavior.monitor_id, None);
         assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
         assert_eq!(s.appearance.pill_width, 260);

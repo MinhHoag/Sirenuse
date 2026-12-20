@@ -155,7 +155,15 @@ fn sidebar_and_settings_fit_both_themes() {
         };
         app.apply_theme(&ctx);
         for (tab, title) in [
-            "Look", "Layout", "Text", "Motion", "Lyrics", "Sources", "Island", "Advanced", "System",
+            "Styles",
+            "Full screen",
+            "Text",
+            "Effects",
+            "Lyrics",
+            "Lyric sources",
+            "Island",
+            "Advanced",
+            "General",
         ]
         .iter()
         .enumerate()

@@ -347,7 +347,7 @@ fn label(device: &IMMDevice) -> Result<String> {
 
 const POPOUT_CLASS: PCWSTR = w!("Sirenuse.AudioPopout");
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const POPOUT_WIDTH: f32 = 304.0;
+const POPOUT_WIDTH: f32 = 368.0;
 const POPOUT_PAD: f32 = 12.0;
 const VOLUME_HEADER_H: f32 = 20.0;
 const VOLUME_ROW_H: f32 = 36.0;

@@ -253,34 +253,17 @@ fn add_icon(hwnd: HWND, icon: HICON) {
 }
 
 fn show_menu(hwnd: HWND, st: &State, at: POINT) {
-    let mode = match st.mode.get() {
-        BehaviorMode::InvertedSmart => "Auto-dodge tabs (switch mode)",
-        BehaviorMode::Classic => "Click or hover (switch mode)",
-    };
-    let controls = format!("Toggle Controls ({})", st.controls_hotkey.borrow());
-    let stage = format!("Fullscreen lyrics ({})", st.fullscreen_hotkey.borrow());
-    let items: [Option<(TrayAction, &str)>; 14] = [
-        Some((TrayAction::OpenSettings, "Settings...")),
-        Some((
-            TrayAction::PauseDisplays,
-            if st.paused.get() {
-                "Resume Sirenuse"
-            } else {
-                "Pause Sirenuse"
-            },
-        )),
-        None,
+    let controls = format!("Playback controls\t{}", st.controls_hotkey.borrow());
+    let stage = format!("Full screen lyrics\t{}", st.fullscreen_hotkey.borrow());
+    let items: [Option<(TrayAction, &str)>; 8] = [
         Some((TrayAction::ToggleControls, &controls)),
         Some((TrayAction::ToggleFullscreen, &stage)),
-        Some((TrayAction::ToggleMode, mode)),
+        Some((TrayAction::PauseDisplays, if st.paused.get() { "Resume displays" } else { "Pause displays" })),
         None,
-        Some((TrayAction::OffsetMinus, "Offset -100ms")),
-        Some((TrayAction::OffsetPlus, "Offset +100ms")),
-        Some((TrayAction::ResetOffset, "Reset Offset")),
         Some((TrayAction::RefetchLyrics, "Refresh lyrics")),
+        Some((TrayAction::OpenSettings, "Settings...")),
         None,
-        Some((TrayAction::Restart, "Restart Sirenuse")),
-        Some((TrayAction::Quit, "Quit")),
+        Some((TrayAction::Quit, "Quit Sirenuse")),
     ];
     // SAFETY: the menu and label buffers live until TrackPopupMenuEx returns.
     let chosen = unsafe {

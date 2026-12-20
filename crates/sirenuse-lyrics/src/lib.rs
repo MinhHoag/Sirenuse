@@ -312,14 +312,45 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Only clean display labels for external searches. Local files, the cache and
+// the playback clock continue to use the player's original track.
+fn lookup_metadata(mut track: Track) -> Track {
+    let artist = track.artist.trim();
+    if let Some(name) = artist.strip_suffix(" - Topic").filter(|n| !n.trim().is_empty()) {
+        track.artist = name.trim().into();
+    }
+    let title = track.title.trim();
+    let lower = title.to_ascii_lowercase();
+    for suffix in [" (official audio)", " [official audio]", " (official lyric video)", " (lyrics)", " [lyrics]"] {
+        if lower.ends_with(suffix) && title.len() > suffix.len() {
+            track.title = title[..title.len() - suffix.len()].trim_end().into();
+            break;
+        }
+    }
+    track
+}
+
+#[test]
+fn video_display_labels_preserve_recording_qualifiers() {
+    let clean = lookup_metadata(Track {
+        artist: "Artist - Topic".into(),
+        title: "Song (Live Remix) [Official Audio]".into(),
+        duration_ms: 199000,
+        ..Default::default()
+    });
+    assert_eq!(clean.artist, "Artist");
+    assert_eq!(clean.title, "Song (Live Remix)");
+    assert_eq!(clean.duration_ms, 199000);
+}
+
 fn cache_key(track: &Track, settings: &Settings) -> String {
-    let spotify = "|catalog-retry-v1";
+    let retry_version = "|catalog-retry-v1";
     format!(
         "{}|{}|{}{}|{}",
         name_key(track),
         track.album,
         track.duration_ms,
-        spotify,
+        retry_version,
         serde_json::to_string(&settings.lyrics).unwrap_or_default()
     )
 }
@@ -346,10 +377,8 @@ impl LyricsEngine {
         let key = cache_key(track, settings);
         let mut cache = lock(&self.inner.cache);
         cache.remove(&key);
-        if providers::is_spotify(track) {
-            for old in ["|spotify-retry-v2|", "|spotify-retry-v1|", "|"] {
-                cache.remove(&key.replacen("|catalog-retry-v1|", old, 1));
-            }
+        for old in ["|spotify-retry-v2|", "|spotify-retry-v1|", "|"] {
+            cache.remove(&key.replacen("|catalog-retry-v1|", old, 1));
         }
     }
     pub fn cancel(&self) {
@@ -371,11 +400,11 @@ impl LyricsEngine {
             settings,
             move |id, track| {
                 let providers = providers.clone();
-                async move { providers.fetch(&id, &track).await }
+                async move { providers.fetch(&id, &lookup_metadata(track)).await }
             },
             move |track| {
                 let retry_providers = retry_providers.clone();
-                async move { retry_providers.catalog_retry_duration(&track).await }
+                async move { retry_providers.catalog_retry_duration(&lookup_metadata(track)).await }
             },
         )
     }
@@ -392,7 +421,7 @@ impl LyricsEngine {
         track: Track,
         settings: &Settings,
         fetch: F,
-        spotify_retry: R,
+        catalog_retry: R,
     ) -> mpsc::UnboundedReceiver<ResolveEvent>
     where
         F: Fn(String, Track) -> Fut + Send + Sync + 'static,
@@ -435,7 +464,7 @@ impl LyricsEngine {
         let engine = self.clone();
         let settings = settings.clone();
         tokio::spawn(async move {
-            tokio::select! {biased;_=changed.changed()=>{},_=engine.run(&key,generation,track,&settings,fetch,spotify_retry)=>{},}
+            tokio::select! {biased;_=changed.changed()=>{},_=engine.run(&key,generation,track,&settings,fetch,catalog_retry)=>{},}
             let mut state = lock(&engine.inner.state);
             if state.flights.get(&key).is_some_and(|f| f.generation == generation) {
                 state.flights.remove(&key);
@@ -462,7 +491,7 @@ impl LyricsEngine {
         track: Track,
         settings: &Settings,
         fetch: F,
-        spotify_retry: R,
+        catalog_retry: R,
     ) where
         F: Fn(String, Track) -> Fut,
         Fut: Future<Output = ProviderResult>,
@@ -494,7 +523,6 @@ impl LyricsEngine {
         let cached = {
             let mut cache = lock(&self.inner.cache);
             cache.get(key).or_else(|| {
-                if !providers::is_spotify(&track) { return None; }
                 ["|spotify-retry-v2|", "|spotify-retry-v1|", "|"].into_iter().find_map(|old| {
                     cache.get(&key.replacen("|catalog-retry-v1|", old, 1))
                         .filter(|entry| entry.lyrics.is_some())
@@ -539,7 +567,7 @@ impl LyricsEngine {
             }
         }
         if tried > 0 && rank < target && track.duration_ms > 0 && !track.album.trim().is_empty() {
-            match spotify_retry(track.clone()).await {
+            match catalog_retry(track.clone()).await {
                 Ok(Some(retry_ms)) if retry_ms != track.duration_ms => {
                     let retry_track = Track {
                         duration_ms: retry_ms,

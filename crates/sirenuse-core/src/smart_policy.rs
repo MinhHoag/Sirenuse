@@ -7,8 +7,6 @@ use crate::model::PlaybackStatus;
 use crate::settings::{BehaviorMode, FullscreenRule, Settings};
 use serde::{Deserialize, Serialize};
 
-/// Extra horizontal reach of the dodge zone beyond the pill edges.
-pub const DODGE_X_MARGIN_PX: i32 = 48;
 /// Faster cursors are passing through the top rail, not dwelling on it.
 pub const MAX_DWELL_SPEED_PX_PER_MS: f32 = 0.6;
 /// Opacity multiplier for the `DimClickThrough` fullscreen rule.
@@ -52,6 +50,29 @@ impl Rect {
     pub fn covers(&self, other: &Rect) -> bool {
         self.left <= other.left && self.top <= other.top && self.right >= other.right && self.bottom >= other.bottom
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.left >= self.right || self.top >= self.bottom
+    }
+}
+
+/// Computes the dodge hitbox from the current rendered capsule and `dodge_zone_px`.
+pub fn dodge_hitbox(pill: Rect, monitor_top: Option<i32>, floating: bool, dodge_zone_px: u32) -> Option<Rect> {
+    if pill.is_empty() {
+        return None;
+    }
+    let pad = dodge_zone_px as i32;
+    let top = if floating {
+        pill.top.saturating_sub(pad)
+    } else {
+        pill.top.saturating_sub(pad).max(monitor_top.unwrap_or(pill.top))
+    };
+    Some(Rect {
+        left: pill.left.saturating_sub(pad),
+        top,
+        right: pill.right.saturating_add(pad),
+        bottom: pill.bottom.saturating_add(pad),
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -66,6 +87,7 @@ pub struct CursorSample {
 pub struct OverlayLocks {
     pub scrubbing: bool,
     pub menu_open: bool,
+    pub dragging: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -75,10 +97,12 @@ pub struct PolicyInput {
     pub cursor: CursorSample,
     pub fullscreen: FullscreenKind,
     pub locks: OverlayLocks,
-    /// Lyrics pill bounds; its top edge is the monitor top. Drives the dodge zone and top rail.
+    /// Current rendered wrapped lyrics pill bounds in physical screen pixels.
     pub pill: Rect,
     /// Expanded drawer bounds, used to detect the cursor leaving it.
     pub drawer: Rect,
+    /// Top edge of the selected monitor in physical pixels; defaults to `pill.top`.
+    pub monitor_top: Option<i32>,
     /// The track changed since the previous step.
     pub track_changed: bool,
     /// Lip click or `Alt+I` since the previous step.
@@ -131,13 +155,32 @@ impl SmartPolicy {
         let retract_state = if b.pause_retract_to_hidden { IslandState::Hidden } else { IslandState::ThinLip };
         let opacity = settings.appearance.opacity;
 
+        let dragging = b.drag_suppression && c.left_button_down;
+        let in_dodge = if input.locks.dragging || (input.fullscreen != FullscreenKind::None
+            && (b.fullscreen_rule != FullscreenRule::DimClickThrough || !b.dim_dodge)) {
+            self.last_dodge_ms = None;
+            false
+        } else {
+            let hit = dodge_hitbox(input.pill, input.monitor_top, b.floating, b.dodge_zone_px)
+                .is_some_and(|zone| zone.contains(c.x, c.y));
+            let held = self.last_dodge_ms.is_some_and(|t| now < t + b.return_delay_ms as u64);
+            if hit || (dragging && held) {
+                self.last_dodge_ms = Some(now);
+            }
+            hit
+        };
+
         if input.fullscreen != FullscreenKind::None {
             self.collapse();
             self.dwell_since = None;
+            let dim_dodged = b.fullscreen_rule == FullscreenRule::DimClickThrough
+                && b.dim_dodge
+                && (self.last_dodge_ms.is_some_and(|t| !timers.elapsed(t, b.return_delay_ms as u64)) || in_dodge);
             let (state, target_opacity) = match b.fullscreen_rule {
                 FullscreenRule::Hide => (IslandState::Hidden, 0.0),
                 FullscreenRule::ThinLip => (IslandState::ThinLip, opacity),
                 FullscreenRule::DimClickThrough if retracted => (retract_state, opacity * FULLSCREEN_DIM),
+                FullscreenRule::DimClickThrough if dim_dodged => (IslandState::ThinLip, opacity * FULLSCREEN_DIM),
                 FullscreenRule::DimClickThrough => (IslandState::LyricsPill, opacity * FULLSCREEN_DIM),
             };
             let target_opacity = if state == IslandState::Hidden { 0.0 } else { target_opacity };
@@ -152,20 +195,14 @@ impl SmartPolicy {
             }
         }
 
-        let dragging = b.drag_suppression && c.left_button_down;
-        let rel_y = c.y - input.pill.top;
-        let near_x = c.x >= input.pill.left - DODGE_X_MARGIN_PX && c.x < input.pill.right + DODGE_X_MARGIN_PX;
-        let in_dodge = near_x && rel_y >= 0 && b.dodge_zone_px > 0 && c.y < input.pill.bottom.saturating_add(b.dodge_zone_px as i32);
-        let held = self.last_dodge_ms.is_some_and(|t| now < t + b.return_delay_ms as u64);
-        if in_dodge || (dragging && held) {
-            self.last_dodge_ms = Some(now);
-        }
+        let rail_top = input.monitor_top.unwrap_or(input.pill.top);
+        let rel_y = c.y - rail_top;
 
         if self.expanded {
             if input.drawer.contains(c.x, c.y) {
                 self.entered_drawer = true;
                 self.leave_since = None;
-            } else if input.locks.scrubbing || input.locks.menu_open || !self.entered_drawer {
+            } else if input.locks.scrubbing || input.locks.menu_open || input.locks.dragging || !self.entered_drawer {
                 self.leave_since = None;
             } else {
                 let since = *self.leave_since.get_or_insert(now);
@@ -174,9 +211,10 @@ impl SmartPolicy {
                 }
             }
         } else {
-            let on_rail = rel_y >= 0 && rel_y <= b.edge_trigger_px as i32
-                && c.x >= input.pill.left
-                && c.x < input.pill.right
+            let on_rail = ((!b.floating && rel_y >= 0 && rel_y <= b.edge_trigger_px as i32
+                && c.x >= input.pill.left && c.x < input.pill.right)
+                || (b.floating && b.mode == BehaviorMode::Classic && input.pill.contains(c.x, c.y)))
+                && !input.locks.dragging
                 && !dragging
                 && self.speed <= MAX_DWELL_SPEED_PX_PER_MS;
             if on_rail {
@@ -192,7 +230,7 @@ impl SmartPolicy {
         // The return delay only matters for a collapsed island; an open drawer must not
         // schedule wakeups for it.
         let returning = !self.expanded && self.last_dodge_ms.is_some_and(|t| !timers.elapsed(t, b.return_delay_ms as u64));
-        let dodged = !self.expanded && (in_dodge || returning);
+        let dodged = !self.expanded && b.mode == BehaviorMode::InvertedSmart && (in_dodge || returning);
         let peeking = self.peek_until.is_some_and(|t| !timers.elapsed(t, 0));
         let state = if self.expanded {
             IslandState::ExpandedDrawer
@@ -205,6 +243,7 @@ impl SmartPolicy {
         } else {
             match b.mode {
                 BehaviorMode::InvertedSmart => IslandState::LyricsPill,
+                BehaviorMode::Classic if b.floating => IslandState::LyricsPill,
                 BehaviorMode::Classic => IslandState::ThinLip,
             }
         };
@@ -317,16 +356,16 @@ mod tests {
         let s = no_peek();
         let mut p = SmartPolicy::default();
         p.step(&input(0, FAR), &s);
-        let out = p.step(&input(10, at(960, PILL.bottom + 38)), &s);
+        let out = p.step(&input(10, at(960, PILL.bottom + 7)), &s);
         assert_eq!(out.state, IslandState::ThinLip);
         assert_eq!(out.next_timer_ms, Some(220));
-        // Margin past the pill edge still dodges; far left does not.
-        assert_eq!(p.step(&input(20, at(PILL.right + 46, 10)), &s).state, IslandState::ThinLip);
-        let left = at(100, 10);
-        let out = p.step(&input(100, left), &s);
+        // Margin past the pill edge uses dodge_zone_px (default 8), not a fixed 48px band.
+        assert_eq!(p.step(&input(20, at(PILL.right + 7, 10)), &s).state, IslandState::ThinLip);
+        let outside_margin = at(PILL.right + 20, 10);
+        let out = p.step(&input(100, outside_margin), &s);
         assert_eq!(out.state, IslandState::ThinLip, "held for return delay");
         assert_eq!(out.next_timer_ms, Some(140));
-        assert_eq!(p.step(&input(240, left), &s).state, IslandState::LyricsPill);
+        assert_eq!(p.step(&input(240, outside_margin), &s).state, IslandState::LyricsPill);
     }
 
     #[test]
@@ -335,14 +374,76 @@ mod tests {
         let mut p = SmartPolicy::default();
         for t in [0, 100, 1000] {
             assert_eq!(p.step(&input(t, at(960, -100)), &s).state, IslandState::LyricsPill);
+            assert_eq!(p.step(&input(t + 10, at(960, -1)), &s).state, IslandState::LyricsPill);
         }
     }
 
     #[test]
     fn below_dodge_zone_keeps_pill() {
         let s = no_peek();
-        let out = SmartPolicy::default().step(&input(0, at(960, PILL.bottom + 48)), &s);
+        let out = SmartPolicy::default().step(&input(0, at(960, PILL.bottom + 8)), &s);
         assert_eq!(out.state, IslandState::LyricsPill);
+    }
+
+    #[test]
+    fn dodge_hitbox_tracks_narrow_wrapped_capsule_and_floating_top() {
+        let mut s = no_peek();
+        let narrow = Rect { left: 880, top: 6, right: 1040, bottom: 78 };
+        let mut i = PolicyInput {
+            pill: narrow,
+            monitor_top: Some(0),
+            ..input(0, at(860, 20))
+        };
+        assert_eq!(SmartPolicy::default().step(&i, &s).state, IslandState::LyricsPill);
+        i.cursor = at(872, 85);
+        assert_eq!(SmartPolicy::default().step(&i, &s).state, IslandState::ThinLip);
+
+        // Floating pill dodges symmetrically above as well and ignores top rail dwell.
+        s.behavior.floating = true;
+        let floating_pill = Rect { left: 400, top: 500, right: 620, bottom: 560 };
+        let mut p = SmartPolicy::default();
+        let mut fi = PolicyInput { pill: floating_pill, monitor_top: Some(0), ..input(0, at(500, 492)) };
+        assert_eq!(p.step(&fi, &s).state, IslandState::ThinLip);
+        fi.now_ms = 300;
+        fi.cursor = at(500, 0);
+        assert_eq!(p.step(&fi, &s).state, IslandState::LyricsPill);
+        fi.now_ms = 600;
+        assert_eq!(p.step(&fi, &s).state, IslandState::LyricsPill, "floating pill never dwells on top rail");
+    }
+
+    #[test]
+    fn dragging_lock_prevents_dodge_and_drawer_retract() {
+        let s = no_peek();
+        let mut p = SmartPolicy::default();
+        let t = open_by_dwell(&mut p, &s, 0);
+        let mut i = input(t + 50, FAR);
+        i.locks.dragging = true;
+        assert_eq!(p.step(&i, &s).state, IslandState::ExpandedDrawer);
+        i.now_ms = t + 2000;
+        assert_eq!(p.step(&i, &s).state, IslandState::ExpandedDrawer);
+    }
+
+    #[test]
+    fn dim_fullscreen_dodges_independently_when_enabled() {
+        let mut s = no_peek();
+        s.behavior.fullscreen_rule = FullscreenRule::DimClickThrough;
+        s.behavior.dim_dodge = true;
+        let mut p = SmartPolicy::default();
+        let fs = |t, c| PolicyInput { fullscreen: FullscreenKind::Borderless, ..input(t, c) };
+        let out = p.step(&fs(0, FAR), &s);
+        assert_eq!(out.state, IslandState::LyricsPill);
+        assert_eq!(out.target_opacity, s.appearance.opacity * FULLSCREEN_DIM);
+        assert!(out.click_through);
+
+        let dodged = p.step(&fs(10, at(960, PILL.bottom + 4)), &s);
+        assert_eq!(dodged.state, IslandState::ThinLip);
+        assert!(dodged.click_through);
+        assert_eq!(dodged.next_timer_ms, Some(220));
+
+        assert_eq!(p.step(&fs(100, FAR), &s).state, IslandState::ThinLip);
+        let back = p.step(&fs(230, FAR), &s);
+        assert_eq!(back.state, IslandState::LyricsPill);
+        assert_eq!(back.target_opacity, s.appearance.opacity * FULLSCREEN_DIM);
     }
 
     #[test]
@@ -421,7 +522,10 @@ mod tests {
         let s = no_peek();
         let mut p = SmartPolicy::default();
         let t = open_by_dwell(&mut p, &s, 0);
-        let locks = [OverlayLocks { scrubbing: true, menu_open: false }, OverlayLocks { scrubbing: false, menu_open: true }];
+        let locks = [
+            OverlayLocks { scrubbing: true, menu_open: false, dragging: false },
+            OverlayLocks { scrubbing: false, menu_open: true, dragging: false },
+        ];
         for (k, lock) in (1..).zip(locks) {
             let mut i = input(t + 2000 * k, FAR);
             i.locks = lock;

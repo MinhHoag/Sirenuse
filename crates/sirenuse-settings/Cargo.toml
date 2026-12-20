@@ -9,5 +9,5 @@ sirenuse-core.workspace = true
 sirenuse-win.workspace = true
 serde_json.workspace = true
 windows = { workspace = true, features = ["Win32_UI_Controls_Dialogs"] }
-eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
 

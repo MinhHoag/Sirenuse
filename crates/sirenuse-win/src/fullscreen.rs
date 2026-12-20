@@ -33,6 +33,10 @@ pub struct MonitorInfo {
 
 /// What the foreground app is doing right now.
 pub fn detect_fullscreen() -> FullscreenKind {
+    detect_on_monitor(None)
+}
+
+pub fn detect_on_monitor(selected: Option<isize>) -> FullscreenKind {
     // SAFETY: read-only queries on the foreground window; a stale HWND only makes them fail.
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -50,10 +54,14 @@ pub fn detect_fullscreen() -> FullscreenKind {
         if zoomed && style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0 {
             return FullscreenKind::None;
         }
+        let display = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+        if selected.is_some_and(|id| id != display.0 as isize) {
+            return FullscreenKind::None;
+        }
         if SHQueryUserNotificationState().is_ok_and(|s| matches!(s, QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_BUSY | QUNS_PRESENTATION_MODE)) {
             return FullscreenKind::Exclusive;
         }
-        let Some(monitor) = monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)) else {
+        let Some(monitor) = monitor_info(display) else {
             return FullscreenKind::None;
         };
         let mut rect = RECT::default();

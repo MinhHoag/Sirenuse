@@ -77,7 +77,7 @@ pub fn target(state: IslandState, s: &Settings) -> Capsule {
     };
     Capsule {
         x: (canvas - w) / 2.0,
-        y: if s.appearance.attached || matches!(state, IslandState::Hidden | IslandState::ThinLip) {
+        y: if (s.appearance.attached && !s.behavior.floating) || matches!(state, IslandState::Hidden | IslandState::ThinLip) {
             0.
         } else {
             6.
@@ -181,6 +181,8 @@ struct Input {
     pressed: Option<usize>,
     scrubbing: bool,
     idle_drag: bool,
+    moving: Option<(i32, i32)>,
+    move_mode: bool,
     scrub_fraction: f32,
     display_changed: bool,
     frame_dirty: bool,
@@ -271,6 +273,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     },
                 );
             }
+            WM_LBUTTONDOWN if st.move_mode => {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    st.moving = Some((pt.x, pt.y));
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP if st.moving.is_some() => {
+                st.moving = None;
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
             WM_LBUTTONDOWN => {
                 let (x, y) = xy();
                 if !st.drawer {
@@ -342,6 +357,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = ReleaseCapture();
             }
             WM_CAPTURECHANGED => {
+                st.moving = None;
                 st.scrubbing = false;
                 st.pressed = None;
             }
@@ -508,9 +524,19 @@ impl Island {
     pub fn pill_bounds(&self, s: &Settings) -> Capsule {
         let mut pill = target(IslandState::LyricsPill, s);
         if let Some(desired) = self.gpu.as_ref().and_then(|gpu| gpu.desired_pill) {
-            pill.h = desired.h;
+            pill = desired;
         }
         pill
+    }
+    pub fn dock_feedback(&mut self) {
+        self.current.w *= 0.92;
+        self.current.x = (self.width as f32 / self.scale - self.current.w) * 0.5;
+        self.current.y += 5.;
+        self.dirty = true;
+    }
+    pub fn move_mode(&mut self, active: bool) -> Option<(i32, i32)> {
+        self.input.move_mode = active || self.input.moving.is_some();
+        self.input.moving
     }
     pub fn scrubbing(&self) -> bool {
         self.input.scrubbing
@@ -577,7 +603,7 @@ impl Island {
             }
             self.input.drawer = p.state == IslandState::ExpandedDrawer;
             self.input.idle = false;
-            self.input.attached = s.appearance.attached;
+            self.input.attached = s.appearance.attached && !s.behavior.floating;
             if !self.input.drawer {
                 self.input.menu = false;
             }
@@ -1045,7 +1071,7 @@ impl Renderer {
                     .collect();
                 let format = self.write.CreateTextFormat(
                     windows::core::PCWSTR(family.as_ptr()),
-                    None,
+                    sirenuse_win::fonts::collection(&family),
                     DWRITE_FONT_WEIGHT(s.typography.font_weight as i32),
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
@@ -1201,7 +1227,7 @@ impl Renderer {
             self.context.Clear(Some(&color(0., 0., 0., 0.)));
             if c.w > 0.1 && c.h > 0.1 {
                 let mut shape = c.rounded();
-                let geometry: ID2D1Geometry = if s.appearance.attached {
+                let geometry: ID2D1Geometry = if s.appearance.attached && !s.behavior.floating {
                     let points = notch(c);
                     let path = self.factory.CreatePathGeometry()?;
                     let sink = path.Open()?;
@@ -1344,7 +1370,7 @@ impl Renderer {
                 rt.PopLayer();
                 self.rim.SetStartPoint(Vector2 { X: c.x, Y: 0. });
                 self.rim.SetEndPoint(Vector2 { X: c.x, Y: c.h });
-                if !s.appearance.attached {
+                if !s.appearance.attached || s.behavior.floating {
                     rt.DrawGeometry(&geometry, &self.rim, 1., None);
                 }
                 if self.dwell > 0. && p.state == IslandState::ThinLip {
@@ -1427,7 +1453,6 @@ impl Renderer {
                     if let Some(lyrics) = lyrics {
                         let mut preview = s.clone();
                         preview.typography.line_spacing = 0.90;
-                        preview.typography.text_align = TextAlign::Center;
                         preview.typography.single_line = false;
                         preview.typography.bg_vocals = false;
                         let left = if left > 100. { 134. } else { left };

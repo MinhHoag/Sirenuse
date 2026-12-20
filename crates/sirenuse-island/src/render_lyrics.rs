@@ -1,6 +1,15 @@
 use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 
+fn aligned_x(viewport: D2D_RECT_F, layout_width: f32, align: TextAlign) -> f32 {
+    let slack = ((viewport.right - viewport.left) - layout_width).max(0.);
+    match align {
+        TextAlign::Left => viewport.left,
+        TextAlign::Center => viewport.left + slack * 0.5,
+        TextAlign::Right => viewport.left + slack,
+    }
+}
+
 impl Renderer {
     pub(super) fn cinematic_size(
         &self,
@@ -10,7 +19,8 @@ impl Renderer {
         height: f32,
     ) -> Result<f32> {
         // Measure without trimming. Reserve a separate row for the quiet caption.
-        for size in [23., 22., 21., 20., 19., 18., 17., 16., 15., 14.] {
+        for px in (14..=(s.typography.font_size + 7.).round() as i32).rev() {
+            let size = px as f32;
             let (_, m) = self.layout_lines(text, size, s, width, 24)?;
             if m.height + 24. <= height {
                 return Ok(size);
@@ -70,7 +80,7 @@ impl Renderer {
                 .collect();
             let format = self.write.CreateTextFormat(
                 windows::core::PCWSTR(family.as_ptr()),
-                None,
+                sirenuse_win::fonts::collection(&family),
                 DWRITE_FONT_WEIGHT(s.typography.font_weight as i32),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -246,9 +256,7 @@ impl Renderer {
         let (alpha, _) = lyrics::transition(elapsed);
 
         let mut neutral = s.clone();
-        neutral.typography.text_align = TextAlign::Center;
         neutral.typography.duet_colors = false;
-        neutral.typography.text_color = TextColorMode::White;
         let s = &neutral;
         let height = viewport.bottom - viewport.top;
         let view_width = viewport.right - viewport.left;
@@ -334,30 +342,38 @@ impl Renderer {
                     rt.SetTransform(&original);
                     drawn?;
                     if let Some((layout, metrics)) = next {
-                        let brush = &self.lyric_brushes[1];
-                        brush.SetColor(&color(1., 1., 1., alpha * 0.29));
+                        let origin = Vector2 {
+                            X: aligned_x(viewport, metrics.layoutWidth, s.typography.text_align),
+                            Y: y + main_height + 6.,
+                        };
+                        let shadow = &self.lyric_brushes[2];
+                        shadow.SetColor(&color(0., 0., 0., alpha * 0.24));
                         rt.DrawTextLayout(
-                            Vector2 {
-                                X: viewport.left + (view_width - metrics.layoutWidth).max(0.) * 0.5,
-                                Y: y + main_height + 6.,
-                            },
+                            Vector2 { X: origin.X, Y: origin.Y + 1. },
                             &layout,
-                            brush,
+                            shadow,
                             D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         );
+                        let brush = &self.lyric_brushes[1];
+                        brush.SetColor(&color(1., 1., 1., alpha * 0.29));
+                        rt.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                     }
                     if let Some((layout, metrics)) = subtitle {
-                        let brush = &self.lyric_brushes[1];
-                        brush.SetColor(&color(1., 1., 1., alpha * 0.30));
+                        let origin = Vector2 {
+                            X: aligned_x(viewport, metrics.layoutWidth, s.typography.text_align),
+                            Y: y + main_height + 2.,
+                        };
+                        let shadow = &self.lyric_brushes[2];
+                        shadow.SetColor(&color(0., 0., 0., alpha * 0.24));
                         rt.DrawTextLayout(
-                            Vector2 {
-                                X: viewport.left + (view_width - metrics.layoutWidth).max(0.) * 0.5,
-                                Y: y + main_height + 2.,
-                            },
+                            Vector2 { X: origin.X, Y: origin.Y + 1. },
                             &layout,
-                            brush,
+                            shadow,
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
+                        let brush = &self.lyric_brushes[1];
+                        brush.SetColor(&color(1., 1., 1., alpha * 0.30));
+                        rt.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     }
                 }
                 Ok(())
@@ -385,8 +401,16 @@ impl Renderer {
             let view_width = viewport.right - viewport.left;
             let (layout, metrics) = self.lyric_layout(&line.text, size, s, view_width)?;
             let width = metrics.layoutWidth;
-            let x = viewport.left + (view_width - width).max(0.) * 0.5 - pan;
+            let x = aligned_x(viewport, width, s.typography.text_align) - pan;
             let origin = Vector2 { X: x, Y: y };
+            let shadow = &self.lyric_brushes[2];
+            shadow.SetColor(&color(0., 0., 0., alpha * 0.38));
+            rt.DrawTextLayout(
+                Vector2 { X: origin.X, Y: origin.Y + 1. },
+                &layout,
+                shadow,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
             let hi = color(1., 1., 1., alpha);
             let bright = &self.lyric_brushes[0];
             bright.SetColor(&hi);

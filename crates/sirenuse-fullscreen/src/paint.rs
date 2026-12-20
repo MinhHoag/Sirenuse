@@ -1932,7 +1932,7 @@ impl Canvas {
                             "Translate lyrics"
                         }),
                         ControlHit::Refetch => Some("Refresh lyrics"),
-                        ControlHit::Audio => Some("Audio output"),
+                        ControlHit::Audio => Some("Volume and output"),
                         ControlHit::Settings => Some("Settings"),
                         ControlHit::Exit => Some(if view.windowed {
                             "Fullscreen"

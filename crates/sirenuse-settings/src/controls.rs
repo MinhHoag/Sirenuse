@@ -2,46 +2,50 @@ use super::*;
 use egui::{Align2, FontId, Rect, Sense, Ui, pos2, vec2};
 
 pub const PAGES: [(&str, &str, &str); 9] = [
-    ("Look", "Look", "Pick a style, island shape and background."),
     (
-        "Layout",
-        "Layout",
-        "Choose how the full screen lyrics are arranged.",
+        "Styles",
+        "Styles",
+        "Choose a look, then adjust the background and colors.",
+    ),
+    (
+        "Full screen",
+        "Full screen",
+        "Set up the lyrics player and choose what happens in games and videos.",
     ),
     (
         "Text",
         "Text",
-        "Pick a font, size and how the words are colored.",
+        "Change the font, size and alignment of your lyrics.",
     ),
     (
-        "Motion",
-        "Motion",
-        "Choose how lines move and words light up.",
+        "Effects",
+        "Effects",
+        "Choose how lyrics move as the song plays.",
     ),
     (
         "Lyrics",
         "Lyrics",
-        "Refresh lyrics, fix timing or use your own file.",
+        "Fix the timing, reload a song or open a lyrics file.",
     ),
     (
         "Sources",
-        "Sources",
-        "Choose where Sirenuse looks for lyrics first.",
+        "Lyric sources",
+        "Choose where to look when a song has no lyrics.",
     ),
     (
         "Island",
         "Island",
-        "Choose how the island opens and gets out of the way.",
+        "Choose where the lyrics appear and how the player opens.",
     ),
     (
         "Advanced",
         "Advanced",
-        "Fine tune sizes, colors and timing.",
+        "Adjust the island dimensions, response times and performance.",
     ),
     (
-        "System",
-        "System",
-        "Startup, media players and saved settings.",
+        "General",
+        "General",
+        "Manage startup, music apps and audio.",
     ),
 ];
 
@@ -345,12 +349,12 @@ pub fn provider(
     enabled: &mut bool,
 ) -> Option<isize> {
     let (name, info) = match id {
-        "paxsenix" => ("Apple Music", "Via Paxsenix"),
+        "paxsenix" => ("Apple Music", "Lyrics and timing from Paxsenix"),
         "lyricsplus" => ("LyricsPlus", "Apple Music lyrics and timing"),
-        "amll" => ("AMLL", "Community word timing for Apple Music tracks"),
+        "amll" => ("AMLL", "Word timing for Apple Music songs"),
         "musixmatch" => ("Musixmatch", "Line and word timing"),
         "lrclib" => ("LRCLIB", "Community lyrics and line timing"),
-        "unison" => ("Unison", "Community TTML lyrics"),
+        "unison" => ("Unison", "Community lyrics with timing"),
         "netease" => ("NetEase", "Line and word timing"),
         _ => (id, ""),
     };
@@ -412,7 +416,7 @@ fn island(p: &egui::Painter, r: Rect, attached: bool, radius: f32, color: Color3
 pub fn shapes(ui: &mut Ui, attached: &mut bool) {
     let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
     ui.horizontal(|ui| {
-        for (value, label) in [(true, "Attached notch"), (false, "Floating pill")] {
+        for (value, label) in [(true, "Attached notch"), (false, "Rounded pill")] {
             let (tile, clicked) = tile(ui, w, 69., label, *attached == value);
             let r = Rect::from_center_size(tile.center_top() + vec2(0., 23.), vec2(90., 23.));
             island(ui.painter(), r, value, 12., Color32::BLACK);
@@ -487,23 +491,45 @@ pub fn animation_choices(ui: &mut Ui, chosen: &mut WordAnimation) {
 pub fn sample(ui: &mut Ui, settings: &Settings) {
     let a = &settings.appearance;
     let t = &settings.typography;
-    let h = (a.pill_height as f32).clamp(48., 120.);
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + 56.), Sense::hover());
+    // Keep the slider in place while the text changes size.
+    let h = (a.pill_height as f32)
+        .max(t.font_size * 1.5 + 16.)
+        .clamp(48., 80.);
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 124.), Sense::hover());
     if !ui.is_rect_visible(area) {
         return;
     }
     let time = ui.input(|i| i.time) as f32;
-    let phase = (time / 3.6).fract();
+    let phase = if t.reduced_motion {
+        1.
+    } else {
+        (time / 3.6).fract()
+    };
     let p = ui.painter_at(area);
-    let theme = palette(ui);
     let accent = match a.accent {
         AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
         _ => Color32::from_rgb(56, 194, 166),
     };
-    p.rect_filled(area, 11., theme.surface.lerp_to_gamma(accent, 0.08));
+    p.rect_filled(
+        area,
+        11.,
+        if ui.visuals().dark_mode {
+            Color32::from_gray(83)
+        } else {
+            Color32::from_gray(197)
+        },
+    );
     let w = (a.pill_width as f32).min(area.width() - 36.);
     let r = Rect::from_center_size(
-        area.center_top() + vec2(0., h / 2. + if a.attached { 0. } else { 10. }),
+        area.center_top()
+            + vec2(
+                0.,
+                if a.attached && !settings.behavior.floating {
+                    h / 2.
+                } else {
+                    48.
+                },
+            ),
         vec2(w, h),
     );
     let bg_time = if a.animate_background && !a.low_power && !t.reduced_motion {
@@ -522,7 +548,13 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     let bg = Color32::from_gray(12)
         .lerp_to_gamma(accent, intensity * (1. - a.darkening))
         .gamma_multiply(a.opacity);
-    island(&p, r, a.attached, (a.pill_radius as f32).min(h / 2.), bg);
+    island(
+        &p,
+        r,
+        a.attached && !settings.behavior.floating,
+        (a.pill_radius as f32).min(h / 2.),
+        bg,
+    );
     let mut content = r.shrink2(vec2(14., 0.));
     if a.show_cover_art {
         let d = (a.cover_art_size as f32).min(h - 16.);
@@ -557,6 +589,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     } else {
         "Let the music play"
     };
+    let line = if t.font_size > 32. { "Music" } else { line };
     let size = t
         .font_size
         .min(if sub.is_empty() { h * 0.65 } else { h * 0.43 })
@@ -566,10 +599,21 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
         TextColorMode::AccentTint => accent.lerp_to_gamma(Color32::WHITE, 0.65),
         TextColorMode::AlbumGradient => accent,
     };
-    let font = FontId::proportional(size);
+    let font = FontId::new(size, preview_face(&p, &t.font_family));
+    let measured = p.layout_no_wrap(line.into(), font.clone(), color).size().x;
+    let size = size * (content.width() / measured.max(1.)).min(1.);
+    let font = FontId::new(size, font.family);
     let width = p.layout_no_wrap(line.into(), font.clone(), color).size().x;
-    // The island is always centered and neutral; alignment only affects the stage and mini player.
-    let mut x = content.center().x - width / 2.;
+    let (mut x, anchor) = match t.text_align {
+        TextAlign::Left => (content.left(), Align2::LEFT_CENTER),
+        TextAlign::Center => (content.center().x - width / 2., Align2::CENTER_CENTER),
+        TextAlign::Right => (content.right() - width, Align2::RIGHT_CENTER),
+    };
+    let sub_x = match t.text_align {
+        TextAlign::Left => content.left(),
+        TextAlign::Right => content.right(),
+        TextAlign::Center => content.center().x,
+    };
     let y = content.center().y - if sub.is_empty() { 0. } else { size * 0.43 };
     let count = line.split_whitespace().count() as f32;
     for (i, word) in line.split_whitespace().enumerate() {
@@ -601,7 +645,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
                     Align2::LEFT_CENTER,
                     word,
                     font.clone(),
-                    color.gamma_multiply(pulse * 0.12 * t.glow as f32),
+                    color.gamma_multiply(pulse * 0.04 * t.glow as f32),
                 );
             }
         }
@@ -611,9 +655,9 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             1.
         };
         let dim = if t.word_animation == Focus {
-            0.22
+            0.55
         } else {
-            0.40
+            0.72
         };
         p.text(
             pos,
@@ -633,35 +677,40 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             pos,
             Align2::LEFT_CENTER,
             word,
-            FontId::proportional(size * scale),
+            FontId::new(size * scale, font.family.clone()),
             color,
         );
         x += advance;
     }
     if !sub.is_empty() {
         p.text(
-            content.center() + vec2(0., size * 0.55),
-            Align2::CENTER_CENTER,
+            pos2(sub_x, content.center().y + size * 0.55),
+            anchor,
             sub,
             FontId::proportional(size * 0.69),
-            Color32::from_white_alpha(88),
+            Color32::from_white_alpha(166),
         );
     }
     p.text(
         area.center_bottom() - vec2(0., 15.),
         Align2::CENTER_CENTER,
         format!(
-            "{} × {} px   /   {}",
-            a.pill_width,
-            a.pill_height,
-            if a.attached {
-                "Attached notch"
-            } else {
+            "{}   /   {:.0} px text",
+            if settings.behavior.floating {
                 "Floating pill"
-            }
+            } else if a.attached {
+                "Top center notch"
+            } else {
+                "Top center pill"
+            },
+            t.font_size
         ),
         FontId::proportional(12.),
-        theme.muted,
+        if ui.visuals().dark_mode {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(30)
+        },
     );
     if !t.reduced_motion && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
         ui.ctx()
@@ -749,18 +798,30 @@ pub fn art_tile(
 
 /// A four corner gradient, brightest at the top left.
 pub fn gradient(p: &egui::Painter, r: Rect, color: Color32) {
-    let black = Color32::BLACK;
     let mut mesh = egui::Mesh::default();
-    for (pos, t) in [
-        (r.left_top(), 0.0),
-        (r.right_top(), 0.45),
-        (r.right_bottom(), 0.92),
-        (r.left_bottom(), 0.6),
-    ] {
-        mesh.colored_vertex(pos, color.lerp_to_gamma(black, t));
+    let center = mesh.vertices.len() as u32;
+    mesh.colored_vertex(r.center(), color.lerp_to_gamma(Color32::BLACK, 0.44));
+    for (i, corner) in [
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+        r.right_top(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let d = *corner - r.center();
+        let sign = vec2(d.x.signum(), d.y.signum());
+        for step in 0..=6 {
+            let a = (i as f32 + step as f32 / 6.) * std::f32::consts::FRAC_PI_2;
+            let pt = *corner + (vec2(a.cos(), a.sin()) - sign) * 7.;
+            let shade = 0.56 * (pt.y - r.top()) / r.height() + 0.32 * (pt.x - r.left()) / r.width();
+            mesh.colored_vertex(pt, color.lerp_to_gamma(Color32::BLACK, shade));
+        }
     }
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
+    for i in 1..=28 {
+        mesh.add_triangle(center, i, i % 28 + 1);
+    }
     p.add(egui::Shape::mesh(mesh));
 }
 
@@ -913,36 +974,34 @@ pub fn motion_art(p: &egui::Painter, r: Rect, index: u8, ink: Color32) {
             );
         }
         3 => {
-            for k in 0..3 {
-                p.circle_filled(
-                    pos2(r.left() + 8. + 6. * k as f32, c.y + 12. - 3. * k as f32),
-                    1.6,
-                    soft,
-                );
-            }
+            let points = (0..=24)
+                .map(|i| {
+                    let x = i as f32 / 24.;
+                    c + vec2(42. + 10. * x, 9. - 18. * x - 3. * (x * 12.).sin())
+                })
+                .collect();
+            p.add(egui::Shape::line(points, Stroke::new(1.5_f32, ink)));
         }
         _ => {}
     }
 }
 
-/// A big "Aa" sample, drawn the way the font family tends to look.
-pub fn font_art(p: &egui::Painter, r: Rect, family: &str, ink: Color32) {
-    let file = match family {
-        "Mono" => "consolab.ttf",
-        "Serif" => "georgiab.ttf",
-        "Gothic" => "OLDENGL.TTF",
-        "Condensed" => "ARIALNB.TTF",
-        "Wide" | "Spotify Mix" => "arialbd.ttf",
-        "Neon tube" => "seguili.ttf",
-        "Inter" | "System" => "seguisb.ttf",
-        _ => "segoeuib.ttf",
+fn preview_face(p: &egui::Painter, family: &str) -> egui::FontFamily {
+    let name = match family {
+        "Spotify Mix" => "Outfit",
+        "System" => "seguisb.ttf",
+        _ => family,
     };
-    let face = egui::FontFamily::Name(file.into());
-    let face = if p.ctx().fonts(|fonts| fonts.families().contains(&face)) {
+    let face = egui::FontFamily::Name(name.into());
+    if p.ctx().fonts(|fonts| fonts.families().contains(&face)) {
         face
     } else {
         egui::FontFamily::Proportional
-    };
+    }
+}
+
+pub fn font_art(p: &egui::Painter, r: Rect, family: &str, ink: Color32) {
+    let face = preview_face(p, family);
     p.text(
         r.center(),
         Align2::CENTER_CENTER,
@@ -998,17 +1057,17 @@ pub fn reset_button(ui: &mut Ui) -> bool {
     let color = if response.hovered() { p.ink } else { p.muted };
     let stroke = Stroke::new(1.6_f32, color);
     let c = r.center();
-    let points: Vec<_> = (0..=18)
+    let points = (0..=32)
         .map(|k| {
-            let a = -0.2 * std::f32::consts::PI + 1.6 * std::f32::consts::PI * k as f32 / 18.;
-            c + vec2(a.cos(), a.sin()) * 7.
+            let angle = 2.8 - 5.15 * k as f32 / 32.;
+            c + vec2(angle.cos(), angle.sin()) * 8.
         })
         .collect();
-    let tip = *points.last().expect("arc has points");
     ui.painter().add(egui::Shape::line(points, stroke));
-    ui.painter()
-        .line_segment([tip, tip + vec2(-1., -5.5)], stroke);
-    ui.painter()
-        .line_segment([tip, tip + vec2(5., -2.)], stroke);
+    let tip = c - vec2(6., 5.5);
+    ui.painter().add(egui::Shape::line(
+        vec![tip - vec2(0., 5.), tip, tip + vec2(5., 0.)],
+        stroke,
+    ));
     response.clicked()
 }

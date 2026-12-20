@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bridge;
+mod placement;
 mod lyrics;
 use sirenuse_core::{
     clock::{OffsetStore, PlaybackClock},
@@ -32,7 +33,7 @@ use windows::{
             Threading::CreateMutexW,
         },
         UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MENU},
             WindowsAndMessaging::GetCursorPos,
         },
     },
@@ -289,6 +290,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut quit = false;
     let mut paused = false;
     let mut restart = false;
+    let mut placement = placement::Placement::default();
     let mut monitors = fullscreen::enumerate_monitors();
     let mut monitor_check = start;
     let mut applied = settings.clone();
@@ -350,15 +352,18 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             .find(|m| Some(&m.name) == settings.behavior.monitor_id.as_ref())
             .or_else(|| monitors.iter().find(|m| m.is_primary))
             .ok_or("No display monitor available")?;
-        island.configure(
-            &settings,
-            (
-                mon.bounds.left,
-                mon.bounds.top,
-                mon.bounds.right - mon.bounds.left,
-            ),
-            mon.dpi,
-        )?;
+        let mut cursor = POINT::default();
+        unsafe { let _ = GetCursorPos(&mut cursor); }
+        let alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
+        let moving = island.move_mode(alt);
+        let positioning = moving.is_some() || alt;
+        let scale = mon.dpi as f32 / 96.;
+        let drawer = sirenuse_island::target(IslandState::ExpandedDrawer, &settings);
+        let pill = island.pill_bounds(&settings);
+        let expanded = output.state == IslandState::ExpandedDrawer && !positioning;
+        let frame = if expanded { drawer } else { pill };
+        let origin = placement.update(&mut settings, mon, frame, moving, (cursor.x, cursor.y), scale, &mut island);
+        island.configure(&settings, (origin.0, origin.1, 0), mon.dpi)?;
         for event in media_rx.try_iter() {
             match event {
                 SmtcEvent::Playback(snap) => {
@@ -713,16 +718,9 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             }
             tray.set_mode(settings.behavior.mode);
         }
-        let mut cursor = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut cursor);
-        }
-        let scale = mon.dpi as f32 / 96.;
-        let pill = island.pill_bounds(&settings);
-        let drawer = sirenuse_island::target(IslandState::ExpandedDrawer, &settings);
         let screen = |c: sirenuse_island::Capsule| Rect {
             left: island.origin.0 + (c.x * scale) as i32,
-            top: island.origin.1,
+            top: island.origin.1 + (c.y * scale) as i32,
             right: island.origin.0 + ((c.x + c.w) * scale) as i32,
             bottom: island.origin.1 + ((c.y + c.h) * scale) as i32,
         };
@@ -732,6 +730,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         } else {
             snapshot.status
         };
+        let fullscreen = fullscreen::detect_on_monitor(Some(mon.id));
         output = policy.step(
             &PolicyInput {
                 now_ms: start.elapsed().as_millis() as u64,
@@ -741,11 +740,13 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                     y: cursor.y,
                     left_button_down: unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0,
                 },
-                fullscreen: fullscreen::detect_fullscreen(),
+                fullscreen,
                 locks: OverlayLocks {
+                    dragging: positioning,
                     scrubbing: island.scrubbing(),
                     menu_open: audio_menu.as_ref().is_some_and(|menu| !menu.is_finished()),
                 },
+                monitor_top: Some(mon.bounds.top),
                 pill: screen(pill),
                 drawer: screen(drawer),
                 track_changed: changed,
@@ -757,10 +758,15 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             && output.state == IslandState::ThinLip
             && settings.behavior.mode == BehaviorMode::Classic
             && !screen(pill).contains(cursor.x, cursor.y)
-            && fullscreen::detect_fullscreen() == FullscreenKind::None
+            && fullscreen == FullscreenKind::None
         {
             output.state = IslandState::LyricsPill;
             output.click_through = true;
+        }
+        if positioning && output.state != IslandState::Hidden && fullscreen == FullscreenKind::None {
+            output.state = IslandState::LyricsPill;
+            output.click_through = false;
+            output.target_opacity = 1.;
         }
         if paused || sirenuse_fullscreen::stage_in_front() {
             output.state = IslandState::Hidden;
