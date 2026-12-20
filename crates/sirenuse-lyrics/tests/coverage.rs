@@ -49,3 +49,27 @@ async fn reference_recordings_resolve_with_default_settings() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+#[ignore = "Translates two original sample lines using the configured translation service"]
+async fn live_vietnamese_second_line() {
+    use sirenuse_core::{lrc::parse_lrc, settings::SecondLineMode};
+    let dir = std::env::temp_dir().join(format!("sirenuse-translation-{}", std::process::id()));
+    let engine = LyricsEngine::with_data_dir(dir.clone()).unwrap();
+    let mut lyrics = parse_lrc(
+        "[00:00]There is a boat on the water\n[00:04]The sun is rising",
+        8000,
+    );
+    engine
+        .apply_second_line(&mut lyrics, SecondLineMode::Translation, "vi")
+        .await
+        .unwrap();
+    for line in &lyrics.lines {
+        assert!(
+            line.translated
+                .as_deref()
+                .is_some_and(|text| !text.is_empty() && text != line.text)
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
