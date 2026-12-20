@@ -482,9 +482,11 @@ pub fn parse_subtitle(input: &str, duration_ms: u64) -> Lyrics {
 pub fn parse_musixmatch(value: &Value, duration_ms: u64) -> Lyrics {
     let calls = &value["macro_calls"];
     let rich = string(&calls["track.richsync.get"]["message"]["body"]["richsync"]["richsync_body"]);
-    let lyrics = parse_richsync(rich, duration_ms);
-    if lyrics.quality() > 0 {
-        return lyrics;
+    if calls["track.richsync.get"]["message"]["header"]["status_code"] == 200 {
+        let lyrics = parse_richsync(rich, duration_ms);
+        if lyrics.quality() > 0 {
+            return lyrics;
+        }
     }
     for subtitle in rows(&calls["track.subtitles.get"]["message"]["body"]["subtitle_list"]) {
         let lyrics = parse_subtitle(string(&subtitle["subtitle"]["subtitle_body"]), duration_ms);
@@ -500,6 +502,20 @@ pub fn parse_musixmatch(value: &Value, duration_ms: u64) -> Lyrics {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn musixmatch_falls_back_from_failed_richsync_and_preserves_duet_voices() {
+        let body = json!({"macro_calls": {
+            "track.richsync.get": {"message": {"header": {"status_code": 404},
+                "body": {"richsync": {"richsync_body": "[{\"ts\":1,\"x\":\"wrong\"}]"}}}},
+            "track.subtitles.get": {"message": {"body": {"subtitle_list": [
+                {"subtitle": {"subtitle_body": "[00:01.00]v1: hello\n[00:02.00]v2: goodbye"}}
+            ]}}}
+        }});
+        let lyrics = parse_musixmatch(&body, 4000);
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].singer, Singer::Left);
+        assert_eq!(lyrics.lines[1].singer, Singer::Right);
+    }
     #[test]
     fn clocks_and_invalid_times() {
         for (s, ms) in [

@@ -83,6 +83,17 @@ pub fn name_key(track: &Track) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn musixmatch_2340_matches_without_accepting_instrumental_or_other_artist() {
+        let track = Track { title: "23:40".into(), artist: "H\u{e0}o".into(), duration_ms: 224000, ..Track::default() };
+        let mut candidate = Candidate { title: "23:40".into(), artists: vec!["Hao".into()], duration_ms: 224000 };
+        assert!(same_song(&track, &candidate, 6000));
+        candidate.title = "23:40 (Instrumental)".into();
+        assert!(!same_song(&track, &candidate, 6000));
+        candidate.title = track.title.clone();
+        candidate.artists = vec!["Other Artist".into()];
+        assert!(!same_song(&track, &candidate, 6000));
+    }
+    #[test]
     fn unrelated_title_prefixes_never_match() {
         for duration_ms in [0, 120000] {
             let track = Track {

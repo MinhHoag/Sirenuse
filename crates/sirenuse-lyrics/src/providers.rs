@@ -93,6 +93,29 @@ fn candidate(title: &Value, artist: &Value, duration_ms: u64) -> Candidate {
     }
 }
 
+fn musixmatch_params(track: &Track, token: &str) -> Vec<(&'static str, String)> {
+    let mut params = vec![
+        ("format", "json".into()),
+        ("namespace", "lyrics_richsynched".into()),
+        ("subtitle_format", "mxm".into()),
+        ("q_track", track.title.clone()),
+        ("q_artist", primary(track).into()),
+        ("q_artists", track.artist.clone()),
+        ("app_id", "mac-ios-v2.0".into()),
+        ("optional_calls", "track.richsync".into()),
+        ("richsync_compact_type", "words".into()),
+        ("usertoken", token.into()),
+    ];
+    if !track.album.is_empty() {
+        params.push(("q_album", track.album.clone()));
+    }
+    if track.duration_ms > 0 {
+        params.push(("q_duration", (track.duration_ms as f64 / 1000.0).to_string()));
+        params.push(("f_subtitle_length", (track.duration_ms / 1000).to_string()));
+    }
+    params
+}
+
 const SPOTIFY_SHORT_DELTA_MS: u64 = 10_000;
 const SPOTIFY_SHORT_TOLERANCE_MS: u64 = 1_500;
 
@@ -476,21 +499,7 @@ impl Providers {
     async fn musixmatch(&self, track: &Track) -> ProviderResult {
         for _ in 0..2 {
             let token = self.token().await?;
-            let params = vec![
-                ("format", "json".into()),
-                ("namespace", "lyrics_richsynched".into()),
-                ("subtitle_format", "mxm".into()),
-                ("q_track", track.title.clone()),
-                ("q_artist", primary(track).into()),
-                ("q_artists", track.artist.clone()),
-                ("q_album", track.album.clone()),
-                ("q_duration", (track.duration_ms as f64 / 1000.0).to_string()),
-                ("f_subtitle_length", (track.duration_ms / 1000).to_string()),
-                ("app_id", "mac-ios-v2.0".into()),
-                ("optional_calls", "track.richsync".into()),
-                ("richsync_compact_type", "words".into()),
-                ("usertoken", token.clone()),
-            ];
+            let params = musixmatch_params(track, &token);
             let response = self
                 .client
                 .get("https://apic-appmobile.musixmatch.com/ws/1.1/macro.subtitles.get")
@@ -794,6 +803,19 @@ fn lrclib_lyrics(v: &Value, duration: u64) -> Option<Lyrics> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn musixmatch_omits_unknown_album_and_duration() {
+        let track = Track { title: "23:40".into(), artist: "H\u{e0}o".into(), ..Track::default() };
+        let params = musixmatch_params(&track, "test-token");
+        for key in ["q_album", "q_duration", "f_subtitle_length"] {
+            assert!(!params.iter().any(|(name, _)| *name == key));
+        }
+        let track = Track { album: "23:40".into(), duration_ms: 224500, ..track };
+        let params = musixmatch_params(&track, "test-token");
+        assert!(params.contains(&("q_album", "23:40".into())));
+        assert!(params.contains(&("q_duration", "224.5".into())));
+        assert!(params.contains(&("f_subtitle_length", "224".into())));
+    }
     #[test]
     fn vietnamese_recording_guard() {
         let mut track = Track {
