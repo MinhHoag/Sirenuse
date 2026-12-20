@@ -92,12 +92,10 @@ fn zero_offset_has_no_plus_sign() {
     assert_eq!(format_offset(-100), "-100 ms");
 }
 
-#[test]
-fn sidebar_and_settings_fit_both_themes() {
-    let ctx = egui::Context::default();
+fn test_app() -> SettingsApp {
     let now = Instant::now();
     let settings = Settings::default();
-    let mut app = SettingsApp {
+    SettingsApp {
         saved: settings.clone(),
         settings,
         status: None,
@@ -108,6 +106,7 @@ fn sidebar_and_settings_fit_both_themes() {
         online: false,
         note: String::new(),
         tab: 0,
+        search: String::new(),
         players: String::new(),
         font_filter: String::new(),
         system_dark: true,
@@ -116,7 +115,13 @@ fn sidebar_and_settings_fit_both_themes() {
         preview: false,
         confirm_reset: false,
         confirm_offsets: false,
-    };
+    }
+}
+
+#[test]
+fn sidebar_and_settings_fit_both_themes() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
     app.status = Some(DaemonStatus {
         lyrics_source: Some("paxsenix".into()),
         lyrics_sync: "word".into(),
@@ -150,14 +155,7 @@ fn sidebar_and_settings_fit_both_themes() {
         };
         app.apply_theme(&ctx);
         for (tab, title) in [
-            "Look & Lyrics",
-            "Motion",
-            "This track",
-            "Sources",
-            "Behavior",
-            "Advanced",
-            "System",
-            "Lyric text",
+            "Look", "Layout", "Text", "Motion", "Lyrics", "Sources", "Island", "Advanced", "System",
         ]
         .iter()
         .enumerate()
@@ -199,7 +197,7 @@ fn sidebar_and_settings_fit_both_themes() {
         }
     }
 
-    app.tab = 5;
+    app.tab = 7;
     let mut visible = false;
     for _ in 0..12 {
         let out = ctx.run(
@@ -254,4 +252,58 @@ fn shape_and_language_patch_preserves_other_settings() {
             "lyrics":{"translation_language":edited.lyrics.translation_language}
         })
     );
+}
+
+#[test]
+fn search_finds_settings_across_pages() {
+    assert!(pages::search_hits("  ").is_empty());
+    assert!(pages::search_hits("refresh").contains(&(4, "Refresh lyrics")));
+    assert!(pages::search_hits("missing").contains(&(4, "When lyrics are missing")));
+    assert!(pages::search_hits("singer").iter().any(|h| h.0 == 1));
+    assert!(pages::search_hits("zzzz").is_empty());
+}
+
+#[test]
+fn page_reset_only_touches_its_own_page() {
+    let mut s = Settings::default();
+    s.typography.font_size = 40.;
+    s.typography.line_motion = 3;
+    s.music_when_missing = true;
+    s.appearance.opacity = 0.3;
+    pages::reset_page(&mut s, 3);
+    assert_eq!(
+        s.typography.line_motion,
+        Settings::default().typography.line_motion
+    );
+    assert_eq!(s.typography.font_size, 40.);
+    assert!(s.music_when_missing);
+    assert_eq!(s.appearance.opacity, 0.3);
+    pages::reset_page(&mut s, 4);
+    assert!(!s.music_when_missing);
+}
+
+#[test]
+fn mic_and_camera_switches_are_hidden() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tab = 8;
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(680., 1800.),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.show_panels(ctx),
+    );
+    for clipped in out.shapes {
+        if let egui::Shape::Text(text) = clipped.shape {
+            let label = text.galley.text();
+            assert!(
+                !label.contains("microphone") && !label.contains("camera"),
+                "{label}"
+            );
+        }
+    }
 }

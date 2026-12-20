@@ -1,21 +1,27 @@
 use super::*;
 use egui::{Align2, FontId, Rect, Sense, Ui, pos2, vec2};
 
-pub const PAGES: [(&str, &str, &str); 8] = [
+pub const PAGES: [(&str, &str, &str); 9] = [
+    ("Look", "Look", "Pick a style, island shape and background."),
     (
-        "Look",
-        "Look & Lyrics",
-        "Choose the island shape, colors and lyric style.",
+        "Layout",
+        "Layout",
+        "Choose how the full screen lyrics are arranged.",
+    ),
+    (
+        "Text",
+        "Text",
+        "Pick a font, size and how the words are colored.",
     ),
     (
         "Motion",
         "Motion",
-        "See how words light up as the song plays.",
+        "Choose how lines move and words light up.",
     ),
     (
-        "Track",
-        "This track",
-        "Reload lyrics, import a file or adjust sync.",
+        "Lyrics",
+        "Lyrics",
+        "Refresh lyrics, fix timing or use your own file.",
     ),
     (
         "Sources",
@@ -23,24 +29,19 @@ pub const PAGES: [(&str, &str, &str); 8] = [
         "Choose where Sirenuse looks for lyrics first.",
     ),
     (
-        "Behavior",
-        "Behavior",
+        "Island",
+        "Island",
         "Choose how the island opens and gets out of the way.",
     ),
     (
         "Advanced",
         "Advanced",
-        "Fine-tune dimensions, colors and timing.",
+        "Fine tune sizes, colors and timing.",
     ),
     (
         "System",
         "System",
-        "Manage startup, players and saved settings.",
-    ),
-    (
-        "Text",
-        "Lyric text",
-        "Choose a font, alignment and second line.",
+        "Startup, media players and saved settings.",
     ),
 ];
 
@@ -117,7 +118,7 @@ pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
     let (r, response) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
-            ((ui.max_rect().height() - 32.) / 8.).clamp(48., 56.),
+            ((ui.max_rect().height() - 32.) / 9.).clamp(44., 56.),
         ),
         Sense::click(),
     );
@@ -145,7 +146,7 @@ pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
     let line = |x, y, u, v| {
         painter.line_segment([c + vec2(x, y), c + vec2(u, v)], stroke);
     };
-    match index {
+    match [0, 8, 7, 1, 2, 3, 4, 5, 99][index.min(8)] {
         0 => {
             painter.rect_stroke(
                 Rect::from_center_size(c, vec2(21., 12.)),
@@ -188,6 +189,17 @@ pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
                 line(-9., y, 9., y);
                 painter.circle_filled(c + vec2(x, y), 2.6, color);
             }
+        }
+        8 => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(22., 15.)),
+                3.,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(-3., -7., -3., 7.);
+            line(1., -2., 7., -2.);
+            line(1., 2., 6., 2.);
         }
         7 => {
             line(-8., -7., 8., -7.);
@@ -556,11 +568,8 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     };
     let font = FontId::proportional(size);
     let width = p.layout_no_wrap(line.into(), font.clone(), color).size().x;
-    let mut x = match t.text_align {
-        TextAlign::Left => content.left(),
-        TextAlign::Center => content.center().x - width / 2.,
-        TextAlign::Right => content.right() - width,
-    };
+    // The island is always centered and neutral; alignment only affects the stage and mini player.
+    let mut x = content.center().x - width / 2.;
     let y = content.center().y - if sub.is_empty() { 0. } else { size * 0.43 };
     let count = line.split_whitespace().count() as f32;
     for (i, word) in line.split_whitespace().enumerate() {
@@ -659,4 +668,278 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     if !ui.input(|i| i.viewport().minimized.unwrap_or(false)) {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
+}
+
+/// Lays items out in equal columns. `item` receives the column width.
+pub fn grid(ui: &mut Ui, cols: usize, count: usize, mut item: impl FnMut(&mut Ui, usize, f32)) {
+    let gap = ui.spacing().item_spacing.x;
+    let w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).floor();
+    for row in 0..count.div_ceil(cols) {
+        ui.horizontal(|ui| {
+            for i in row * cols..((row + 1) * cols).min(count) {
+                item(ui, i, w);
+            }
+        });
+    }
+}
+
+/// A selectable card with a small drawing on top and a name and hint below.
+pub fn art_tile(
+    ui: &mut Ui,
+    width: f32,
+    art_height: f32,
+    title: &str,
+    hint: &str,
+    selected: bool,
+    art: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> bool {
+    let p = palette(ui);
+    let hint_galley = (!hint.is_empty()).then(|| {
+        ui.painter().layout(
+            hint.to_owned(),
+            FontId::proportional(11.),
+            p.muted,
+            width - 20.,
+        )
+    });
+    let height =
+        10. + art_height + 8. + 17. + hint_galley.as_ref().map_or(0., |g| g.size().y + 2.) + 10.;
+    let (r, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
+    });
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if selected {
+        p.surface.lerp_to_gamma(green(ui), 0.15)
+    } else if response.hovered() {
+        p.border
+    } else {
+        p.selection
+    };
+    let painter = ui.painter();
+    painter.rect(
+        r,
+        10.,
+        fill,
+        Stroke::new(
+            1.0_f32,
+            if selected || response.has_focus() {
+                green(ui)
+            } else {
+                p.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let area = Rect::from_min_size(r.min + vec2(10., 10.), vec2(width - 20., art_height));
+    art(painter, area, if selected { green(ui) } else { p.ink });
+    let mut y = area.bottom() + 8.;
+    painter.text(
+        pos2(r.left() + 10., y),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(13.),
+        p.ink,
+    );
+    y += 17.;
+    if let Some(g) = hint_galley {
+        painter.galley(pos2(r.left() + 10., y), g, p.muted);
+    }
+    response.clicked()
+}
+
+/// A four corner gradient, brightest at the top left.
+pub fn gradient(p: &egui::Painter, r: Rect, color: Color32) {
+    let black = Color32::BLACK;
+    let mut mesh = egui::Mesh::default();
+    for (pos, t) in [
+        (r.left_top(), 0.0),
+        (r.right_top(), 0.45),
+        (r.right_bottom(), 0.92),
+        (r.left_bottom(), 0.6),
+    ] {
+        mesh.colored_vertex(pos, color.lerp_to_gamma(black, t));
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    p.add(egui::Shape::mesh(mesh));
+}
+
+pub fn bar(p: &egui::Painter, center: egui::Pos2, width: f32, color: Color32) {
+    p.rect_filled(Rect::from_center_size(center, vec2(width, 4.)), 2., color);
+}
+
+/// Small drawings of the full screen layouts, in `stage_layout` order.
+pub fn layout_art(p: &egui::Painter, r: Rect, index: u8, ink: Color32) {
+    let soft = ink.gamma_multiply(0.45);
+    let c = r.center();
+    let cover = |center: egui::Pos2, size: f32, color: Color32| {
+        p.rect_filled(Rect::from_center_size(center, vec2(size, size)), 4., color)
+    };
+    let lines = |x: f32, y: f32, w: f32, align_center: bool| {
+        for (i, f) in [0.8, 1.0, 0.6].into_iter().enumerate() {
+            let cx = if align_center { x } else { x + w * f / 2. };
+            bar(
+                p,
+                pos2(cx, y + i as f32 * 8.),
+                w * f,
+                if i == 1 { ink } else { soft },
+            );
+        }
+    };
+    match index {
+        0 => {
+            cover(pos2(r.left() + 16., c.y), 26., soft);
+            lines(r.left() + 40., c.y - 8., 40., false);
+        }
+        1 => {
+            lines(r.left() + 6., c.y - 8., 40., false);
+            cover(pos2(r.left() + 76., c.y), 26., soft);
+        }
+        2 => {
+            gradient(
+                p,
+                Rect::from_min_size(r.left_top() + vec2(0., 2.), vec2(34., r.height() - 4.)),
+                ink,
+            );
+            lines(r.left() + 44., c.y - 8., 36., false);
+        }
+        3 => lines(r.left() + 8., c.y - 8., 62., false),
+        4 => {
+            p.circle_filled(pos2(r.left() + 18., c.y), 13., soft);
+            p.circle_filled(pos2(r.left() + 18., c.y), 4., ink);
+            lines(r.left() + 40., c.y - 8., 40., false);
+        }
+        5 => {
+            cover(pos2(c.x, r.top() + 7.), 12., soft);
+            lines(c.x, r.top() + 20., 56., true);
+        }
+        _ => {
+            cover(pos2(c.x, r.top() + 11.), 20., soft);
+            bar(p, pos2(c.x, r.bottom() - 6.), 52., ink);
+            bar(p, pos2(c.x, r.bottom() - 1.), 36., soft);
+        }
+    }
+}
+
+/// Small drawings of how lines move: slide, fade, flow, spring.
+pub fn motion_art(p: &egui::Painter, r: Rect, index: u8, ink: Color32) {
+    let soft = ink.gamma_multiply(0.4);
+    let c = r.center();
+    for i in -1i32..=1 {
+        let y = c.y + i as f32 * 9.;
+        let (dx, w, color) = match (index, i) {
+            (0, 0) => (0., 56., ink),
+            (0, _) => (4. * i as f32, 44., soft),
+            (1, 0) => (0., 52., ink),
+            (1, _) => (0., 40., ink.gamma_multiply(0.18)),
+            (2, 0) => (-6., 58., ink),
+            (2, _) => (6. * i as f32, 38., soft),
+            (_, 0) => (0., 62., ink),
+            (_, _) => (0., 34., soft),
+        };
+        bar(p, pos2(c.x + dx, y), w, color);
+    }
+    match index {
+        0 => {
+            p.arrow(
+                pos2(r.right() - 10., c.y + 10.),
+                vec2(8., 0.),
+                Stroke::new(1.2_f32, soft),
+            );
+        }
+        3 => {
+            for k in 0..3 {
+                p.circle_filled(
+                    pos2(r.left() + 8. + 6. * k as f32, c.y + 12. - 3. * k as f32),
+                    1.6,
+                    soft,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A big "Aa" sample, drawn the way the font family tends to look.
+pub fn font_art(p: &egui::Painter, r: Rect, family: &str, ink: Color32) {
+    let font = if family == "Mono" {
+        FontId::monospace(22.)
+    } else {
+        FontId::proportional(if family == "Condensed" { 20. } else { 23. })
+    };
+    let heavy = matches!(
+        family,
+        "Wide" | "Gothic" | "Rounded" | "Spotify Mix" | "Inter"
+    );
+    for dx in if heavy { vec![0., 0.9] } else { vec![0.] } {
+        p.text(
+            r.center() + vec2(dx, 0.),
+            Align2::CENTER_CENTER,
+            "Aa",
+            font.clone(),
+            ink,
+        );
+    }
+}
+
+/// Small drawings of the background styles.
+pub fn backdrop_art(p: &egui::Painter, r: Rect, mode: BackdropMode, ink: Color32) {
+    let tint = Color32::from_rgb(109, 59, 209);
+    match mode {
+        BackdropMode::LiquidColorWave => {
+            let clip = p.with_clip_rect(r);
+            clip.rect_filled(r, 6., Color32::from_gray(24));
+            clip.circle_filled(r.center() - vec2(14., 3.), 14., tint.gamma_multiply(0.8));
+            clip.circle_filled(
+                r.center() + vec2(12., 4.),
+                12.,
+                Color32::from_rgb(56, 194, 166).gamma_multiply(0.7),
+            );
+        }
+        BackdropMode::SpinningBlur => {
+            p.rect_filled(r, 6., Color32::from_gray(24));
+            for k in 1..4 {
+                p.circle_stroke(
+                    r.center(),
+                    4. * k as f32,
+                    Stroke::new(1.2_f32, ink.gamma_multiply(0.7 - 0.15 * k as f32)),
+                );
+            }
+        }
+        BackdropMode::StaticGradient => gradient(p, r, tint),
+        BackdropMode::SolidDark => {
+            p.rect_filled(r, 6., Color32::from_gray(14));
+        }
+    }
+}
+
+/// Circular arrow button for resetting the current page.
+pub fn reset_button(ui: &mut Ui) -> bool {
+    const TIP: &str = "Reset this page to default";
+    let p = palette(ui);
+    let (r, response) = ui.allocate_exact_size(vec2(32., 32.), Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(TIP);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, TIP));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(r, 9., p.selection);
+    }
+    let color = if response.hovered() { p.ink } else { p.muted };
+    let stroke = Stroke::new(1.6_f32, color);
+    let c = r.center();
+    let points: Vec<_> = (0..=18)
+        .map(|k| {
+            let a = -0.2 * std::f32::consts::PI + 1.6 * std::f32::consts::PI * k as f32 / 18.;
+            c + vec2(a.cos(), a.sin()) * 7.
+        })
+        .collect();
+    let tip = *points.last().expect("arc has points");
+    ui.painter().add(egui::Shape::line(points, stroke));
+    ui.painter()
+        .line_segment([tip, tip + vec2(-1., -5.5)], stroke);
+    ui.painter()
+        .line_segment([tip, tip + vec2(5., -2.)], stroke);
+    response.clicked()
 }
