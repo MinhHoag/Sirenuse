@@ -68,7 +68,7 @@ pub fn target(state: IslandState, s: &Settings) -> Capsule {
     let (w, h, r) = match state {
         IslandState::Hidden => (0.0, 0.0, 0.0),
         IslandState::ThinLip => (120.0, 2.0, 1.0),
-        IslandState::ExpandedDrawer => (468.0, 216.0, 24.0),
+        IslandState::ExpandedDrawer => (468.0, 256.0, 24.0),
         _ => (
             s.appearance.pill_width as f32,
             s.appearance.pill_height.max(48) as f32,
@@ -164,6 +164,7 @@ pub enum Action {
     Settings,
     RefetchLyrics,
     Fullscreen,
+    MiniPlayer,
     Audio,
 }
 #[derive(Default)]
@@ -186,13 +187,14 @@ struct Input {
     actions: VecDeque<Action>,
 }
 const MORE: usize = 3;
-const MENU_START: usize = 5;
-const BUTTONS: [(f32, f32, f32, f32, &str); 9] = [
-    (150., 164., 44., 40., "Previous"),
-    (212., 164., 44., 40., "Play"),
-    (274., 164., 44., 40., "Next"),
+const MENU_START: usize = 6;
+const BUTTONS: [(f32, f32, f32, f32, &str); 10] = [
+    (150., 204., 44., 40., "Previous"),
+    (212., 204., 44., 40., "Play"),
+    (274., 204., 44., 40., "Next"),
     (410., 14., 40., 40., "More"),
     (368., 14., 40., 40., "Fullscreen"),
+    (326., 14., 40., 40., "Mini player"),
     (274., 56., 174., 32., "Audio devices & volume"),
     (274., 88., 174., 32., "Fullscreen"),
     (274., 120., 174., 32., "Find lyrics again"),
@@ -200,7 +202,7 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 9] = [
 ];
 const SCRUB_LEFT: f32 = 18.;
 const SCRUB_WIDTH: f32 = 432.;
-const SCRUB_Y: f32 = 136.;
+const SCRUB_Y: f32 = 176.;
 fn scrub_fraction(x: f32, c: Capsule, idle: bool) -> f32 {
     let (left, width) = if idle {
         (0., c.w)
@@ -323,10 +325,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Some(1) => Some(Action::PlayPause),
                         Some(2) => Some(Action::Next),
                         Some(4) => Some(Action::Fullscreen),
-                        Some(5) => Some(Action::Audio),
-                        Some(6) => Some(Action::Fullscreen),
-                        Some(7) => Some(Action::RefetchLyrics),
-                        Some(8) => Some(Action::Settings),
+                        Some(5) => Some(Action::MiniPlayer),
+                        Some(6) => Some(Action::Audio),
+                        Some(7) => Some(Action::Fullscreen),
+                        Some(8) => Some(Action::RefetchLyrics),
+                        Some(9) => Some(Action::Settings),
                         _ => None,
                     } {
                         st.actions.push_back(action);
@@ -451,7 +454,7 @@ impl Island {
         unsafe {
             let scale = dpi as f32 / 96.;
             let width = ((s.appearance.pill_width.max(468) + 32) as f32 * scale).ceil() as u32;
-            let height = (244. * scale).ceil() as u32;
+            let height = (284. * scale).ceil() as u32;
             let origin = (bounds.0 + (bounds.2 - width as i32) / 2, bounds.1);
             let geometry_changed = self.width != width
                 || self.height != height
@@ -560,15 +563,7 @@ impl Island {
                 self.input.activity = Some(Instant::now());
             }
             self.input.drawer = p.state == IslandState::ExpandedDrawer;
-            let idle = self.input.drawer
-                && !self.input.menu
-                && !self.input.scrubbing
-                && self
-                    .input
-                    .activity
-                    .is_some_and(|at| at.elapsed() > Duration::from_millis(2500));
-            self.dirty |= idle != self.input.idle;
-            self.input.idle = idle;
+            self.input.idle = false;
             self.input.attached = s.appearance.attached;
             if !self.input.drawer {
                 self.input.menu = false;
@@ -1353,44 +1348,57 @@ impl Renderer {
                 if drawer && c.h > 140. {
                     rt.PushAxisAlignedClip(&rect(c.x, 0., c.w, c.h), D2D1_ANTIALIAS_MODE_ALIASED);
                     let left = if s.appearance.show_cover_art {
-                        self.cover(&rt, rect(c.x + 14., 12., 112., 112.))?;
-                        141.
+                        self.poster(&rt, c)?;
+                        self.header(
+                            &rt,
+                            &track.title,
+                            rect(c.x + 14., 115., 116., 24.),
+                            14.,
+                            false,
+                            s,
+                        )?;
+                        self.header(
+                            &rt,
+                            &track.artist,
+                            rect(c.x + 14., 139., 116., 18.),
+                            11.,
+                            true,
+                            s,
+                        )?;
+                        150.
                     } else {
+                        self.header(
+                            &rt,
+                            &track.title,
+                            rect(c.x + 18., 10., 260., 24.),
+                            14.,
+                            false,
+                            s,
+                        )?;
+                        self.header(
+                            &rt,
+                            &track.artist,
+                            rect(c.x + 18., 32., 260., 18.),
+                            11.,
+                            true,
+                            s,
+                        )?;
                         18.
                     };
-                    let width =
-                        (if self.idle { 448. } else { 362. }) - left - self.indicators.width();
-                    self.header(
-                        &rt,
-                        &track.title,
-                        rect(c.x + left, 12., width, 24.),
-                        17.,
-                        false,
-                        s,
-                    )?;
-                    self.header(
-                        &rt,
-                        &track.artist,
-                        rect(c.x + left, 36., width, 18.),
-                        12.,
-                        true,
-                        s,
-                    )?;
-                    self.dots(&rt, c.x + left + width + self.indicators.width(), 34.);
+                    self.dots(&rt, c.x + 310., 34.);
                     let mut shown = false;
                     if let Some(lyrics) = lyrics {
                         let mut preview = s.clone();
-                        preview.typography.font_size = 14.;
+                        preview.typography.font_size = 16.;
                         preview.typography.text_align = TextAlign::Left;
+                        preview.typography.single_line = false;
+                        preview.typography.second_line =
+                            sirenuse_core::settings::SecondLineMode::Off;
+                        preview.typography.bg_vocals = false;
                         shown = self.draw_lyrics(
                             lyrics,
                             effective,
-                            rect(
-                                c.x + left,
-                                58.,
-                                450. - left,
-                                if self.idle { 122. } else { 70. },
-                            ),
+                            rect(c.x + left, 56., 450. - left, 114.),
                             &preview,
                             time,
                             playing,
@@ -1399,19 +1407,17 @@ impl Renderer {
                     if !shown {
                         self.text_aligned(
                             &lyrics_badge(&track.source_app, lyrics, lyrics_status),
-                            rect(c.x + left, 58., 450. - left, 70.),
+                            rect(c.x + left, 56., 450. - left, 114.),
                             12.,
                             true,
                             s,
                             true,
                         )?;
                     }
-                    if !self.idle {
-                        if s.appearance.show_waveform {
-                            self.waveform(&rt, c.x + 234., 183., playing);
-                        }
-                        self.controls(&rt, c, hover, playing)?;
+                    if s.appearance.show_waveform {
+                        self.waveform(&rt, c.x + 234., 223., playing);
                     }
+                    self.controls(&rt, c, hover, playing)?;
                     let bar = Capsule {
                         x: if self.idle { c.x } else { c.x + SCRUB_LEFT },
                         y: if self.idle { c.h - 5. } else { SCRUB_Y },
@@ -1450,10 +1456,10 @@ impl Renderer {
                         );
                     }
                     if !self.idle {
-                        self.text(&stamp(pos), rect(c.x + 18., 142., 90., 20.), 11., true, s)?;
+                        self.text(&stamp(pos), rect(c.x + 18., 182., 90., 20.), 11., true, s)?;
                         self.text_aligned(
                             &format!("-{}", stamp(track.duration_ms.saturating_sub(pos))),
-                            rect(c.x + 378., 142., 72., 20.),
+                            rect(c.x + 378., 182., 72., 20.),
                             11.,
                             true,
                             s,
@@ -1566,6 +1572,26 @@ impl Renderer {
             self.composition.Commit()?;
             Ok(())
         }
+    }
+    fn poster(&self, rt: &ID2D1RenderTarget, c: Capsule) -> Result<()> {
+        if let Some(art) = &self.art {
+            // Crop the square artwork to a tall panel and fade its right edge.
+            for i in 0..35 {
+                let x = i as f32 * 4.;
+                let opacity = ((140. - x) / 32.).clamp(0., 1.);
+                let src_x = 50. + x * 124. / 140.;
+                unsafe {
+                    rt.DrawBitmap(
+                        art,
+                        Some(&rect(c.x + x, 0., 4., c.h)),
+                        opacity,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        Some(&rect(src_x, 0., 4. * 124. / 140., 224.)),
+                    );
+                }
+            }
+        }
+        Ok(())
     }
     fn cover(&self, rt: &ID2D1RenderTarget, r: D2D_RECT_F) -> Result<()> {
         unsafe {
@@ -1797,7 +1823,7 @@ mod tests {
         ] {
             let c = target(state, &s);
             assert!((2. * c.x + c.w - (s.appearance.pill_width.max(468) + 32) as f32).abs() < 0.01);
-            assert!(c.h <= 216.);
+            assert!(c.h <= 256.);
         }
     }
     #[test]
@@ -2199,6 +2225,7 @@ mod tests {
             Action::PlayPause,
             Action::Next,
             Action::Fullscreen,
+            Action::MiniPlayer,
             Action::Audio,
             Action::Fullscreen,
             Action::RefetchLyrics,

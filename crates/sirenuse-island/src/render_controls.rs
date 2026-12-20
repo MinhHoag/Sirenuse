@@ -379,6 +379,23 @@ impl Renderer {
                         line((7. * dx, 7. * dy), (7. * dx, 2. * dy));
                     }
                 }
+                5 => {
+                    rt.DrawRoundedRectangle(
+                        &Capsule {
+                            x: x - 9.,
+                            y: y - 7.,
+                            w: 18.,
+                            h: 14.,
+                            radius: 2.,
+                        }
+                        .rounded(),
+                        &brush,
+                        1.7,
+                        None,
+                    );
+                    line((1., 1.), (6., 1.));
+                    line((1., 4.), (6., 4.));
+                }
                 _ => {}
             }
         }
