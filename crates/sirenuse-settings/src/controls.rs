@@ -1,0 +1,622 @@
+use super::*;
+use egui::{Align2, FontId, Rect, Sense, Ui, pos2, vec2};
+
+pub const PAGES: [(&str, &str, &str); 7] = [
+    (
+        "Look",
+        "Look & Lyrics",
+        "Choose the island shape, colors and lyric style.",
+    ),
+    (
+        "Motion",
+        "Motion",
+        "See how words light up as the song plays.",
+    ),
+    (
+        "Track",
+        "This track",
+        "Reload lyrics, import a file or adjust sync.",
+    ),
+    (
+        "Sources",
+        "Sources",
+        "Choose where Sirenuse looks for lyrics first.",
+    ),
+    (
+        "Behavior",
+        "Behavior",
+        "Choose how the island opens and gets out of the way.",
+    ),
+    (
+        "Advanced",
+        "Advanced",
+        "Fine-tune dimensions, colors and timing.",
+    ),
+    (
+        "System",
+        "System",
+        "Manage startup, players and saved settings.",
+    ),
+];
+
+fn palette(ui: &Ui) -> Palette {
+    Palette::new(ui.visuals().dark_mode)
+}
+fn green(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(31, 212, 109)
+    } else {
+        Color32::from_rgb(0, 130, 68)
+    }
+}
+
+pub fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
+    let p = palette(ui);
+    ui.add_space(5.);
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .strong()
+            .size(11.)
+            .color(p.muted),
+    );
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(12)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui);
+        });
+}
+
+fn tile(ui: &mut Ui, width: f32, height: f32, label: &str, selected: bool) -> (Rect, bool) {
+    let p = palette(ui);
+    let (r, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let fill = if selected {
+        p.surface.lerp_to_gamma(green(ui), 0.15)
+    } else if response.hovered() {
+        p.border
+    } else {
+        p.selection
+    };
+    ui.painter().rect(
+        r,
+        9.,
+        fill,
+        Stroke::new(
+            1.0_f32,
+            if selected || response.has_focus() {
+                green(ui)
+            } else {
+                p.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        r.center_bottom() - vec2(0., 15.),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(13.),
+        p.ink,
+    );
+    (r, response.clicked())
+}
+
+pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
+    let p = palette(ui);
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    let painter = ui.painter();
+    if selected || response.hovered() || response.has_focus() {
+        painter.rect_filled(r, 10., if selected { p.selection } else { p.card });
+    }
+    if selected {
+        painter.rect_filled(
+            Rect::from_center_size(r.left_center(), vec2(3., 17.)),
+            2.,
+            p.ink,
+        );
+    }
+    let color = if selected || response.hovered() {
+        p.ink
+    } else {
+        p.muted
+    };
+    let c = r.center() - vec2(0., 10.);
+    let stroke = Stroke::new(1.55_f32, color);
+    let line = |x, y, u, v| {
+        painter.line_segment([c + vec2(x, y), c + vec2(u, v)], stroke);
+    };
+    match index {
+        0 => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(21., 12.)),
+                6.,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(c - vec2(4., 0.), 2., color);
+        }
+        1 => {
+            for (i, h) in [3., 6., 9., 4., 2.].into_iter().enumerate() {
+                let x = i as f32 * 4. - 8.;
+                line(x, -h, x, h);
+            }
+        }
+        2 => {
+            for y in [-6., -1., 4.] {
+                line(-9., y, -1., y);
+            }
+            line(5., 5., 5., -5.);
+            line(5., -5., 10., -6.);
+            painter.circle_filled(c + vec2(2., 5.), 3., color);
+        }
+        3 => {
+            for y in [-6., 0., 6.] {
+                painter.circle_stroke(c + vec2(-7., y), 1., stroke);
+                line(-2., y, 8., y);
+            }
+        }
+        4 => {
+            painter.add(egui::Shape::closed_line(
+                [(-6., -8.), (8., 2.), (1., 3.), (-3., 9.)]
+                    .map(|(x, y)| c + vec2(x, y))
+                    .to_vec(),
+                stroke,
+            ));
+        }
+        5 => {
+            for (x, y) in [(-4., -6.), (4., 0.), (-2., 6.)] {
+                line(-9., y, 9., y);
+                painter.circle_filled(c + vec2(x, y), 2.6, color);
+            }
+        }
+        _ => {
+            painter.rect_stroke(
+                Rect::from_center_size(c - vec2(0., 2.), vec2(20., 14.)),
+                3.,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(0., 5., 0., 8.);
+            line(-5., 8., 5., 8.);
+        }
+    }
+    painter.text(
+        r.center_bottom() - vec2(0., 13.),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(12.),
+        color,
+    );
+    response.clicked()
+}
+
+pub fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
+    let p = palette(ui);
+    let (r, mut response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, label)
+    });
+    let track = Rect::from_center_size(r.right_center() - vec2(19., 0.), vec2(38., 22.));
+    let t = ui.ctx().animate_bool(response.id, *value);
+    let fill = Color32::from_gray(if p.dark { 87 } else { 142 }).lerp_to_gamma(green(ui), t);
+    ui.painter().rect_filled(track, 11., fill);
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(
+            track.expand(2.),
+            13.,
+            Stroke::new(1.0_f32, p.muted),
+            egui::StrokeKind::Outside,
+        );
+    }
+    ui.painter().circle_filled(
+        track.left_center() + vec2(11. + 16. * t, 0.),
+        8.5,
+        Color32::WHITE,
+    );
+    ui.painter().text(
+        r.left_center(),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.),
+        p.ink,
+    );
+    response.changed()
+}
+
+pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choices: &[(T, &str)]) {
+    ui.label(label);
+    let w = (ui.available_width() - 4. * (choices.len() - 1) as f32) / choices.len() as f32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        for &(v, text) in choices {
+            if ui
+                .add_sized(
+                    [w, 30.],
+                    egui::Button::new(text)
+                        .selected(*value == v)
+                        .fill(if *value == v {
+                            palette(ui).border
+                        } else {
+                            palette(ui).surface
+                        }),
+                )
+                .clicked()
+            {
+                *value = v;
+            }
+        }
+    });
+}
+
+pub fn language(ui: &mut Ui, code: &mut String) {
+    const LANGS: &[(&str, &str)] = &[
+        ("ar", "Arabic"),
+        ("zh", "Chinese"),
+        ("nl", "Dutch"),
+        ("en", "English"),
+        ("fr", "French"),
+        ("de", "German"),
+        ("hi", "Hindi"),
+        ("id", "Indonesian"),
+        ("it", "Italian"),
+        ("ja", "Japanese"),
+        ("ko", "Korean"),
+        ("pl", "Polish"),
+        ("pt", "Portuguese"),
+        ("ru", "Russian"),
+        ("es", "Spanish"),
+        ("th", "Thai"),
+        ("tr", "Turkish"),
+        ("vi", "Vietnamese"),
+    ];
+    let selected = LANGS
+        .iter()
+        .find(|(id, _)| *id == code)
+        .map_or(code.as_str(), |(_, name)| *name)
+        .to_owned();
+    ui.horizontal(|ui| {
+        ui.label("Translate to");
+        egui::ComboBox::from_id_salt("language")
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for &(id, name) in LANGS {
+                    ui.selectable_value(code, id.to_owned(), name);
+                }
+            });
+    });
+}
+
+pub fn provider(
+    ui: &mut Ui,
+    i: usize,
+    count: usize,
+    id: &str,
+    enabled: &mut bool,
+) -> Option<isize> {
+    let (name, info) = match id {
+        "paxsenix" => ("Apple Music", "Via Paxsenix"),
+        "lyricsplus" => ("Apple Music (LyricsPlus)", "Via LyricsPlus"),
+        "musixmatch" => ("Musixmatch", "Line and word timing"),
+        "lrclib" => ("LRCLIB", "Community lyrics and line timing"),
+        "unison" => ("Unison", "Community TTML lyrics"),
+        "netease" => ("NetEase", "Line and word timing"),
+        _ => (id, ""),
+    };
+    let mut movement = None;
+    egui::Frame::new()
+        .fill(palette(ui).surface)
+        .inner_margin(8)
+        .corner_radius(9)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("{:02}", i + 1));
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width() - 135., 38.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.;
+                        ui.strong(name);
+                        ui.weak(info);
+                    },
+                );
+                for (dir, ok, arrow) in [(-1, i > 0, "↑"), (1, i + 1 < count, "↓")] {
+                    if ui
+                        .add_enabled(ok, egui::Button::new(arrow))
+                        .on_hover_text(if dir < 0 { "Move up" } else { "Move down" })
+                        .clicked()
+                    {
+                        movement = Some(dir);
+                    }
+                }
+                switch(ui, enabled, "");
+            });
+        });
+    movement
+}
+
+fn island(p: &egui::Painter, r: Rect, attached: bool, radius: f32, color: Color32) {
+    let mut corners = egui::CornerRadius::same(radius as u8);
+    if attached {
+        corners.nw = 0;
+        corners.ne = 0;
+        // The shoulders curve out toward the screen edge.
+        let size = (r.height() * 0.36).min(12.);
+        for (origin, sign) in [(r.left_top(), -1.), (r.right_top(), 1.)] {
+            for i in 0..size.ceil() as usize {
+                let y = i as f32;
+                let w = size - (size * size - (size - y).powi(2)).sqrt();
+                p.rect_filled(
+                    Rect::from_two_pos(origin + vec2(0., y), origin + vec2(sign * w, y + 1.)),
+                    0.,
+                    color,
+                );
+            }
+        }
+    }
+    p.rect_filled(r, corners, color);
+}
+
+pub fn shapes(ui: &mut Ui, attached: &mut bool) {
+    let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+    ui.horizontal(|ui| {
+        for (value, label) in [(true, "Attached notch"), (false, "Floating pill")] {
+            let (tile, clicked) = tile(ui, w, 69., label, *attached == value);
+            let r = Rect::from_center_size(tile.center_top() + vec2(0., 23.), vec2(90., 23.));
+            island(ui.painter(), r, value, 12., Color32::BLACK);
+            if clicked {
+                *attached = value;
+            }
+        }
+    });
+}
+
+pub fn animation_choices(ui: &mut Ui, chosen: &mut WordAnimation) {
+    use WordAnimation::*;
+    let w = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+    for row in [
+        [(Fill, "Fill"), (Glow, "Glow"), (Pop, "Pop")],
+        [(Rise, "Rise"), (Wave, "Wave"), (Karaoke, "Karaoke")],
+        [
+            (Focus, "Focus"),
+            (Bounce, "Bounce"),
+            (Typewriter, "Typewriter"),
+        ],
+    ] {
+        ui.horizontal(|ui| {
+            for (mode, name) in row {
+                let (r, clicked) = tile(ui, w, 64., name, *chosen == mode);
+                if clicked {
+                    *chosen = mode;
+                }
+                let c = r.center_top() + vec2(0., 21.);
+                let ink = if *chosen == mode {
+                    green(ui)
+                } else {
+                    palette(ui).ink
+                };
+                let p = ui.painter();
+                for i in -1i32..=1 {
+                    let dy = match mode {
+                        Rise => -4. * i as f32,
+                        Wave => 4. * i as f32,
+                        Bounce if i == 0 => -6.,
+                        _ => 0.,
+                    };
+                    let center = c + vec2(i as f32 * 18., dy);
+                    let size = match mode {
+                        Pop if i == 0 => vec2(19., 10.),
+                        Typewriter => vec2(5., 12.),
+                        _ => vec2(13., 6.),
+                    };
+                    if mode == Glow && i == 0 {
+                        p.circle_filled(center, 11., ink.gamma_multiply(0.2));
+                    }
+                    let alpha = match mode {
+                        Focus if i != 0 => 0.2,
+                        Fill | Karaoke if i < 0 => 1.,
+                        _ if i != 0 => 0.5,
+                        _ => 1.,
+                    };
+                    p.rect_filled(
+                        Rect::from_center_size(center, size),
+                        3.,
+                        ink.gamma_multiply(alpha),
+                    );
+                }
+                if mode == Karaoke {
+                    p.vline(c.x + 5., c.y - 7. ..=c.y + 7., Stroke::new(2.0_f32, ink));
+                }
+            }
+        });
+    }
+}
+
+pub fn sample(ui: &mut Ui, settings: &Settings) {
+    let a = &settings.appearance;
+    let t = &settings.typography;
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 136.), Sense::hover());
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+    let time = ui.input(|i| i.time) as f32;
+    let phase = (time / 3.6).fract();
+    let p = ui.painter_at(area);
+    let theme = palette(ui);
+    let accent = match a.accent {
+        AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
+        _ => Color32::from_rgb(56, 194, 166),
+    };
+    p.rect_filled(area, 11., theme.surface.lerp_to_gamma(accent, 0.08));
+    let w = (a.pill_width as f32).min(area.width() - 36.);
+    let h = (a.pill_height as f32).clamp(32., 92.);
+    let r = Rect::from_center_size(
+        area.center_top() + vec2(0., h / 2. + if a.attached { 0. } else { 10. }),
+        vec2(w, h),
+    );
+    let intensity = match a.backdrop {
+        BackdropMode::SolidDark => 0.,
+        BackdropMode::SpinningBlur => 0.35 + 0.1 * time.sin(),
+        BackdropMode::LiquidColorWave => 0.25 + 0.08 * (time * 2.).sin(),
+        BackdropMode::StaticGradient => 0.28,
+    };
+    let bg = Color32::from_gray(12)
+        .lerp_to_gamma(accent, intensity * (1. - a.darkening))
+        .gamma_multiply(a.opacity);
+    island(&p, r, a.attached, (a.pill_radius as f32).min(h / 2.), bg);
+    let mut content = r.shrink2(vec2(14., 0.));
+    if a.show_cover_art {
+        let d = (a.cover_art_size as f32).min(h - 8.);
+        let art = Rect::from_center_size(content.left_center() + vec2(d / 2., 0.), vec2(d, d));
+        p.rect_filled(art, 5., accent);
+        p.circle_filled(art.center(), d * 0.34, Color32::from_gray(35));
+        p.circle_filled(art.center(), d * 0.11, accent);
+        content.min.x += d + 8.;
+    }
+    if a.show_waveform {
+        for i in 0..4 {
+            let bar = content.right_center() - vec2(5. * i as f32, 0.);
+            p.rect_filled(
+                Rect::from_center_size(bar, vec2(3., 11. + 7. * (time * 6. + i as f32 * 2.).sin())),
+                2.,
+                Color32::WHITE,
+            );
+        }
+        content.max.x -= 24.;
+    }
+    let sub = match t.second_line {
+        SecondLineMode::Off => "",
+        SecondLineMode::NextLine => "Until the morning",
+        SecondLineMode::Romanization => "Ongaku wo kanjite",
+        SecondLineMode::Translation => match settings.lyrics.translation_language.as_str() {
+            "vi" => "Cứ để nhạc vang lên",
+            "es" => "Que suene la música",
+            "fr" => "Que la musique joue",
+            _ => "Let the music play",
+        },
+    };
+    let line = if t.second_line == SecondLineMode::Romanization {
+        "Feel the music"
+    } else {
+        "Let the music play"
+    };
+    let size = t
+        .font_size
+        .min(if sub.is_empty() { h * 0.65 } else { h * 0.43 })
+        .min(content.width() / 10.);
+    let color = match t.text_color {
+        TextColorMode::White => Color32::WHITE,
+        TextColorMode::AccentTint => accent.lerp_to_gamma(Color32::WHITE, 0.65),
+        TextColorMode::AlbumGradient => accent,
+    };
+    let font = FontId::proportional(size);
+    let width = p.layout_no_wrap(line.into(), font.clone(), color).size().x;
+    let mut x = match t.text_align {
+        TextAlign::Left => content.left(),
+        TextAlign::Center => content.center().x - width / 2.,
+        TextAlign::Right => content.right() - width,
+    };
+    let y = content.center().y - if sub.is_empty() { 0. } else { size * 0.43 };
+    let count = line.split_whitespace().count() as f32;
+    for (i, word) in line.split_whitespace().enumerate() {
+        use WordAnimation::*;
+        let progress = if t.word_by_word {
+            (phase * count - i as f32).clamp(0., 1.)
+        } else {
+            1.
+        };
+        let pulse = (progress * std::f32::consts::PI).sin();
+        let dy = match t.word_animation {
+            Rise => size * 0.12 * (1. - progress),
+            Bounce => -size * 0.15 * pulse,
+            Wave => size * 0.1 * (progress * std::f32::consts::TAU).sin(),
+            _ => 0.,
+        };
+        let pos = pos2(x, y + dy);
+        let advance = p
+            .layout_no_wrap(format!("{word} "), font.clone(), color)
+            .size()
+            .x;
+        let rect = Rect::from_min_size(pos - vec2(0., size * 0.55), vec2(advance, size * 1.1));
+        if matches!(t.word_animation, Glow | Karaoke) {
+            p.rect_filled(rect, 5., accent.gamma_multiply(pulse * 0.5));
+        }
+        let scale = if t.word_animation == Pop {
+            1. + 0.1 * pulse
+        } else {
+            1.
+        };
+        let dim = if t.word_animation == Focus {
+            0.22
+        } else {
+            0.48
+        };
+        p.text(
+            pos,
+            Align2::LEFT_CENTER,
+            word,
+            font.clone(),
+            color.gamma_multiply(dim),
+        );
+        let fraction = if t.word_animation == Typewriter {
+            (progress * word.len() as f32).ceil() / word.len() as f32
+        } else {
+            progress
+        };
+        let mut clip = content;
+        clip.max.x = x + advance * fraction;
+        p.with_clip_rect(clip).text(
+            pos,
+            Align2::LEFT_CENTER,
+            word,
+            FontId::proportional(size * scale),
+            color,
+        );
+        x += advance;
+    }
+    if !sub.is_empty() {
+        p.text(
+            content.center() + vec2(0., size * 0.55),
+            Align2::CENTER_CENTER,
+            sub,
+            FontId::proportional(size * 0.76),
+            Color32::LIGHT_GRAY,
+        );
+    }
+    p.text(
+        area.center_bottom() - vec2(0., 15.),
+        Align2::CENTER_CENTER,
+        format!(
+            "{} × {} px   /   {}",
+            a.pill_width,
+            a.pill_height,
+            if a.attached {
+                "Attached notch"
+            } else {
+                "Floating pill"
+            }
+        ),
+        FontId::proportional(12.),
+        theme.muted,
+    );
+    if !ui.input(|i| i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+}

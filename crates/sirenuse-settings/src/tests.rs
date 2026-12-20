@@ -5,9 +5,9 @@ fn palette_matches_reference() {
     let dark = Palette::new(true);
     let light = Palette::new(false);
     assert_eq!(dark.canvas, egui::Color32::from_gray(29));
-    assert_eq!(dark.surface, egui::Color32::BLACK);
+    assert_eq!(dark.surface, egui::Color32::from_gray(21));
     assert_eq!(dark.selection, egui::Color32::from_gray(48));
-    assert_eq!(light.canvas, egui::Color32::from_gray(226));
+    assert_eq!(light.canvas, egui::Color32::from_gray(244));
     assert_eq!(light.surface, egui::Color32::WHITE);
     assert_eq!(light.selection, egui::Color32::from_gray(222));
     let visuals = dark.visuals();
@@ -93,7 +93,7 @@ fn zero_offset_has_no_plus_sign() {
 }
 
 #[test]
-fn lyrics_panel_fits_default_window_and_scrolls_when_shorter() {
+fn sidebar_and_settings_fit_both_themes() {
     let ctx = egui::Context::default();
     let now = Instant::now();
     let settings = Settings::default();
@@ -107,13 +107,13 @@ fn lyrics_panel_fits_default_window_and_scrolls_when_shorter() {
         offline_patch: serde_json::json!({}),
         online: false,
         note: String::new(),
-        tab: 3,
+        tab: 0,
         players: String::new(),
         font_filter: String::new(),
         system_dark: true,
         applied_dark: None,
         next_poll: now,
-        preview_until: now,
+        preview: false,
         confirm_reset: false,
         confirm_offsets: false,
     };
@@ -141,68 +141,116 @@ fn lyrics_panel_fits_default_window_and_scrolls_when_shorter() {
         lyrics_provider: Some("paxsenix".into()),
         offset_ms: 0,
     });
-    app.apply_theme(&ctx);
-    for height in [660., 480.] {
-        let mut labels = Vec::new();
-        for _ in 0..3 {
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(680., height),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| app.show_panels(ctx),
-            );
-            labels.clear();
-            for clipped in output.shapes {
-                if let egui::Shape::Text(text) = clipped.shape {
-                    labels.push((text.galley.text().to_owned(), text.pos, clipped.clip_rect));
+
+    for dark in [true, false] {
+        app.settings.appearance.theme = if dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        app.apply_theme(&ctx);
+        for (tab, title) in [
+            "Look & Lyrics",
+            "Motion",
+            "This track",
+            "Sources",
+            "Behavior",
+            "Advanced",
+            "System",
+        ]
+        .iter()
+        .enumerate()
+        {
+            app.tab = tab;
+            for height in [480., 660., 1800.] {
+                for _ in 0..2 {
+                    let out = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(680., height),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| app.show_panels(ctx),
+                    );
+                    let mut found = false;
+                    for clipped in out.shapes {
+                        if let egui::Shape::Text(text) = clipped.shape {
+                            let label = text.galley.text();
+                            found |= label == *title && text.pos.x > 80.;
+                            // A moving mask intentionally reveals each word of the sample.
+                            if clipped.clip_rect.height() <= 92.
+                                && matches!(label, "Let" | "the" | "music" | "play")
+                            {
+                                continue;
+                            }
+                            assert!(
+                                text.pos.x + text.galley.size().x
+                                    <= clipped.clip_rect.right() + 1.0,
+                                "{title} overflows: {label}"
+                            );
+                        }
+                    }
+                    assert!(found, "missing {title}");
                 }
             }
         }
-        let system = labels.iter().find(|(text, _, _)| text == "System").unwrap();
-        let first = labels
-            .iter()
-            .find(|(text, _, _)| text == "Smart & Behavior")
-            .unwrap();
-        assert!(
-            (system.1.y - first.1.y).abs() < 1.,
-            "tabs must share one row"
+    }
+
+    app.tab = 5;
+    let mut visible = false;
+    for _ in 0..12 {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(680., 480.),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(350., 300.)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -180.),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| app.show_panels(ctx),
         );
-        let saved = labels.iter().find(|(text, _, _)| text == "Saved").unwrap();
-        let provider = labels
-            .iter()
-            .find(|(text, _, _)| text == "paxsenix")
-            .unwrap();
-        assert!(
-            provider.2.bottom() < saved.1.y,
-            "scroll clip must end above status"
-        );
-        if height == 660. {
-            for label in [
-                "lrclib",
-                "Quality target",
-                "Global offset (ms)",
-                "Current track offset: 0 ms",
-                "-100 ms",
-                "+100 ms",
-                "Reset track offset",
-                "Import Local .lrc / .ttml",
-                "Clear All Track Offsets",
-                "Browser bridge port",
-            ] {
-                let (_, pos, clip) = labels
-                    .iter()
-                    .find(|(text, _, _)| text == label)
-                    .unwrap_or_else(|| panic!("missing {label}: {labels:?}"));
-                assert!(
-                    clip.contains(*pos),
-                    "{label} is clipped at {pos:?}, clip {clip:?}"
-                );
-                assert!(pos.y + 16. < clip.bottom(), "{label} bottom is clipped");
+        for clipped in out.shapes {
+            if let egui::Shape::Text(text) = clipped.shape {
+                if text.galley.text() == "Browser bridge port" {
+                    visible = clipped
+                        .clip_rect
+                        .contains_rect(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                }
             }
         }
     }
+    assert!(
+        visible,
+        "scrolling must reveal the complete bridge port row"
+    );
+}
+
+#[test]
+fn shape_and_language_patch_preserves_other_settings() {
+    let before = Settings::default();
+    let mut edited = before.clone();
+    edited.appearance.attached = !before.appearance.attached;
+    edited.lyrics.translation_language = if before.lyrics.translation_language == "vi" {
+        "en"
+    } else {
+        "vi"
+    }
+    .into();
+    assert_eq!(
+        settings_diff(&before, &edited),
+        serde_json::json!({
+            "appearance":{"attached":edited.appearance.attached},
+            "lyrics":{"translation_language":edited.lyrics.translation_language}
+        })
+    );
 }

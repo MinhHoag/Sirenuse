@@ -27,6 +27,9 @@ use windows::{
     core::{PWSTR, w},
 };
 
+mod controls;
+use controls::*;
+
 const DEBOUNCE: Duration = Duration::from_millis(80);
 const POLL: Duration = Duration::from_millis(1500);
 const TITLE: &str = "Sirenuse Settings";
@@ -51,6 +54,11 @@ pub fn run_settings_window() -> Result<(), Box<dyn std::error::Error>> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
+            .with_icon(egui::IconData {
+                rgba: sirenuse_core::icon_rgba(64),
+                width: 64,
+                height: 64,
+            })
             .with_inner_size([680.0, 660.0])
             .with_min_inner_size([680.0, 480.0]),
         renderer: eframe::Renderer::Glow,
@@ -78,12 +86,12 @@ struct Palette {
     dark: bool,
     canvas: Color32,
     surface: Color32,
-    appearance: Color32,
+
     ink: Color32,
     selection: Color32,
     card: Color32,
     border: Color32,
-    stripe: Color32,
+
     muted: Color32,
 }
 impl Palette {
@@ -91,15 +99,15 @@ impl Palette {
         let c = |d, l| Color32::from_gray(if dark { d } else { l });
         Self {
             dark,
-            canvas: c(29, 226),
-            surface: c(0, 255),
-            appearance: c(34, 255),
+            canvas: c(29, 244),
+            surface: c(21, 255),
+
             ink: c(255, 25),
             selection: c(48, 222),
-            card: c(30, 234),
-            border: c(62, 200),
-            stripe: c(42, 225),
-            muted: c(150, 105),
+            card: c(39, 255),
+            border: c(56, 219),
+
+            muted: c(177, 92),
         }
     }
     fn visuals(self) -> egui::Visuals {
@@ -292,7 +300,7 @@ struct SettingsApp {
     system_dark: bool,
     applied_dark: Option<bool>,
     next_poll: Instant,
-    preview_until: Instant,
+    preview: bool,
     confirm_reset: bool,
     confirm_offsets: bool,
 }
@@ -342,7 +350,7 @@ impl SettingsApp {
             system_dark: system_is_dark(),
             applied_dark: None,
             next_poll: now,
-            preview_until: now,
+            preview: false,
             confirm_reset: false,
             confirm_offsets: false,
         };
@@ -371,8 +379,8 @@ impl SettingsApp {
         });
         ctx.set_visuals(Palette::new(dark).visuals());
         ctx.style_mut(|s| {
-            s.spacing.item_spacing = egui::vec2(10.0, 10.0);
-            s.spacing.button_padding = egui::vec2(12.0, 7.0);
+            s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            s.spacing.button_padding = egui::vec2(10.0, 5.0);
         });
         if let Ok(hwnd) = unsafe { FindWindowW(None, w!("Sirenuse Settings")) } {
             self.applied_dark = Some(dark);
@@ -487,9 +495,16 @@ impl SettingsApp {
         if self.pending.0.is_some() {
             return;
         }
+        let preview = match &request {
+            IpcRequest::Preview { enabled } => Some(*enabled),
+            _ => None,
+        };
         match send(request) {
             Ok(IpcResponse::Ok) => {
-                self.note = "Done".into();
+                if let Some(enabled) = preview {
+                    self.preview = enabled;
+                }
+                self.note.clear();
                 self.refresh();
             }
             Ok(IpcResponse::Error { message }) => self.note = message,
@@ -503,35 +518,41 @@ impl SettingsApp {
         let b = &mut self.settings.behavior;
         choice(
             ui,
-            "Mode",
+            "Open controls",
             &mut b.mode,
             &[
-                (BehaviorMode::InvertedSmart, "Inverted Smart"),
-                (BehaviorMode::Classic, "Classic"),
+                (BehaviorMode::InvertedSmart, "Auto-dodge tabs"),
+                (BehaviorMode::Classic, "Click or hover"),
             ],
         );
+        ui.weak(match b.mode {
+            BehaviorMode::InvertedSmart => {
+                "Move toward your tabs to hide the island. Hold at the top edge to open it."
+            }
+            BehaviorMode::Classic => "Point at the island or click it to open playback controls.",
+        });
+        ui.separator();
         choice(
             ui,
-            "Fullscreen Guard",
+            "In fullscreen",
             &mut b.fullscreen_rule,
             &[
                 (FullscreenRule::Hide, "Hide"),
-                (FullscreenRule::ThinLip, "ThinLip"),
-                (FullscreenRule::DimClickThrough, "DimClickThrough"),
+                (FullscreenRule::ThinLip, "Show a thin strip"),
+                (FullscreenRule::DimClickThrough, "Dim and ignore clicks"),
             ],
         );
-        slider(ui, "Dodge zone (px)", &mut b.dodge_zone_px, 0..=200);
-        slider(ui, "Edge trigger (px)", &mut b.edge_trigger_px, 1..=8);
-        slider(ui, "Dwell open (ms)", &mut b.dwell_open_ms, 0..=2000);
-        slider(ui, "Leave retract (ms)", &mut b.leave_retract_ms, 0..=3000);
-        slider(ui, "Return delay (ms)", &mut b.return_delay_ms, 0..=3000);
-        slider(ui, "Pause retract (sec)", &mut b.pause_retract_sec, 0..=600);
-        ui.checkbox(
+        switch(
+            ui,
             &mut b.pause_retract_to_hidden,
             "Retract to hidden when paused",
         );
         slider(ui, "Song peek (sec)", &mut b.song_peek_sec, 0..=30);
-        ui.checkbox(&mut b.drag_suppression, "Suppress expansion while dragging");
+        switch(
+            ui,
+            &mut b.drag_suppression,
+            "Suppress expansion while dragging",
+        );
         egui::ComboBox::from_label("Monitor")
             .selected_text(b.monitor_id.as_deref().unwrap_or("Primary monitor"))
             .show_ui(ui, |ui| {
@@ -557,23 +578,15 @@ impl SettingsApp {
     }
     fn appearance(&mut self, ui: &mut egui::Ui) {
         let a = &mut self.settings.appearance;
-        let palette = Palette::new(match a.theme {
-            ThemeMode::Dark => true,
-            ThemeMode::Light => false,
-            ThemeMode::System => self.system_dark,
-        });
-        caption_group(ui, "Appearance", palette, |ui| {
-            ui.radio_value(&mut a.theme, ThemeMode::Dark, "Dark");
-            ui.radio_value(&mut a.theme, ThemeMode::Light, "Light");
-            ui.radio_value(&mut a.theme, ThemeMode::System, "System");
-        });
-        slider(ui, "Pill width (px)", &mut a.pill_width, 260..=1200);
-        slider(ui, "Pill height (px)", &mut a.pill_height, 24..=120);
-        slider(
+        choice(
             ui,
-            "Pill radius (px)",
-            &mut a.pill_radius,
-            0..=a.pill_height / 2,
+            "Theme",
+            &mut a.theme,
+            &[
+                (ThemeMode::Dark, "Dark"),
+                (ThemeMode::Light, "Light"),
+                (ThemeMode::System, "Follow Windows"),
+            ],
         );
         ui.add(
             egui::Slider::new(&mut a.opacity, 0.2..=1.0)
@@ -585,40 +598,74 @@ impl SettingsApp {
             "Backdrop",
             &mut a.backdrop,
             &[
-                (BackdropMode::LiquidColorWave, "LiquidColorWave"),
-                (BackdropMode::SpinningBlur, "SpinningBlur"),
-                (BackdropMode::StaticGradient, "StaticGradient"),
-                (BackdropMode::SolidDark, "SolidDark"),
+                (BackdropMode::LiquidColorWave, "Liquid color wave"),
+                (BackdropMode::SpinningBlur, "Spinning blur"),
+                (BackdropMode::StaticGradient, "Static gradient"),
+                (BackdropMode::SolidDark, "Solid dark"),
             ],
         );
         slider(ui, "Darkening", &mut a.darkening, 0.0..=0.9);
-        let mut custom = matches!(a.accent, AccentMode::Custom(_));
-        if ui.checkbox(&mut custom, "Custom accent RGB").changed() {
-            a.accent = if custom {
-                AccentMode::Custom([180, 180, 180])
-            } else {
-                AccentMode::AlbumAuto
-            };
-        }
-        if let AccentMode::Custom(rgb) = &mut a.accent {
-            ui.horizontal(|ui| {
-                ui.color_edit_button_srgb(rgb);
-                ui.label(format!("RGB {}, {}, {}", rgb[0], rgb[1], rgb[2]));
-            });
-        } else {
-            ui.weak("Accent: AlbumAuto");
-        }
-        ui.checkbox(&mut a.show_cover_art, "Show cover art");
-        slider(ui, "Cover art size (px)", &mut a.cover_art_size, 16..=96);
-        ui.checkbox(&mut a.show_waveform, "Show waveform bars");
-        choice(
-            ui,
-            "FPS cap",
-            &mut a.fps_cap,
-            &[(15, "15"), (30, "30"), (60, "60")],
-        );
+        switch(ui, &mut a.show_cover_art, "Show cover art");
+        switch(ui, &mut a.show_waveform, "Show waveform bars");
     }
-    fn typography(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn advanced(&mut self, ui: &mut egui::Ui) {
+        group(ui, "Island size", |ui| {
+            let a = &mut self.settings.appearance;
+            slider(ui, "Pill width (px)", &mut a.pill_width, 260..=1200);
+            slider(ui, "Pill height (px)", &mut a.pill_height, 24..=120);
+            slider(
+                ui,
+                "Pill radius (px)",
+                &mut a.pill_radius,
+                0..=a.pill_height / 2,
+            );
+            slider(ui, "Cover art size (px)", &mut a.cover_art_size, 16..=96);
+        });
+        group(ui, "Color and performance", |ui| {
+            let a = &mut self.settings.appearance;
+            let mut custom = matches!(a.accent, AccentMode::Custom(_));
+            if switch(ui, &mut custom, "Custom accent RGB") {
+                a.accent = if custom {
+                    AccentMode::Custom([180, 180, 180])
+                } else {
+                    AccentMode::AlbumAuto
+                };
+            }
+            if let AccentMode::Custom(rgb) = &mut a.accent {
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(rgb);
+                    ui.label(format!("RGB {}, {}, {}", rgb[0], rgb[1], rgb[2]));
+                });
+            } else {
+                ui.weak("Use the album color");
+            }
+            choice(
+                ui,
+                "FPS cap",
+                &mut a.fps_cap,
+                &[(15, "15"), (30, "30"), (60, "60")],
+            );
+        });
+        group(ui, "Pointer and timing", |ui| {
+            let b = &mut self.settings.behavior;
+            slider(ui, "Dodge zone (px)", &mut b.dodge_zone_px, 0..=200);
+            slider(ui, "Edge trigger (px)", &mut b.edge_trigger_px, 1..=8);
+            slider(ui, "Dwell open (ms)", &mut b.dwell_open_ms, 0..=2000);
+            slider(ui, "Leave retract (ms)", &mut b.leave_retract_ms, 0..=3000);
+            slider(ui, "Return delay (ms)", &mut b.return_delay_ms, 0..=3000);
+            slider(ui, "Pause retract (sec)", &mut b.pause_retract_sec, 0..=600);
+        });
+        group(ui, "Browser timing", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Browser bridge port");
+                ui.add(
+                    egui::DragValue::new(&mut self.settings.lyrics.bridge_port).range(1024..=65535),
+                );
+            });
+            ui.weak("Reserved for the browser bridge. Timing currently comes from Windows.");
+        });
+    }
+    fn typography(&mut self, ui: &mut egui::Ui) {
         let t = &mut self.settings.typography;
         ui.horizontal(|ui| {
             ui.label("Filter fonts");
@@ -659,8 +706,8 @@ impl SettingsApp {
             &mut t.text_color,
             &[
                 (TextColorMode::White, "White"),
-                (TextColorMode::AccentTint, "AccentTint"),
-                (TextColorMode::AlbumGradient, "AlbumGradient"),
+                (TextColorMode::AccentTint, "Accent tint"),
+                (TextColorMode::AlbumGradient, "Album gradient"),
             ],
         );
         choice(
@@ -669,109 +716,24 @@ impl SettingsApp {
             &mut t.second_line,
             &[
                 (SecondLineMode::Off, "Off"),
-                (SecondLineMode::NextLine, "NextLine"),
+                (SecondLineMode::NextLine, "Next lyric"),
                 (SecondLineMode::Translation, "Translation"),
                 (SecondLineMode::Romanization, "Romanization"),
             ],
         );
-        ui.checkbox(&mut t.word_by_word, "Word-by-word lyrics");
-        choice(
+        language(ui, &mut self.settings.lyrics.translation_language);
+    }
+    fn motion(&mut self, ui: &mut egui::Ui) {
+        let t = &mut self.settings.typography;
+        switch(ui, &mut t.word_by_word, "Highlight each word");
+        animation_choices(ui, &mut t.word_animation);
+        switch(
             ui,
-            "Word animation",
-            &mut t.word_animation,
-            &[
-                (WordAnimation::Fill, "Fill"),
-                (WordAnimation::Glow, "Glow"),
-                (WordAnimation::Pop, "Pop"),
-                (WordAnimation::Rise, "Rise"),
-                (WordAnimation::Karaoke, "Karaoke"),
-                (WordAnimation::Focus, "Focus"),
-                (WordAnimation::Bounce, "Bounce"),
-                (WordAnimation::Wave, "Wave"),
-                (WordAnimation::Typewriter, "Typewriter"),
-            ],
+            &mut t.estimate_words,
+            "Estimate timing for line-synced lyrics",
         );
-        ui.checkbox(&mut t.estimate_words, "Estimate word timing");
-        ui.checkbox(&mut t.duet_colors, "Duet colors");
-        ui.checkbox(&mut t.bg_vocals, "Background vocals");
-        if ui.button("Preview animation").clicked() {
-            self.preview_until = Instant::now() + Duration::from_secs(3);
-        }
-        // A short preview only repaints while requested. The island remains the exact DirectWrite preview.
-        let remaining = self
-            .preview_until
-            .saturating_duration_since(Instant::now())
-            .as_secs_f32();
-        let progress = if remaining > 0.0 {
-            (3.0 - remaining) / 3.0
-        } else {
-            1.0
-        };
-        ui.weak("Live pill uses your selected Windows font and animation.");
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 10.0, ui.visuals().extreme_bg_color);
-        let words = ["Let", "the", "music", "play"];
-        for (i, word) in words.iter().enumerate() {
-            let active = (progress * 4.0 - i as f32).clamp(0.0, 1.0);
-            let pulse = (active * std::f32::consts::PI).sin();
-            let dy = match t.word_animation {
-                WordAnimation::Rise => 8.0 * (1.0 - active),
-                WordAnimation::Bounce => -8.0 * pulse,
-                WordAnimation::Wave => 6.0 * (active * std::f32::consts::TAU).sin(),
-                _ => 0.0,
-            };
-            let size = if t.word_animation == WordAnimation::Pop {
-                18.0 + 4.0 * pulse
-            } else {
-                18.0
-            };
-            let display = if t.word_animation == WordAnimation::Typewriter {
-                word.chars()
-                    .take((word.len() as f32 * active).ceil() as usize)
-                    .collect::<String>()
-            } else {
-                word.to_string()
-            };
-            let color = if active > 0.0 {
-                ui.visuals().text_color()
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            let pos = rect.left_center() + egui::vec2(22.0 + i as f32 * 90.0, dy);
-            if t.word_animation == WordAnimation::Glow && pulse > 0.0 {
-                ui.painter().circle_filled(
-                    pos + egui::vec2(20.0, 0.0),
-                    18.0,
-                    color.gamma_multiply(0.07 * pulse),
-                );
-            }
-            if t.word_animation == WordAnimation::Karaoke && active > 0.0 {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(
-                        pos - egui::vec2(4.0, 14.0),
-                        egui::vec2(72.0 * active, 28.0),
-                    ),
-                    5.0,
-                    ui.visuals().selection.bg_fill,
-                );
-            }
-            ui.painter().text(
-                pos,
-                egui::Align2::LEFT_CENTER,
-                display,
-                egui::FontId::proportional(size),
-                if t.word_animation == WordAnimation::Focus {
-                    color.gamma_multiply(0.4 + 0.6 * active)
-                } else {
-                    color
-                },
-            );
-        }
-        if remaining > 0.0 {
-            ctx.request_repaint_after(Duration::from_millis(33));
-        }
+        switch(ui, &mut t.duet_colors, "Use separate colors for duets");
+        switch(ui, &mut t.bg_vocals, "Show background vocals");
     }
     fn lyrics(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 5.0;
@@ -799,42 +761,12 @@ impl SettingsApp {
             ui.weak("Track and lyrics status unavailable");
         }
         if ui
-            .add_enabled(self.online, egui::Button::new("Refetch"))
+            .add_enabled(self.online, egui::Button::new("Reload lyrics"))
             .clicked()
         {
             self.action(IpcRequest::RefetchLyrics);
         }
         ui.separator();
-        ui.label("Providers, first enabled match has priority");
-        let mut movement = None;
-        let count = self.settings.lyrics.providers.len();
-        for (i, p) in self.settings.lyrics.providers.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut p.enabled, &p.id);
-                if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
-                    movement = Some((i, -1));
-                }
-                if ui
-                    .add_enabled(i + 1 < count, egui::Button::new("Down"))
-                    .clicked()
-                {
-                    movement = Some((i, 1));
-                }
-            });
-        }
-        if let Some((index, direction)) = movement {
-            reorder(&mut self.settings.lyrics.providers, index, direction);
-        }
-        choice(
-            ui,
-            "Quality target",
-            &mut self.settings.lyrics.quality_target,
-            &[
-                (QualityTarget::Word, "Word"),
-                (QualityTarget::Line, "Line"),
-                (QualityTarget::Any, "Any"),
-            ],
-        );
         slider(
             ui,
             "Global offset (ms)",
@@ -851,7 +783,7 @@ impl SettingsApp {
         ui.add_enabled_ui(
             self.online && self.status.as_ref().is_some_and(|s| s.track.is_some()),
             |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("-100 ms").clicked() {
                         self.action(IpcRequest::AdjustOffset { delta_ms: -100 });
                     }
@@ -861,7 +793,7 @@ impl SettingsApp {
                     if ui.button("Reset track offset").clicked() {
                         self.action(IpcRequest::ResetOffset);
                     }
-                    if ui.button("Import Local .lrc / .ttml").clicked() {
+                    if ui.button("Import .lrc or .ttml").clicked() {
                         match select_lyrics_file() {
                             Ok(Some(path)) => self.action(IpcRequest::ImportLocalLyrics { path }),
                             Ok(None) => {}
@@ -872,7 +804,7 @@ impl SettingsApp {
             },
         );
         if ui
-            .add_enabled(self.online, egui::Button::new("Clear All Track Offsets"))
+            .add_enabled(self.online, egui::Button::new("Clear all track offsets"))
             .clicked()
         {
             self.confirm_offsets = true;
@@ -889,12 +821,29 @@ impl SettingsApp {
                 }
             });
         }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Browser bridge port");
-            ui.add(egui::DragValue::new(&mut self.settings.lyrics.bridge_port).range(1024..=65535));
-        });
-        ui.weak("Browser timing bridge arrives in Milestone 3. Current timing: SMTC.");
+    }
+    fn sources(&mut self, ui: &mut egui::Ui) {
+        ui.label("Try enabled sources from top to bottom.");
+        let mut movement = None;
+        let count = self.settings.lyrics.providers.len();
+        for (i, p) in self.settings.lyrics.providers.iter_mut().enumerate() {
+            if let Some(direction) = provider(ui, i, count, &p.id, &mut p.enabled) {
+                movement = Some((i, direction));
+            }
+        }
+        if let Some((index, direction)) = movement {
+            reorder(&mut self.settings.lyrics.providers, index, direction);
+        }
+        choice(
+            ui,
+            "Keep searching until",
+            &mut self.settings.lyrics.quality_target,
+            &[
+                (QualityTarget::Word, "Word sync"),
+                (QualityTarget::Line, "Line sync"),
+                (QualityTarget::Any, "Any lyrics"),
+            ],
+        );
     }
     fn system(&mut self, ui: &mut egui::Ui) {
         ui.label("Preferred media players (comma-separated, empty allows all)");
@@ -902,7 +851,7 @@ impl SettingsApp {
             self.settings.system.preferred_players = parse_players(&self.players);
         }
         let mut startup = self.settings.system.start_with_windows;
-        if ui.checkbox(&mut startup, "Start with Windows").changed() {
+        if switch(ui, &mut startup, "Start with Windows") {
             let result = if startup {
                 std::env::current_exe()
                     .map_err(|e| e.to_string())
@@ -925,21 +874,23 @@ impl SettingsApp {
             0.1..=4.0,
         );
         ui.weak("Audio capture and privacy indicators are planned for later milestones.");
-        ui.checkbox(
+        switch(
+            ui,
             &mut self.settings.system.show_mic_indicator,
             "Show microphone indicator (Milestone 4)",
         );
-        ui.checkbox(
+        switch(
+            ui,
             &mut self.settings.system.show_camera_indicator,
             "Show camera indicator (Milestone 4)",
         );
         if ui
-            .add_enabled(self.online, egui::Button::new("Restart Daemon"))
+            .add_enabled(self.online, egui::Button::new("Restart Sirenuse"))
             .clicked()
         {
             self.action(IpcRequest::RestartDaemon);
         }
-        if ui.button("Reset Defaults").clicked() {
+        if ui.button("Restore defaults").clicked() {
             self.confirm_reset = true;
         }
         if self.confirm_reset {
@@ -983,32 +934,16 @@ fn registration(registered: bool) -> &'static str {
         "unavailable / in use"
     }
 }
-fn choice<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut T,
-    choices: &[(T, &str)],
-) {
-    let selected = choices
-        .iter()
-        .find(|(v, _)| v == value)
-        .map(|(_, s)| *s)
-        .unwrap_or("Unknown");
-    egui::ComboBox::from_label(label)
-        .selected_text(selected)
-        .show_ui(ui, |ui| {
-            for (v, text) in choices {
-                ui.selectable_value(value, *v, *text);
-            }
-        });
-}
 fn slider<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut T,
     range: std::ops::RangeInclusive<T>,
 ) {
-    ui.add(egui::Slider::new(value, range).text(label));
+    ui.scope(|ui| {
+        ui.spacing_mut().slider_width = (ui.available_width() * 0.50).min(380.);
+        ui.add(egui::Slider::new(value, range).text(label));
+    });
 }
 fn format_offset(offset: i32) -> String {
     if offset == 0 {
@@ -1017,93 +952,89 @@ fn format_offset(offset: i32) -> String {
         format!("{offset:+} ms")
     }
 }
-fn caption_group(ui: &mut egui::Ui, title: &str, p: Palette, contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(p.appearance)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(10)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.label(RichText::new(title).color(p.ink));
-            ui.add_space(8.0);
-            contents(ui);
-        });
-}
 impl SettingsApp {
     fn show_panels(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.heading("Sirenuse");
-            ui.label(
-                RichText::new(if self.online {
-                    "Changes apply live"
-                } else {
-                    "Daemon offline (saving locally)"
-                })
-                .color(Palette::new(ctx.style().visuals.dark_mode).muted),
-            );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                ui.spacing_mut().button_padding.x = 8.0;
-                for (i, title) in [
-                    "Smart & Behavior",
-                    "Appearance & Backdrop",
-                    "Typography & Words",
-                    "Lyrics & Sync",
-                    "System",
-                ]
-                .iter()
-                .enumerate()
-                {
-                    ui.selectable_value(&mut self.tab, i, *title);
+        let p = Palette::new(ctx.style().visuals.dark_mode);
+        egui::SidePanel::left("navigation")
+            .exact_width(86.)
+            .resizable(false)
+            .frame(egui::Frame::new().fill(p.surface).inner_margin(6))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.;
+                for (i, (label, _, _)) in PAGES.iter().enumerate() {
+                    if nav(ui, i, label, self.tab == i) {
+                        self.tab = i;
+                    }
                 }
             });
-            ui.add_space(4.0);
-        });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(if self.pending.0.is_some() {
                     "Saving..."
-                } else {
+                } else if self.online {
                     "Saved"
+                } else {
+                    "Offline, saving locally"
                 });
+                if self.preview && self.tab > 1 && ui.button("Stop preview").clicked() {
+                    self.action(IpcRequest::Preview { enabled: false });
+                }
                 if !self.note.is_empty() {
                     ui.label(&self.note);
                 }
             });
         });
-        let palette = Palette::new(ctx.style().visuals.dark_mode);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let panel_height = ui.available_height();
-            egui::Frame::new()
-                .fill(palette.surface)
-                .stroke(Stroke::new(1.0_f32, palette.border))
-                .corner_radius(10)
-                .inner_margin(18)
-                .show(ui, |ui| {
-                    let content_height = (panel_height - 38.0).max(0.0);
-                    ui.set_height(content_height);
-                    egui::ScrollArea::vertical()
-                        .max_height(content_height)
-                        .id_salt(self.tab)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            match self.tab {
-                                0 => self.behavior(ui),
-                                1 => self.appearance(ui),
-                                2 => self.typography(ui, ctx),
-                                3 => self.lyrics(ui),
-                                _ => self.system(ui),
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.canvas).inner_margin(16))
+            .show(ctx, |ui| {
+                let (_, title, subtitle) = PAGES[self.tab];
+                ui.label(RichText::new(title).size(23.).strong());
+                ui.label(RichText::new(subtitle).color(p.muted));
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(self.tab)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 12.).max(1.));
+                        if self.tab <= 1 {
+                            sample(ui, &self.settings);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        self.online || self.preview,
+                                        egui::Button::new(if self.preview {
+                                            "Stop sample"
+                                        } else {
+                                            "Preview on island"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.action(IpcRequest::Preview {
+                                        enabled: !self.preview,
+                                    });
+                                }
+                                ui.weak("Bump the top edge or press Alt+I for controls.");
+                            });
+                        }
+                        match self.tab {
+                            0 => {
+                                group(ui, "Island shape", |ui| {
+                                    shapes(ui, &mut self.settings.appearance.attached)
+                                });
+                                group(ui, "Appearance", |ui| self.appearance(ui));
+                                group(ui, "Lyrics", |ui| self.typography(ui));
                             }
-                        });
-                });
-            ui.painter().hline(
-                ui.min_rect().x_range(),
-                ui.min_rect().bottom(),
-                Stroke::new(1.0_f32, palette.stripe),
-            );
-        });
+                            1 => group(ui, "Word animation", |ui| self.motion(ui)),
+                            2 => group(ui, "Lyrics and timing", |ui| self.lyrics(ui)),
+                            3 => group(ui, "Provider order", |ui| self.sources(ui)),
+                            4 => group(ui, "Island controls", |ui| self.behavior(ui)),
+                            5 => self.advanced(ui),
+                            _ => group(ui, "Windows and playback", |ui| self.system(ui)),
+                        }
+                        ui.add_space(18.);
+                    });
+            });
     }
 }
 impl eframe::App for SettingsApp {
@@ -1136,6 +1067,9 @@ impl eframe::App for SettingsApp {
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.preview {
+            let _ = send(IpcRequest::Preview { enabled: false });
+        }
         self.flush();
     }
 }
