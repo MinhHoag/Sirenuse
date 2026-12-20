@@ -2295,6 +2295,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "sirenuse-core",
+ "sirenuse-win",
  "unicode-segmentation",
  "windows",
  "windows-numerics",

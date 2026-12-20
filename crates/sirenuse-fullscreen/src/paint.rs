@@ -383,7 +383,7 @@ impl Canvas {
         unsafe {
             let format = self.write.CreateTextFormat(
                 PCWSTR(self.family.as_ptr()),
-                None,
+                sirenuse_win::fonts::collection(&self.family),
                 DWRITE_FONT_WEIGHT(weight.clamp(100, 900)),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
