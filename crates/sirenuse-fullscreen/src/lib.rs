@@ -1,14 +1,15 @@
 //! On-demand fullscreen process. Only the window thread owns Direct2D resources.
 mod paint;
-use image::{RgbaImage, imageops::FilterType};
+use image::{DynamicImage, RgbaImage, imageops::FilterType};
 use paint::Canvas;
 use sirenuse_core::{
-    ipc::{DaemonStatus, IpcRequest, IpcResponse, MediaCommand, send_request},
+    ipc::{DaemonStatus, IpcEndpoint, IpcRequest, IpcResponse, MediaCommand, send_request},
     model::{Lyrics, PlaybackStatus},
     settings::Settings,
 };
 use sirenuse_island::lyrics;
 use std::{
+    path::Path,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -26,24 +27,45 @@ use windows::{
     core::w,
 };
 
-struct Content {
-    lyrics: Option<Lyrics>,
-    art: Option<(RgbaImage, RgbaImage)>,
-    settings: Settings,
+const MAX_COVER_PX: u32 = 1600;
+const IDLE_HIDE_MS: u64 = 2500;
+
+pub(crate) struct ArtSurfaces {
+    pub wash: Option<RgbaImage>,
+    pub cover_sharp: Option<RgbaImage>,
+    pub cover_poster: Option<RgbaImage>,
+    pub accent: [f32; 3],
 }
 
-struct Sample {
-    status: DaemonStatus,
-    position: u64,
-    at: Instant,
-    content: Option<Content>,
+impl Default for ArtSurfaces {
+    fn default() -> Self {
+        Self {
+            wash: None,
+            cover_sharp: None,
+            cover_poster: None,
+            accent: [0.85, 0.90, 1.0],
+        }
+    }
+}
+
+pub(crate) struct Content {
+    pub lyrics: Option<Lyrics>,
+    pub art: ArtSurfaces,
+    pub settings: Settings,
+}
+
+pub(crate) struct Sample {
+    pub status: DaemonStatus,
+    pub position: u64,
+    pub at: Instant,
+    pub content: Option<Content>,
 }
 
 impl Sample {
-    fn playing(&self) -> bool {
+    pub(crate) fn playing(&self) -> bool {
         self.status.playback == PlaybackStatus::Playing
     }
-    fn elapsed(&self) -> u64 {
+    pub(crate) fn elapsed(&self) -> u64 {
         if self.playing() {
             self.at.elapsed().as_millis() as u64
         } else {
@@ -52,9 +74,172 @@ impl Sample {
     }
 }
 
+enum PollCommand {
+    Media(MediaCommand),
+    RefetchLyrics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControlHit {
+    SeekActive,
+    SeekIdle,
+    Previous,
+    PlayPause,
+    Next,
+    Audio,
+    Refetch,
+    Settings,
+    Exit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    Active(u64),
+    Idle(u64),
+}
+
+impl DragMode {
+    fn pos(self) -> u64 {
+        match self {
+            Self::Active(p) | Self::Idle(p) => p,
+        }
+    }
+    fn is_idle(self) -> bool {
+        matches!(self, Self::Idle(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ControlMetrics {
+    pub u: f32,
+    pub seek_left: f32,
+    pub seek_right: f32,
+    pub seek_y: f32,
+    pub row_y: f32,
+    pub prev_x: f32,
+    pub play_x: f32,
+    pub next_x: f32,
+    pub audio_x: f32,
+    pub refetch_x: f32,
+    pub settings_x: f32,
+    pub exit_x: f32,
+    pub idle_bar_h: f32,
+}
+
+pub(crate) fn control_metrics(w: f32, h: f32) -> ControlMetrics {
+    let u = (w / 1920.).min(h / 1080.).max(0.5);
+    let seek_left = w * 0.28;
+    let seek_right = w * 0.72;
+    let seek_y = h * 0.892;
+    let row_y = h * 0.948;
+    let center = w * 0.50;
+    let gap = 72. * u;
+    let right_edge = (w - 56. * u).max(center + 220. * u);
+    let step = 52. * u;
+    ControlMetrics {
+        u,
+        seek_left,
+        seek_right,
+        seek_y,
+        row_y,
+        prev_x: center - gap,
+        play_x: center,
+        next_x: center + gap,
+        audio_x: right_edge - step * 3.,
+        refetch_x: right_edge - step * 2.,
+        settings_x: right_edge - step,
+        exit_x: right_edge,
+        idle_bar_h: (3. * u).max(2.5),
+    }
+}
+
+pub(crate) fn hit_test(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    controls_visible: bool,
+) -> Option<ControlHit> {
+    let m = control_metrics(w, h);
+    let u = m.u;
+    if !controls_visible {
+        if y >= h - 18. * u && (0.0..=w).contains(&x) {
+            return Some(ControlHit::SeekIdle);
+        }
+        return None;
+    }
+    if (y - m.seek_y).abs() <= 16. * u && x >= m.seek_left - 10. * u && x <= m.seek_right + 10. * u
+    {
+        return Some(ControlHit::SeekActive);
+    }
+    let hit_circle = |cx: f32, cy: f32, r: f32| {
+        let dx = x - cx;
+        let dy = y - cy;
+        dx * dx + dy * dy <= r * r
+    };
+    if hit_circle(m.play_x, m.row_y, 28. * u) {
+        return Some(ControlHit::PlayPause);
+    }
+    if hit_circle(m.prev_x, m.row_y, 24. * u) {
+        return Some(ControlHit::Previous);
+    }
+    if hit_circle(m.next_x, m.row_y, 24. * u) {
+        return Some(ControlHit::Next);
+    }
+    if hit_circle(m.audio_x, m.row_y, 22. * u) {
+        return Some(ControlHit::Audio);
+    }
+    if hit_circle(m.refetch_x, m.row_y, 22. * u) {
+        return Some(ControlHit::Refetch);
+    }
+    if hit_circle(m.settings_x, m.row_y, 22. * u) {
+        return Some(ControlHit::Settings);
+    }
+    if hit_circle(m.exit_x, m.row_y, 22. * u) {
+        return Some(ControlHit::Exit);
+    }
+    if y >= h - 10. * u && (0.0..=w).contains(&x) {
+        return Some(ControlHit::SeekIdle);
+    }
+    None
+}
+
+pub(crate) fn seek_active(x: f32, w: f32, h: f32, duration: u64) -> Option<u64> {
+    if duration == 0 {
+        return None;
+    }
+    let m = control_metrics(w, h);
+    let span = (m.seek_right - m.seek_left).max(1.);
+    Some((((x - m.seek_left) / span).clamp(0., 1.) * duration as f32).round() as u64)
+}
+
+pub(crate) fn seek_idle(x: f32, w: f32, duration: u64) -> Option<u64> {
+    if duration == 0 || w <= 0. {
+        return None;
+    }
+    Some(((x / w).clamp(0., 1.) * duration as f32).round() as u64)
+}
+
+pub(crate) fn should_exit_on_disconnect(
+    seen_daemon: bool,
+    consecutive_failures: u32,
+    endpoint_present: bool,
+) -> bool {
+    if !endpoint_present {
+        return true;
+    }
+    if seen_daemon {
+        consecutive_failures >= 2
+    } else {
+        consecutive_failures >= 3
+    }
+}
+
 // Decoding and IPC never block Esc or repaint. Send large assets once per revision.
-fn poll(tx: mpsc::SyncSender<Option<Sample>>, commands: mpsc::Receiver<MediaCommand>) {
+fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>) {
     let mut revision = 0;
+    let mut seen_daemon = false;
+    let mut consecutive_failures = 0u32;
     loop {
         let result = send_request(IpcRequest::Stage { revision });
         let sample = if let Ok(IpcResponse::Stage {
@@ -66,12 +251,16 @@ fn poll(tx: mpsc::SyncSender<Option<Sample>>, commands: mpsc::Receiver<MediaComm
             lyric_position_ms,
         }) = result
         {
+            seen_daemon = true;
+            consecutive_failures = 0;
             let at = Instant::now();
             let content = (next != revision || revision == 0).then(|| {
                 let settings = settings.unwrap_or_default();
+                let prepared_lyrics = lyrics.map(|l| lyrics::prepared(&l, &settings));
+                let art_surfaces = build_art(art.as_deref(), &settings);
                 Content {
-                    lyrics: lyrics.map(|l| lyrics::prepared(&l, &settings)),
-                    art: art.as_deref().and_then(artwork),
+                    lyrics: prepared_lyrics,
+                    art: art_surfaces,
                     settings,
                 }
             });
@@ -83,20 +272,32 @@ fn poll(tx: mpsc::SyncSender<Option<Sample>>, commands: mpsc::Receiver<MediaComm
                 content,
             })
         } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let endpoint_present = IpcEndpoint::load().is_some();
+            if should_exit_on_disconnect(seen_daemon, consecutive_failures, endpoint_present) {
+                break;
+            }
             revision = 0;
             None
         };
         let interval = if sample.as_ref().is_some_and(Sample::playing) {
             150
+        } else if sample.is_some() {
+            350
         } else {
-            500
+            250
         };
-        if tx.send(sample).is_err() {
-            break;
+        if let Some(s) = sample {
+            if tx.send(s).is_err() {
+                break;
+            }
         }
         match commands.recv_timeout(Duration::from_millis(interval)) {
-            Ok(command) => {
+            Ok(PollCommand::Media(command)) => {
                 let _ = send_request(IpcRequest::Media { command });
+            }
+            Ok(PollCommand::RefetchLyrics) => {
+                let _ = send_request(IpcRequest::RefetchLyrics);
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -104,40 +305,182 @@ fn poll(tx: mpsc::SyncSender<Option<Sample>>, commands: mpsc::Receiver<MediaComm
     }
 }
 
-fn artwork(bytes: &[u8]) -> Option<(RgbaImage, RgbaImage)> {
+fn decode_image_bytes(bytes: &[u8]) -> Option<DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(96 << 20);
     reader.limits(limits);
-    let image = reader.decode().ok()?;
-    let mut wash = image.thumbnail(64, 64).blur(3.).to_rgba8();
-    let mut cover = image
-        .resize_to_fill(768, 768, FilterType::Triangle)
-        .to_rgba8();
-    // Premultiply for Direct2D. Dissolve the right edge into the album wash.
-    for (surface, sharp) in [(&mut wash, false), (&mut cover, true)] {
-        let (w, h) = surface.dimensions();
-        for (x, y, p) in surface.enumerate_pixels_mut() {
-            let (x, y) = (x as f32 / w as f32, y as f32 / h as f32);
-            let fade = if sharp { ((1. - x) * 3.).min(1.) } else { 1. };
-            let shade = if sharp { 0.85 } else { 0.61 };
-            let a = p[3] as f32 * fade;
-            let gain = a / 255. * shade * (1. - 0.72 * y.powi(4));
-            p.0.swap(0, 2);
-            for c in &mut p.0[..3] {
-                *c = (*c as f32 * gain) as u8;
-            }
-            p[3] = a as u8;
-        }
-    }
-    Some((wash, cover))
+    reader.decode().ok()
 }
 
-fn seek(x: f32, width: f32, duration: u64) -> Option<u64> {
-    (duration > 0)
-        .then(|| (((x / width - 0.34) / 0.32).clamp(0., 1.) * duration as f32).round() as u64)
+fn decode_custom_bg(path: &Path) -> Option<DynamicImage> {
+    let mut reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(96 << 20);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+fn smootherstep(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * t * (t * (t * 6. - 15.) + 10.)
+}
+
+fn extract_accent(img: &DynamicImage) -> [f32; 3] {
+    let small = img.thumbnail(32, 32).to_rgba8();
+    let mut best = [0.85f32, 0.90, 1.0];
+    let mut best_score = 0.0f32;
+    for p in small.pixels() {
+        let r = p[0] as f32 / 255.;
+        let g = p[1] as f32 / 255.;
+        let b = p[2] as f32 / 255.;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let sat = if max > 0.01 { (max - min) / max } else { 0. };
+        let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Favor vibrant mid-bright colors that read well on dark surfaces.
+        let score = sat * (1. - (lum - 0.58).abs() * 1.4).max(0.);
+        if score > best_score {
+            best_score = score;
+            // Lift toward pastel-bright so text stays high-contrast.
+            best = [
+                (r * 0.55 + 0.45).clamp(0.45, 1.0),
+                (g * 0.55 + 0.45).clamp(0.45, 1.0),
+                (b * 0.55 + 0.45).clamp(0.45, 1.0),
+            ];
+        }
+    }
+    best
+}
+
+fn make_wash(img: &DynamicImage, blur: u32, darkening: f32, is_custom: bool) -> RgbaImage {
+    let blur = blur.min(40);
+    let mut surface = if blur == 0 {
+        let cap = if is_custom { MAX_COVER_PX } else { 512 };
+        if img.width().max(img.height()) > cap {
+            img.resize(cap, cap, FilterType::Lanczos3).to_rgba8()
+        } else {
+            img.to_rgba8()
+        }
+    } else {
+        let sigma = (blur as f32 * 0.45).clamp(0.5, 18.0);
+        img.resize(256, 256, FilterType::Triangle)
+            .blur(sigma)
+            .to_rgba8()
+    };
+    let shade = (1.0 - darkening.clamp(0.0, 0.9) * 0.85).clamp(0.18, 0.85);
+    let (_, h) = surface.dimensions();
+    let hf = h.max(1) as f32;
+    for (x, y, p) in surface.enumerate_pixels_mut() {
+        let _ = x;
+        let yf = y as f32 / hf;
+        let vignette = 1.0 - 0.52 * yf.powi(3);
+        let a = p[3] as f32;
+        let gain = (a / 255.) * shade * vignette;
+        p.0.swap(0, 2);
+        for c in &mut p.0[..3] {
+            *c = (*c as f32 * gain).clamp(0., 255.) as u8;
+        }
+        p[3] = a as u8;
+    }
+    surface
+}
+
+fn make_cover_sharp(img: &DynamicImage) -> RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    let side = w.min(h).min(MAX_COVER_PX).max(1);
+    let mut cover = if w == h && w <= MAX_COVER_PX {
+        img.to_rgba8()
+    } else {
+        img.resize_to_fill(side, side, FilterType::Lanczos3)
+            .to_rgba8()
+    };
+    for p in cover.pixels_mut() {
+        let a = p[3] as f32;
+        let gain = a / 255.;
+        p.0.swap(0, 2);
+        for c in &mut p.0[..3] {
+            *c = (*c as f32 * gain).clamp(0., 255.) as u8;
+        }
+        p[3] = a as u8;
+    }
+    cover
+}
+
+fn make_cover_poster(img: &DynamicImage) -> RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    let mut cover = if w.max(h) > MAX_COVER_PX {
+        img.resize(MAX_COVER_PX, MAX_COVER_PX, FilterType::Lanczos3)
+            .to_rgba8()
+    } else {
+        img.to_rgba8()
+    };
+    let (cw, ch) = cover.dimensions();
+    let wf = cw.max(1) as f32;
+    let hf = ch.max(1) as f32;
+    // Wide 65% C2-continuous smootherstep feather on the right edge eliminates any visible seam.
+    for (x, y, p) in cover.enumerate_pixels_mut() {
+        let xf = x as f32 / wf;
+        let yf = y as f32 / hf;
+        let t = (1.0 - xf) / 0.65;
+        let fade = smootherstep(t);
+        let bottom_scrim = 1.0 - 0.58 * yf.powi(4);
+        let a = p[3] as f32 * fade;
+        let gain = (a / 255.) * 0.92 * bottom_scrim;
+        p.0.swap(0, 2);
+        for c in &mut p.0[..3] {
+            *c = (*c as f32 * gain).clamp(0., 255.) as u8;
+        }
+        p[3] = a.clamp(0., 255.) as u8;
+    }
+    cover
+}
+
+pub(crate) fn build_art(art_bytes: Option<&[u8]>, settings: &Settings) -> ArtSurfaces {
+    let album = art_bytes.and_then(decode_image_bytes);
+    let custom = settings
+        .appearance
+        .custom_background
+        .as_deref()
+        .and_then(decode_custom_bg);
+    let blur = settings.appearance.blur;
+    let darkening = settings.appearance.darkening;
+
+    let wash = if let Some(ref bg) = custom {
+        Some(make_wash(bg, blur, darkening, true))
+    } else {
+        album
+            .as_ref()
+            .map(|img| make_wash(img, blur, darkening, false))
+    };
+
+    let (cover_sharp, cover_poster, accent) = if let Some(ref img) = album {
+        (
+            Some(make_cover_sharp(img)),
+            Some(make_cover_poster(img)),
+            extract_accent(img),
+        )
+    } else {
+        (None, None, ArtSurfaces::default().accent)
+    };
+
+    ArtSurfaces {
+        wash,
+        cover_sharp,
+        cover_poster,
+        accent,
+    }
+}
+
+fn launch_settings() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+    }
 }
 
 const CLASS: windows::core::PCWSTR = w!("Sirenuse.Fullscreen.Stage");
@@ -212,70 +555,151 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
     std::thread::spawn(move || poll(tx, commands));
     let mut canvas = Canvas::new(hwnd)?;
     let mut sample: Option<Sample> = None;
-    let mut content = None;
-    let mut drag = None;
+    let mut content: Option<Content> = None;
+    let mut drag: Option<DragMode> = None;
+    let mut hover: Option<ControlHit> = None;
+    let mut audio_menu: Option<std::thread::JoinHandle<()>> = None;
     let mut dirty = true;
-    let mut frame = Instant::now();
-    let started = frame;
+    let started = Instant::now();
+    let mut last_tick = started;
+    let mut frame = started;
+    let mut last_activity = started;
+    let mut last_cursor: Option<(i16, i16)> = None;
+    let mut controls_alpha: f32 = 1.0;
     let mut hint = true;
+    let mut anim_phase: f32 = 0.0;
+    let mut vinyl_angle: f32 = 0.0;
+
     loop {
         let (w, h) = canvas.size();
         let mut msg = MSG::default();
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let x = msg.lParam.0 as i16 as f32;
-                let y = (msg.lParam.0 >> 16) as i16 as f32;
+                let ix = msg.lParam.0 as i16;
+                let iy = (msg.lParam.0 >> 16) as i16;
+                let x = ix as f32;
+                let y = iy as f32;
                 let duration = sample.as_ref().map_or(0, |s| s.status.duration_ms);
-                let mut command = None;
+                let mut command: Option<PollCommand> = None;
                 match msg.message {
                     WM_QUIT => return Ok(()),
                     WM_PAINT => dirty = true,
-                    WM_KEYDOWN => match msg.wParam.0 {
-                        27 => return Ok(()),
-                        32 if msg.lParam.0 & (1 << 30) == 0 => {
-                            command = Some(MediaCommand::PlayPause)
-                        }
-                        37 | 39 if duration > 0 => {
-                            let pos = sample
-                                .as_ref()
-                                .map_or(0, |s| s.status.position_ms.saturating_add(s.elapsed()));
-                            command = Some(MediaCommand::Seek {
-                                position_ms: pos
-                                    .saturating_add_signed(if msg.wParam.0 == 37 {
-                                        -5000
-                                    } else {
-                                        5000
-                                    })
-                                    .min(duration),
-                            });
-                        }
-                        _ => {}
-                    },
-                    WM_LBUTTONDOWN => {
-                        if (y / h - 0.905).abs() < 0.022 && (0.33..=0.67).contains(&(x / w)) {
-                            drag = seek(x, w, duration);
-                            if drag.is_some() {
-                                let _ = SetCapture(hwnd);
+                    WM_KEYDOWN => {
+                        last_activity = Instant::now();
+                        dirty = true;
+                        match msg.wParam.0 {
+                            27 => return Ok(()),
+                            32 if msg.lParam.0 & (1 << 30) == 0 => {
+                                command = Some(PollCommand::Media(MediaCommand::PlayPause));
                             }
-                        } else if (y / h - 0.958).abs() < 0.035 {
-                            command = match x / w {
-                                0.405..0.47 => Some(MediaCommand::Previous),
-                                0.47..0.53 => Some(MediaCommand::PlayPause),
-                                0.53..0.595 => Some(MediaCommand::Next),
-                                0.90..=0.96 => return Ok(()),
-                                _ => None,
+                            37 | 39 if duration > 0 => {
+                                let pos = sample.as_ref().map_or(0, |s| {
+                                    s.status.position_ms.saturating_add(s.elapsed())
+                                });
+                                command = Some(PollCommand::Media(MediaCommand::Seek {
+                                    position_ms: pos
+                                        .saturating_add_signed(if msg.wParam.0 == 37 {
+                                            -5000
+                                        } else {
+                                            5000
+                                        })
+                                        .min(duration),
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    WM_MOUSEMOVE => {
+                        if last_cursor != Some((ix, iy)) {
+                            last_cursor = Some((ix, iy));
+                            last_activity = Instant::now();
+                            dirty = true;
+                        }
+                        if let Some(mode) = drag {
+                            let next = if mode.is_idle() {
+                                seek_idle(x, w, duration).map(DragMode::Idle)
+                            } else {
+                                seek_active(x, w, h, duration).map(DragMode::Active)
                             };
+                            if next.is_some() {
+                                drag = next;
+                                dirty = true;
+                            }
+                        } else {
+                            let next_hover = hit_test(x, y, w, h, controls_alpha > 0.15);
+                            if next_hover != hover {
+                                hover = next_hover;
+                                dirty = true;
+                            }
+                        }
+                    }
+                    WM_LBUTTONDOWN => {
+                        let was_visible = controls_alpha > 0.15;
+                        match hit_test(x, y, w, h, was_visible) {
+                            Some(ControlHit::SeekActive) => {
+                                last_activity = Instant::now();
+                                if let Some(p) = seek_active(x, w, h, duration) {
+                                    drag = Some(DragMode::Active(p));
+                                    let _ = SetCapture(hwnd);
+                                }
+                            }
+                            Some(ControlHit::SeekIdle) => {
+                                if let Some(p) = seek_idle(x, w, duration) {
+                                    drag = Some(DragMode::Idle(p));
+                                    let _ = SetCapture(hwnd);
+                                }
+                            }
+                            Some(ControlHit::Previous) => {
+                                last_activity = Instant::now();
+                                command = Some(PollCommand::Media(MediaCommand::Previous));
+                            }
+                            Some(ControlHit::PlayPause) => {
+                                last_activity = Instant::now();
+                                command = Some(PollCommand::Media(MediaCommand::PlayPause));
+                            }
+                            Some(ControlHit::Next) => {
+                                last_activity = Instant::now();
+                                command = Some(PollCommand::Media(MediaCommand::Next));
+                            }
+                            Some(ControlHit::Audio) => {
+                                last_activity = Instant::now();
+                                if audio_menu.as_ref().is_none_or(|h| h.is_finished()) {
+                                    audio_menu =
+                                        Some(std::thread::spawn(sirenuse_win::audio::show_menu));
+                                }
+                            }
+                            Some(ControlHit::Refetch) => {
+                                last_activity = Instant::now();
+                                command = Some(PollCommand::RefetchLyrics);
+                            }
+                            Some(ControlHit::Settings) => {
+                                last_activity = Instant::now();
+                                launch_settings();
+                            }
+                            Some(ControlHit::Exit) => return Ok(()),
+                            None => {
+                                last_activity = Instant::now();
+                            }
                         }
                         dirty = true;
                     }
-                    WM_MOUSEMOVE if drag.is_some() => {
-                        drag = seek(x, w, duration);
-                        dirty = true;
+                    WM_LBUTTONUP => {
+                        if let Some(mode) = drag.take() {
+                            let _ = ReleaseCapture();
+                            let pos = if mode.is_idle() {
+                                seek_idle(x, w, duration)
+                            } else {
+                                seek_active(x, w, h, duration)
+                            };
+                            if let Some(position_ms) = pos {
+                                command =
+                                    Some(PollCommand::Media(MediaCommand::Seek { position_ms }));
+                            }
+                            dirty = true;
+                        }
                     }
-                    WM_LBUTTONUP if drag.take().is_some() => {
-                        let _ = ReleaseCapture();
-                        command = seek(x, w, duration)
-                            .map(|position_ms| MediaCommand::Seek { position_ms });
+                    WM_RBUTTONDOWN | WM_MOUSEWHEEL => {
+                        last_activity = Instant::now();
                         dirty = true;
                     }
                     _ => {}
@@ -287,33 +711,88 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
                 DispatchMessageW(&msg);
             }
         }
-        if let Ok(mut next) = rx.try_recv() {
-            if let Some(change) = next.as_mut().and_then(|s| s.content.take()) {
-                canvas.upload(&change)?;
-                content = Some(change);
-                dirty = true;
-            }
-            if next.is_none() {
-                content = None;
-                canvas.clear_art();
-            }
-            dirty |= match (&sample, &next) {
-                (Some(old), Some(new)) => {
-                    old.playing() != new.playing()
-                        || (!new.playing()
-                            && (old.status != new.status || old.position != new.position))
+
+        match rx.try_recv() {
+            Ok(mut next) => {
+                if let Some(change) = next.content.take() {
+                    canvas.upload(&change)?;
+                    content = Some(change);
+                    dirty = true;
                 }
-                _ => sample.is_none() != next.is_none(),
-            };
-            sample = next;
+                dirty |= match &sample {
+                    Some(old) => {
+                        old.playing() != next.playing()
+                            || (!next.playing()
+                                && (old.status != next.status || old.position != next.position))
+                    }
+                    None => true,
+                };
+                sample = Some(next);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                // Daemon quit or stopped: exit fullscreen cleanly instead of lingering.
+                return Ok(());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
+
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
+        last_tick = now;
+
         if hint && started.elapsed().as_secs() >= 3 {
             hint = false;
             dirty = true;
         }
+
+        let menu_open = audio_menu.as_ref().is_some_and(|h| !h.is_finished());
+        let active_drag = drag.is_some_and(|d| !d.is_idle());
+        let want_controls = menu_open
+            || active_drag
+            || now.duration_since(last_activity) < Duration::from_millis(IDLE_HIDE_MS);
+        let target_alpha = if want_controls { 1.0 } else { 0.0 };
+        let transitioning = (controls_alpha - target_alpha).abs() > 0.005;
+        if transitioning {
+            let speed = if want_controls { 7.0 } else { 3.6 };
+            controls_alpha = if want_controls {
+                (controls_alpha + dt * speed).min(1.0)
+            } else {
+                (controls_alpha - dt * speed).max(0.0)
+            };
+            if controls_alpha <= 0.15 {
+                hover = None;
+            }
+            dirty = true;
+        } else if controls_alpha != target_alpha {
+            controls_alpha = target_alpha;
+            dirty = true;
+        }
+
         let playing = sample.as_ref().is_some_and(Sample::playing);
-        if dirty || (playing && Instant::now() >= frame) {
-            if let Err(e) = canvas.draw(sample.as_ref(), content.as_ref(), drag, hint) {
+        let animate_bg = content.as_ref().is_some_and(|c| {
+            c.settings.appearance.animate_background && !c.settings.appearance.low_power
+        });
+        let is_vinyl = content.as_ref().is_some_and(|c| {
+            c.settings.appearance.stage_layout == 4 && !c.settings.appearance.low_power
+        });
+        if animate_bg && (playing || transitioning) {
+            anim_phase = (anim_phase + dt * 0.25) % std::f32::consts::TAU;
+        }
+        if is_vinyl && playing {
+            vinyl_angle = (vinyl_angle + dt * 42.0) % 360.0;
+        }
+
+        let continuous = playing || transitioning;
+        if dirty || (continuous && now >= frame) {
+            let view = paint::ViewState {
+                drag: drag.map(DragMode::pos),
+                controls_alpha,
+                hover,
+                hint,
+                anim_phase,
+                vinyl_angle,
+            };
+            if let Err(e) = canvas.draw(sample.as_ref(), content.as_ref(), &view) {
                 if e.code() != windows::Win32::Foundation::D2DERR_RECREATE_TARGET {
                     return Err(e);
                 }
@@ -328,42 +807,157 @@ fn stage(hwnd: HWND) -> windows::core::Result<()> {
             let fps = sample
                 .as_ref()
                 .map_or(30, |s| s.status.fps_cap.clamp(15, 60));
+            let fps = if content
+                .as_ref()
+                .is_some_and(|c| c.settings.appearance.low_power)
+            {
+                15
+            } else {
+                fps
+            };
             frame = Instant::now() + Duration::from_micros(1_000_000 / fps as u64);
         }
-        sirenuse_island::wait(if playing {
+        let wait_ms = if continuous {
             frame.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
+        } else if want_controls {
+            let remaining = Duration::from_millis(IDLE_HIDE_MS)
+                .saturating_sub(Instant::now().duration_since(last_activity));
+            (remaining.as_millis() as u32).clamp(16, 80)
         } else {
             80
-        });
+        };
+        sirenuse_island::wait(wait_ms);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn scrub_clamps_and_ignores_unknown_duration() {
-        assert_eq!(seek(0., 1000., 0), None);
-        assert_eq!(seek(300., 1000., 120000), Some(0));
-        assert_eq!(seek(500., 1000., 120000), Some(60000));
-        assert_eq!(seek(700., 1000., 120000), Some(120000));
-    }
-    #[test]
-    fn bad_art_is_nonfatal() {
-        assert!(artwork(b"corrupt").is_none());
+
+    fn png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        RgbaImage::from_pixel(w, h, image::Rgba(rgba))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
     }
 
     #[test]
-    fn cover_fades_into_album_wash_and_uses_premultiplied_bgra() {
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 128]))
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-        let (wash, cover) = artwork(bytes.get_ref()).unwrap();
-        let left = cover.get_pixel(0, 0);
-        assert_eq!(left[0], 0);
-        assert!(left[2] > 0 && left[2] <= left[3]);
-        assert!(cover.get_pixel(cover.width() - 1, 0)[3] < 2);
+    fn scrub_active_and_idle_clamp_and_ignore_unknown_duration() {
+        assert_eq!(seek_active(0., 1920., 1080., 0), None);
+        assert_eq!(seek_idle(500., 1920., 0), None);
+        let m = control_metrics(1920., 1080.);
+        assert_eq!(
+            seek_active(m.seek_left - 50., 1920., 1080., 120_000),
+            Some(0)
+        );
+        assert_eq!(
+            seek_active((m.seek_left + m.seek_right) * 0.5, 1920., 1080., 120_000),
+            Some(60_000)
+        );
+        assert_eq!(
+            seek_active(m.seek_right + 50., 1920., 1080., 120_000),
+            Some(120_000)
+        );
+        assert_eq!(seek_idle(0., 1000., 120_000), Some(0));
+        assert_eq!(seek_idle(500., 1000., 120_000), Some(60_000));
+        assert_eq!(seek_idle(1200., 1000., 120_000), Some(120_000));
+    }
+
+    #[test]
+    fn bad_art_is_nonfatal() {
+        let s = Settings::default();
+        let art = build_art(Some(b"corrupt"), &s);
+        assert!(art.wash.is_none());
+        assert!(art.cover_sharp.is_none());
+        assert!(art.cover_poster.is_none());
+    }
+
+    #[test]
+    fn cover_keeps_native_resolution_up_to_1600_and_poster_feathers_smoothly() {
+        let bytes = png_bytes(1200, 1200, [255, 40, 20, 255]);
+        let s = Settings::default();
+        let art = build_art(Some(&bytes), &s);
+        let sharp = art.cover_sharp.unwrap();
+        let poster = art.cover_poster.unwrap();
+        let wash = art.wash.unwrap();
+        assert_eq!(sharp.dimensions(), (1200, 1200));
+        assert_eq!(poster.dimensions(), (1200, 1200));
+        // Left edge of poster is opaque premultiplied BGRA (red channel is at index 2).
+        let left = poster.get_pixel(0, 0);
+        assert!(left[2] > 180 && left[3] == 255);
+        // Smooth wide feather: midpoint at x = 0.675 should be around half alpha (0.5).
+        let mid_alpha = poster.get_pixel(810, 0)[3];
+        assert!((100..=155).contains(&mid_alpha), "mid_alpha={mid_alpha}");
+        // Right edge dissolves completely to zero.
+        assert!(poster.get_pixel(poster.width() - 1, 0)[3] < 2);
+        // Wash has bottom vignette.
         assert!(wash.get_pixel(0, 0)[2] > wash.get_pixel(0, wash.height() - 1)[2]);
+    }
+
+    #[test]
+    fn oversized_cover_caps_at_1600() {
+        let bytes = png_bytes(1800, 1800, [80, 120, 200, 255]);
+        let s = Settings::default();
+        let art = build_art(Some(&bytes), &s);
+        assert_eq!(art.cover_sharp.unwrap().dimensions(), (1600, 1600));
+        assert_eq!(art.cover_poster.unwrap().dimensions(), (1600, 1600));
+    }
+
+    #[test]
+    fn custom_background_overrides_wash_and_respects_blur_zero() {
+        let dir = std::env::temp_dir().join(format!("sirenuse_fs_bg_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("bg.png");
+        std::fs::write(&path, png_bytes(64, 36, [0, 200, 0, 255])).unwrap();
+        let mut s = Settings::default();
+        s.appearance.custom_background = Some(path.clone());
+        s.appearance.blur = 0;
+        let art = build_art(None, &s);
+        let wash = art.wash.unwrap();
+        assert_eq!(wash.dimensions(), (64, 36));
+        assert!(wash.get_pixel(10, 10)[1] > 80);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn disconnect_policy_exits_promptly_without_lingering() {
+        assert!(should_exit_on_disconnect(true, 1, false));
+        assert!(should_exit_on_disconnect(false, 1, false));
+        assert!(!should_exit_on_disconnect(true, 1, true));
+        assert!(should_exit_on_disconnect(true, 2, true));
+        assert!(!should_exit_on_disconnect(false, 2, true));
+        assert!(should_exit_on_disconnect(false, 3, true));
+    }
+
+    #[test]
+    fn hit_test_matches_active_and_idle_controls() {
+        let m = control_metrics(1920., 1080.);
+        assert_eq!(
+            hit_test(m.play_x, m.row_y, 1920., 1080., true),
+            Some(ControlHit::PlayPause)
+        );
+        assert_eq!(
+            hit_test(m.audio_x, m.row_y, 1920., 1080., true),
+            Some(ControlHit::Audio)
+        );
+        assert_eq!(
+            hit_test(m.refetch_x, m.row_y, 1920., 1080., true),
+            Some(ControlHit::Refetch)
+        );
+        assert_eq!(
+            hit_test(m.settings_x, m.row_y, 1920., 1080., true),
+            Some(ControlHit::Settings)
+        );
+        assert_eq!(
+            hit_test(m.exit_x, m.row_y, 1920., 1080., true),
+            Some(ControlHit::Exit)
+        );
+        assert_eq!(hit_test(m.play_x, m.row_y, 1920., 1080., false), None);
+        assert_eq!(
+            hit_test(960., 1076., 1920., 1080., false),
+            Some(ControlHit::SeekIdle)
+        );
     }
 }

@@ -67,7 +67,7 @@ pub fn target(state: IslandState, s: &Settings) -> Capsule {
     let canvas = s.appearance.pill_width.max(468) as f32 + 32.0;
     let (w, h, r) = match state {
         IslandState::Hidden => (0.0, 0.0, 0.0),
-        IslandState::ThinLip => (120.0, 4.0, 2.0),
+        IslandState::ThinLip => (120.0, 2.0, 1.0),
         IslandState::ExpandedDrawer => (468.0, 216.0, 24.0),
         _ => (
             s.appearance.pill_width as f32,
@@ -139,6 +139,18 @@ pub fn ease(current: f32, target: f32, dt: f32) -> f32 {
         current + (target - current) * (1.0 - (-18.0 * dt.min(0.1)).exp())
     }
 }
+fn approach(c: Capsule, target: Capsule, dt: f32, retract: bool) -> Capsule {
+    let horizontal = if retract { dt * 1.16 } else { dt };
+    let vertical = if retract { dt * 3.4 } else { dt };
+    let h = ease(c.h, target.h, vertical);
+    Capsule {
+        x: ease(c.x, target.x, horizontal),
+        y: ease(c.y, target.y, vertical),
+        w: ease(c.w, target.w, horizontal),
+        h,
+        radius: ease(c.radius, target.radius, vertical).min(h * 0.5),
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Toggle,
@@ -165,9 +177,12 @@ struct Input {
     hover: Option<usize>,
     pressed: Option<usize>,
     scrubbing: bool,
+    idle_drag: bool,
     scrub_fraction: f32,
     display_changed: bool,
     frame_dirty: bool,
+    idle: bool,
+    activity: Option<Instant>,
     actions: VecDeque<Action>,
 }
 const MORE: usize = 3;
@@ -177,7 +192,7 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 9] = [
     (212., 164., 44., 40., "Play"),
     (274., 164., 44., 40., "Next"),
     (410., 14., 40., 40., "More"),
-    (368., 14., 40., 40., "Close"),
+    (368., 14., 40., 40., "Fullscreen"),
     (274., 56., 174., 32., "Audio devices & volume"),
     (274., 88., 174., 32., "Fullscreen"),
     (274., 120., 174., 32., "Find lyrics again"),
@@ -186,6 +201,14 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 9] = [
 const SCRUB_LEFT: f32 = 18.;
 const SCRUB_WIDTH: f32 = 432.;
 const SCRUB_Y: f32 = 136.;
+fn scrub_fraction(x: f32, c: Capsule, idle: bool) -> f32 {
+    let (left, width) = if idle {
+        (0., c.w)
+    } else {
+        (SCRUB_LEFT, SCRUB_WIDTH)
+    };
+    ((x - c.x - left) / width.max(1.)).clamp(0., 1.)
+}
 fn button(c: Capsule, x: f32, y: f32, menu: bool) -> Option<usize> {
     BUTTONS
         .iter()
@@ -210,6 +233,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         let st = &mut *p;
+        if matches!(
+            msg,
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL
+        ) {
+            st.activity = Some(Instant::now());
+        }
         let before = (st.hover, st.pressed, st.scrubbing, st.scrub_fraction);
         let xy = || {
             (
@@ -243,17 +272,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if !st.drawer {
                     st.actions.push_back(Action::Toggle)
                 } else if !st.menu
-                    && (SCRUB_Y - 5. ..SCRUB_Y + 7.).contains(&y)
-                    && x >= st.capsule.x + SCRUB_LEFT
-                    && x <= st.capsule.x + SCRUB_LEFT + SCRUB_WIDTH
+                    && (if st.idle {
+                        199. ..217.
+                    } else {
+                        SCRUB_Y - 5. ..SCRUB_Y + 7.
+                    })
+                    .contains(&y)
+                    && (st.idle
+                        || (x >= st.capsule.x + SCRUB_LEFT
+                            && x <= st.capsule.x + SCRUB_LEFT + SCRUB_WIDTH))
                 {
                     st.scrubbing = true;
+                    st.idle_drag = st.idle;
                     st.hover = Some(BUTTONS.len());
-                    st.scrub_fraction =
-                        ((x - st.capsule.x - SCRUB_LEFT) / SCRUB_WIDTH).clamp(0., 1.);
+                    st.scrub_fraction = scrub_fraction(x, st.capsule, st.idle_drag);
                     SetCapture(hwnd);
                 } else {
-                    st.pressed = button(st.capsule, x, y, st.menu);
+                    st.pressed = if st.idle {
+                        None
+                    } else {
+                        button(st.capsule, x, y, st.menu)
+                    };
                     SetCapture(hwnd);
                 }
             }
@@ -267,16 +306,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         .then_some(BUTTONS.len())
                 });
                 if st.scrubbing {
-                    st.scrub_fraction =
-                        ((x - st.capsule.x - SCRUB_LEFT) / SCRUB_WIDTH).clamp(0., 1.);
+                    st.scrub_fraction = scrub_fraction(x, st.capsule, st.idle_drag);
                 }
             }
             WM_LBUTTONUP => {
                 let (x, y) = xy();
                 if st.scrubbing {
-                    st.actions.push_back(Action::Seek(
-                        ((x - st.capsule.x - SCRUB_LEFT) / SCRUB_WIDTH).clamp(0., 1.),
-                    ));
+                    st.actions
+                        .push_back(Action::Seek(scrub_fraction(x, st.capsule, st.idle_drag)));
                     st.scrubbing = false;
                 } else if st.pressed == button(st.capsule, x, y, st.menu) {
                     let selected = st.pressed;
@@ -285,7 +322,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Some(0) => Some(Action::Previous),
                         Some(1) => Some(Action::PlayPause),
                         Some(2) => Some(Action::Next),
-                        Some(4) => Some(Action::Toggle),
+                        Some(4) => Some(Action::Fullscreen),
                         Some(5) => Some(Action::Audio),
                         Some(6) => Some(Action::Fullscreen),
                         Some(7) => Some(Action::RefetchLyrics),
@@ -341,6 +378,8 @@ pub struct Island {
     opacity: f32,
     pub dirty: bool,
     hidden: bool,
+    foreground: HWND,
+    settle: Option<Instant>,
     window_region: Option<Option<[i32; 6]>>,
     indicators: Indicators,
     dwell: f32,
@@ -396,6 +435,8 @@ impl Island {
                 opacity: 0.,
                 dirty: true,
                 hidden: true,
+                foreground: HWND::default(),
+                settle: None,
                 window_region: None,
                 indicators: Indicators::default(),
                 dwell: 0.,
@@ -425,7 +466,17 @@ impl Island {
                 self.input.display_changed = false;
                 self.dirty = true;
             }
-            if self.origin != origin || geometry_changed {
+            let foreground = GetForegroundWindow();
+            let changed = foreground != self.foreground;
+            let settled = self.settle.is_some_and(|t| Instant::now() >= t);
+            if settled {
+                self.settle = None;
+            }
+            if changed {
+                self.settle = Some(Instant::now() + Duration::from_millis(350));
+            }
+            if self.origin != origin || geometry_changed || changed || settled {
+                self.foreground = foreground;
                 SetWindowPos(
                     self.hwnd,
                     Some(HWND_TOPMOST),
@@ -467,14 +518,10 @@ impl Island {
     }
     pub fn update(&mut self, p: PolicyOutput, s: &Settings, dt: Duration) -> bool {
         unsafe {
-            // The idle loop can sleep for 100 ms. Do not spend that time on the first frame.
+            // Limit the first frame after an idle wait.
             let dt = dt.min(Duration::from_millis(34));
-            let motion = dt.as_secs_f32()
-                * if matches!(p.state, IslandState::ThinLip | IslandState::Hidden) {
-                    0.65
-                } else {
-                    1.
-                };
+            let motion = dt.as_secs_f32();
+            let retract = matches!(p.state, IslandState::ThinLip | IslandState::Hidden);
             let mut t = target(p.state, s);
             if matches!(p.state, IslandState::LyricsPill | IslandState::SongPeek) {
                 if let Some(gpu) = &self.gpu {
@@ -497,27 +544,31 @@ impl Island {
                 ease(self.dwell, 0., dt.as_secs_f32())
             };
             if p.state == IslandState::ThinLip {
-                t.h += self.dwell * 5.;
+                t.h += self.dwell * 1.5;
                 t.radius = t.h / 2.;
             }
             if self.current.w == 0. {
                 self.current.x = t.x + t.w / 2.;
             }
-            self.current = Capsule {
-                x: ease(self.current.x, t.x, motion),
-                y: ease(self.current.y, t.y, motion),
-                w: ease(self.current.w, t.w, motion),
-                h: ease(self.current.h, t.h, motion),
-                radius: ease(self.current.radius, t.radius, motion),
-            };
+            self.current = approach(self.current, t, motion, retract);
             self.opacity = ease(self.opacity, p.target_opacity, motion);
             self.input.capsule = self.current;
             if p.state == IslandState::ExpandedDrawer && !self.input.drawer {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.track_entered = Instant::now();
                 }
+                self.input.activity = Some(Instant::now());
             }
             self.input.drawer = p.state == IslandState::ExpandedDrawer;
+            let idle = self.input.drawer
+                && !self.input.menu
+                && !self.input.scrubbing
+                && self
+                    .input
+                    .activity
+                    .is_some_and(|at| at.elapsed() > Duration::from_millis(2500));
+            self.dirty |= idle != self.input.idle;
+            self.input.idle = idle;
             self.input.attached = s.appearance.attached;
             if !self.input.drawer {
                 self.input.menu = false;
@@ -634,6 +685,7 @@ impl Island {
         }
         let hover = self.hover();
         let gpu = self.gpu.as_mut().unwrap();
+        gpu.idle = self.input.idle;
         gpu.menu = self.input.menu;
         gpu.dwell = self.dwell;
         gpu.indicators = self.indicators;
@@ -706,19 +758,20 @@ struct Renderer {
     rim: ID2D1LinearGradientBrush,
     art: Option<ID2D1Bitmap>,
     blur: Option<ID2D1Bitmap>,
+    background_key: (u32, Option<std::path::PathBuf>),
     art_bytes: Vec<u8>,
     palette: Vec<sirenuse_core::color_wave::Rgb>,
     formats: RefCell<Vec<(String, u32, u32, IDWriteTextFormat)>>,
     track_key: sirenuse_core::model::TrackKey,
     track_entered: Instant,
     active_line: Option<usize>,
-    previous_line: Option<Line>,
     line_entered: Instant,
     layouts: RefCell<Vec<CachedLayout>>,
     desired_pill: Option<Capsule>,
     indicators: Indicators,
     menu: bool,
     dwell: f32,
+    idle: bool,
     marquee: bool,
     content: IslandState,
     buffer_height: u32,
@@ -736,6 +789,7 @@ struct CachedLayout {
     align: TextAlign,
     layout: IDWriteTextLayout,
     metrics: DWRITE_TEXT_METRICS,
+    spacing: f32,
     wrap_lines: u32,
     hits: RefCell<HashMap<(u32, u32), Rc<Vec<DWRITE_HIT_TEST_METRICS>>>>,
 }
@@ -855,19 +909,20 @@ impl Renderer {
                 rim,
                 art: None,
                 blur: None,
+                background_key: (u32::MAX, None),
                 art_bytes: Vec::new(),
                 palette: sirenuse_core::color_wave::FALLBACK_PALETTE.to_vec(),
                 formats: RefCell::new(Vec::new()),
                 track_key: Default::default(),
                 track_entered: Instant::now(),
                 active_line: None,
-                previous_line: None,
                 line_entered: Instant::now() - Duration::from_secs(1),
                 layouts: RefCell::new(Vec::new()),
                 desired_pill: None,
                 indicators: Indicators::default(),
                 menu: false,
                 dwell: 0.,
+                idle: false,
                 marquee: false,
                 content: IslandState::Hidden,
                 buffer_height: height,
@@ -1061,17 +1116,17 @@ impl Renderer {
                 self.track_key = track.key();
                 self.track_entered = Instant::now();
                 self.active_line = None;
-                self.previous_line = None;
             }
             let bytes = art.unwrap_or_default();
-            if bytes != self.art_bytes {
+            let changed_art = bytes != self.art_bytes;
+            if changed_art {
                 self.art_bytes = bytes.to_vec();
                 self.palette = sirenuse_core::color_wave::extract_palette(bytes);
                 self.art = None;
                 self.blur = None;
                 if let Ok(img) = image::load_from_memory(bytes) {
                     let rgba = img
-                        .resize_exact(96, 96, image::imageops::FilterType::Triangle)
+                        .resize_exact(224, 224, image::imageops::FilterType::Triangle)
                         .to_rgba8();
                     let mut bgra = rgba.into_raw();
                     for p in bgra.chunks_exact_mut(4) {
@@ -1081,10 +1136,38 @@ impl Renderer {
                         p[1] = (p[1] as u16 * a / 255) as u8;
                         p[2] = (r as u16 * a / 255) as u8;
                     }
-                    self.art = Some(bitmap(&rt, 96, 96, Some(&bgra))?);
+                    self.art = Some(bitmap(&rt, 224, 224, Some(&bgra))?);
                 }
-                if let Some(b) = sirenuse_core::color_wave::blurred_cover(bytes) {
-                    self.blur = Some(bitmap(&rt, 32, 32, Some(&b))?);
+            }
+            let a = &s.appearance;
+            if changed_art
+                || self.background_key.0 != a.blur
+                || self.background_key.1 != a.custom_background
+            {
+                self.background_key = (a.blur, a.custom_background.clone());
+                self.blur = None;
+                let custom = a.custom_background.as_ref().and_then(|p| {
+                    let mut r = image::ImageReader::open(p)
+                        .ok()?
+                        .with_guessed_format()
+                        .ok()?;
+                    let mut limits = image::Limits::default();
+                    limits.max_alloc = Some(96 << 20);
+                    r.limits(limits);
+                    r.decode().ok()
+                });
+                if let Some(img) = custom.or_else(|| image::load_from_memory(bytes).ok()) {
+                    let small = img.resize_to_fill(128, 128, image::imageops::FilterType::Triangle);
+                    let b = if a.blur == 0 {
+                        small
+                    } else {
+                        small.blur(a.blur as f32 * 0.36)
+                    }
+                    .to_rgb8()
+                    .pixels()
+                    .flat_map(|p| [p[2], p[1], p[0], 255])
+                    .collect::<Vec<_>>();
+                    self.blur = Some(bitmap(&rt, 128, 128, Some(&b))?);
                 }
             }
             self.ink = foreground(s, &self.palette);
@@ -1117,12 +1200,30 @@ impl Renderer {
                 };
                 rt.PushLayer(&layer, None);
                 std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+                let motion_time = if a.animate_background && !a.low_power {
+                    time
+                } else {
+                    0.
+                };
                 match s.appearance.backdrop {
+                    BackdropMode::LiquidColorWave if self.blur.is_some() => {
+                        let side = c.w.max(c.h) * 1.18;
+                        let x = c.x + (c.w - side) * 0.5 + (motion_time * 0.16).sin() * c.w * 0.07;
+                        let y =
+                            (c.h - side) * 0.5 + (motion_time * 0.11).sin() * (side - c.h) * 0.38;
+                        rt.DrawBitmap(
+                            self.blur.as_ref().unwrap(),
+                            Some(&rect(x, y, side, side)),
+                            1.,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
                     BackdropMode::LiquidColorWave => {
                         let mut pixels = [0u8; 48 * 12 * 4];
                         sirenuse_core::color_wave::render_wave(
                             &self.palette,
-                            time,
+                            motion_time,
                             0.,
                             &mut pixels,
                         );
@@ -1141,7 +1242,7 @@ impl Renderer {
                             X: c.x + c.w / 2.,
                             Y: c.h / 2.,
                         };
-                        let angle = time * 0.08;
+                        let angle = motion_time * 0.08;
                         let (cos, sin) = (angle.cos(), angle.sin());
                         rt.SetTransform(&Matrix3x2 {
                             M11: cos,
@@ -1252,12 +1353,13 @@ impl Renderer {
                 if drawer && c.h > 140. {
                     rt.PushAxisAlignedClip(&rect(c.x, 0., c.w, c.h), D2D1_ANTIALIAS_MODE_ALIASED);
                     let left = if s.appearance.show_cover_art {
-                        self.cover(&rt, rect(c.x + 18., 12., 44., 44.))?;
-                        74.
+                        self.cover(&rt, rect(c.x + 14., 12., 112., 112.))?;
+                        141.
                     } else {
                         18.
                     };
-                    let width = 362. - left - self.indicators.width();
+                    let width =
+                        (if self.idle { 448. } else { 362. }) - left - self.indicators.width();
                     self.header(
                         &rt,
                         &track.title,
@@ -1274,7 +1376,7 @@ impl Renderer {
                         true,
                         s,
                     )?;
-                    self.dots(&rt, c.x + 362., 34.);
+                    self.dots(&rt, c.x + left + width + self.indicators.width(), 34.);
                     let mut shown = false;
                     if let Some(lyrics) = lyrics {
                         let mut preview = s.clone();
@@ -1283,7 +1385,12 @@ impl Renderer {
                         shown = self.draw_lyrics(
                             lyrics,
                             effective,
-                            rect(c.x + 18., 60., 432., 70.),
+                            rect(
+                                c.x + left,
+                                58.,
+                                450. - left,
+                                if self.idle { 122. } else { 70. },
+                            ),
                             &preview,
                             time,
                             playing,
@@ -1292,19 +1399,24 @@ impl Renderer {
                     if !shown {
                         self.text_aligned(
                             &lyrics_badge(&track.source_app, lyrics, lyrics_status),
-                            rect(c.x + 18., 60., 432., 70.),
+                            rect(c.x + left, 58., 450. - left, 70.),
                             12.,
                             true,
                             s,
                             true,
                         )?;
                     }
-                    self.controls(&rt, c, hover, playing)?;
+                    if !self.idle {
+                        if s.appearance.show_waveform {
+                            self.waveform(&rt, c.x + 234., 183., playing);
+                        }
+                        self.controls(&rt, c, hover, playing)?;
+                    }
                     let bar = Capsule {
-                        x: c.x + SCRUB_LEFT,
-                        y: SCRUB_Y,
-                        w: SCRUB_WIDTH,
-                        h: 4.,
+                        x: if self.idle { c.x } else { c.x + SCRUB_LEFT },
+                        y: if self.idle { c.h - 5. } else { SCRUB_Y },
+                        w: if self.idle { c.w } else { SCRUB_WIDTH },
+                        h: if self.idle { 3. } else { 4. },
                         radius: 2.,
                     };
                     let brush = rt.CreateSolidColorBrush(&self.warm_color(0.20), None)?;
@@ -1318,13 +1430,13 @@ impl Renderer {
                     brush.SetColor(&self.warm_color(0.83));
                     rt.FillRoundedRectangle(
                         &Capsule {
-                            w: SCRUB_WIDTH * f,
+                            w: bar.w * f,
                             ..bar
                         }
                         .rounded(),
                         &brush,
                     );
-                    if hover.0.is_some() || hover.1.is_some() {
+                    if !self.idle && (hover.0.is_some() || hover.1.is_some()) {
                         rt.FillEllipse(
                             &D2D1_ELLIPSE {
                                 point: Vector2 {
@@ -1337,17 +1449,16 @@ impl Renderer {
                             &brush,
                         );
                     }
-                    self.text(&stamp(pos), rect(c.x + 18., 142., 90., 20.), 11., true, s)?;
-                    self.text_aligned(
-                        &format!("-{}", stamp(track.duration_ms.saturating_sub(pos))),
-                        rect(c.x + 378., 142., 72., 20.),
-                        11.,
-                        true,
-                        s,
-                        true,
-                    )?;
-                    if s.appearance.show_waveform {
-                        self.waveform(&rt, c.x + 234., 152., playing);
+                    if !self.idle {
+                        self.text(&stamp(pos), rect(c.x + 18., 142., 90., 20.), 11., true, s)?;
+                        self.text_aligned(
+                            &format!("-{}", stamp(track.duration_ms.saturating_sub(pos))),
+                            rect(c.x + 378., 142., 72., 20.),
+                            11.,
+                            true,
+                            s,
+                            true,
+                        )?;
                     }
                     if self.menu {
                         self.overflow(&rt, c, hover, s)?;
@@ -1401,8 +1512,15 @@ impl Renderer {
                     let cover_size = (s.appearance.cover_art_size as f32).min(cap.h - 16.);
                     desired.h = desired.h.min(124.);
                     self.desired_pill = Some(desired);
-                    let mut view = pill_text_viewport(Capsule { h: cap.h, ..c }, s);
-                    view.bottom = c.h - 8.;
+                    // The glyph layout belongs to the destination, never the in-flight mask.
+                    let mut view = pill_text_viewport(
+                        Capsule {
+                            h: cap.h,
+                            ..desired
+                        },
+                        s,
+                    );
+                    view.bottom = desired.h - 8.;
                     view.right -= self.indicators.width();
                     if s.appearance.show_cover_art {
                         let z = cover_size.min(c.h - 12.);
@@ -1412,7 +1530,7 @@ impl Renderer {
                         self.equalizer(&rt, c.x + c.w - 32., c.h / 2., playing)?;
                     }
                     self.dots(&rt, view.right + self.indicators.width() + 6., c.h / 2.);
-                    if view.right > view.left {
+                    if view.right > view.left && c.w >= desired.w - 6. && c.h >= desired.h - 4. {
                         let shown = if let Some(lyrics) = lyrics {
                             self.draw_lyrics(lyrics, effective, view, s, time, playing)?
                         } else {
@@ -1436,7 +1554,7 @@ impl Renderer {
                             )?;
                         }
                     }
-                } else if p.state == IslandState::ThinLip && c.h >= 3. {
+                } else if p.state == IslandState::ThinLip && c.h >= 1.9 {
                     self.dots(&rt, c.x + (c.w + self.indicators.width()) / 2., c.h / 2.);
                 }
                 if fading {
@@ -1683,6 +1801,17 @@ mod tests {
         }
     }
     #[test]
+    fn retract_closes_height_before_width() {
+        let s = Settings::default();
+        let lip = target(IslandState::ThinLip, &s);
+        assert_eq!(lip.h, 2.);
+        let mut c = target(IslandState::ExpandedDrawer, &s);
+        for _ in 0..6 {
+            c = approach(c, lip, 1. / 60., true);
+        }
+        assert!(c.h < 3. && c.w > lip.w + 20. && c.w < 468.);
+    }
+    #[test]
     fn ease_converges_without_overshoot() {
         let mut v = 0.;
         for _ in 0..120 {
@@ -1768,7 +1897,7 @@ mod tests {
         let settings = Settings::default();
         island.configure(&settings, (300, 300, 600), 96).unwrap();
         let sample = sirenuse_core::lrc::parse_lrc(
-            "[00:01]<00:01>I'll be loving you <00:05>that's what I want to do every single day\n[00:10]It seems you don't know",
+            "[00:01]<00:01>I'll be loving you <00:05>that's what I want to do every single day and every night all year long\n[00:10]It seems you don't know",
             180000,
         );
         island.set_lyrics(Some(&sample), "loaded", &settings);
@@ -1834,8 +1963,9 @@ mod tests {
                 IslandState::LyricsPill | IslandState::SongPeek => {
                     if state == IslandState::LyricsPill {
                         assert!(
-                            island.current.h >= 68.,
-                            "wrapped paused lyrics must breathe taller"
+                            island.current.h > settings.appearance.pill_height as f32,
+                            "wrapped paused lyrics must breathe taller: {:?}",
+                            island.current.h
                         );
                     }
                     assert_eq!(hit(600, 326), backing, "pill must pass cross-process input");
@@ -1851,7 +1981,7 @@ mod tests {
                     assert_eq!(hit(371, 306), backing, "rounded corner must pass input");
                 }
                 IslandState::ThinLip => {
-                    assert_eq!(hit(600, 302), island.hwnd);
+                    assert_eq!(hit(600, 301), island.hwnd);
                     assert_eq!(hit(600, 320), backing);
                 }
             }
@@ -2068,7 +2198,7 @@ mod tests {
             Action::Previous,
             Action::PlayPause,
             Action::Next,
-            Action::Toggle,
+            Action::Fullscreen,
             Action::Audio,
             Action::Fullscreen,
             Action::RefetchLyrics,

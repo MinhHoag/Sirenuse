@@ -8,7 +8,7 @@ use crate::settings::{BehaviorMode, FullscreenRule, Settings};
 use serde::{Deserialize, Serialize};
 
 /// Extra horizontal reach of the dodge zone beyond the pill edges.
-pub const DODGE_X_MARGIN_PX: i32 = 48;
+pub const DODGE_X_MARGIN_PX: i32 = 24;
 /// Faster cursors are passing through the top rail, not dwelling on it.
 pub const MAX_DWELL_SPEED_PX_PER_MS: f32 = 0.6;
 /// Opacity multiplier for the `DimClickThrough` fullscreen rule.
@@ -317,7 +317,7 @@ mod tests {
         let s = no_peek();
         let mut p = SmartPolicy::default();
         p.step(&input(0, FAR), &s);
-        let out = p.step(&input(10, at(960, 30)), &s);
+        let out = p.step(&input(10, at(960, 23)), &s);
         assert_eq!(out.state, IslandState::ThinLip);
         assert_eq!(out.next_timer_ms, Some(220));
         // Margin past the pill edge still dodges; far left does not.
@@ -341,7 +341,7 @@ mod tests {
     #[test]
     fn below_dodge_zone_keeps_pill() {
         let s = no_peek();
-        let out = SmartPolicy::default().step(&input(0, at(960, 48)), &s);
+        let out = SmartPolicy::default().step(&input(0, at(960, 24)), &s);
         assert_eq!(out.state, IslandState::LyricsPill);
     }
 

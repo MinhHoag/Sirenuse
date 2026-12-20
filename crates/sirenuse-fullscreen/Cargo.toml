@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 sirenuse-core.workspace = true
+sirenuse-win.workspace = true
 sirenuse-island = { path = "../sirenuse-island" }
 windows.workspace = true
 windows-numerics = "0.3"

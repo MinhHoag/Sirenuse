@@ -257,11 +257,15 @@ fn send(request: IpcRequest) -> std::io::Result<IpcResponse> {
         .ok_or(std::io::ErrorKind::NotFound.into())
         .and_then(|endpoint| endpoint.send(request, Duration::from_millis(250)))
 }
-fn select_lyrics_file() -> Result<Option<PathBuf>, String> {
+fn select_file(image: bool) -> Result<Option<PathBuf>, String> {
     let mut file = [0u16; 32768];
     let mut dialog = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as u32,
-        lpstrFilter: w!("Lyrics (*.lrc;*.ttml)\0*.lrc;*.ttml\0\0"),
+        lpstrFilter: if image {
+            w!("Background (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0\0")
+        } else {
+            w!("Lyrics (*.lrc;*.ttml)\0*.lrc;*.ttml\0\0")
+        },
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as u32,
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
@@ -594,6 +598,69 @@ impl SettingsApp {
     }
     fn appearance(&mut self, ui: &mut egui::Ui) {
         let a = &mut self.settings.appearance;
+        let t = &mut self.settings.typography;
+        ui.label("Color presets");
+        ui.horizontal_wrapped(|ui| {
+            for (name, rgb, glow, blur) in [
+                ("Aurora", [122, 240, 198], 1, 24),
+                ("Neon", [181, 255, 67], 2, 14),
+                ("Minimal", [255, 255, 255], 0, 32),
+                ("Karaoke", [255, 216, 88], 2, 18),
+                ("Gothic", [206, 171, 230], 1, 28),
+                ("Black Metal", [183, 194, 204], 0, 40),
+                ("Lounge", [239, 192, 143], 1, 32),
+                ("Retro", [253, 155, 117], 0, 12),
+                ("Synthwave", [255, 107, 204], 2, 22),
+                ("Zen", [188, 218, 175], 0, 28),
+                ("Sunset", [255, 167, 116], 1, 26),
+                ("Midnight", [143, 159, 249], 1, 38),
+                ("Vaporwave", [214, 148, 255], 2, 16),
+                ("Ocean", [99, 205, 255], 1, 22),
+                ("Rain", [157, 197, 216], 1, 30),
+            ] {
+                let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                if ui
+                    .add(egui::Button::new(name).stroke(egui::Stroke::new(1_f32, color)))
+                    .clicked()
+                {
+                    a.accent = AccentMode::Custom(rgb);
+                    a.blur = blur;
+                    t.glow = glow;
+                    t.text_color = TextColorMode::AccentTint;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Album accent").clicked() {
+                a.accent = AccentMode::AlbumAuto;
+            }
+            let mut rgb = if let AccentMode::Custom(c) = a.accent {
+                c
+            } else {
+                [255; 3]
+            };
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                a.accent = AccentMode::Custom(rgb);
+            }
+            ui.label("Custom accent");
+        });
+        ui.label("Fullscreen layout");
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in [
+                "Split",
+                "Mirrored",
+                "Poster",
+                "Lyrics only",
+                "Vinyl",
+                "Stage",
+                "Captions",
+            ]
+            .iter()
+            .enumerate()
+            {
+                ui.selectable_value(&mut a.stage_layout, i as u8, *name);
+            }
+        });
         choice(
             ui,
             "Theme",
@@ -614,11 +681,33 @@ impl SettingsApp {
             "Backdrop",
             &mut a.backdrop,
             &[
-                (BackdropMode::LiquidColorWave, "Liquid color wave"),
+                (BackdropMode::LiquidColorWave, "Album motion"),
                 (BackdropMode::SpinningBlur, "Spinning blur"),
                 (BackdropMode::StaticGradient, "Static gradient"),
                 (BackdropMode::SolidDark, "Solid dark"),
             ],
+        );
+        slider(ui, "Blur", &mut a.blur, 0..=40);
+        switch(ui, &mut a.animate_background, "Animate background");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Choose background image").clicked() {
+                match select_file(true) {
+                    Ok(Some(p)) => a.custom_background = Some(p),
+                    Err(e) => self.note = e,
+                    _ => {}
+                }
+            }
+            if a.custom_background.is_some() && ui.button("Use album art").clicked() {
+                a.custom_background = None;
+            }
+        });
+        if let Some(p) = &a.custom_background {
+            ui.weak(p.file_name().unwrap_or_default().to_string_lossy());
+        }
+        switch(
+            ui,
+            &mut a.low_power,
+            "Save power (15 fps, still background)",
         );
         slider(ui, "Darkening", &mut a.darkening, 0.0..=0.9);
         switch(ui, &mut a.show_cover_art, "Show cover art");
@@ -714,6 +803,29 @@ impl SettingsApp {
                     ui.selectable_value(&mut t.font_family, family.clone(), family);
                 }
             });
+        ui.horizontal_wrapped(|ui| {
+            for family in ["Segoe UI", "Georgia", "Arial", "Consolas", "Trebuchet MS"] {
+                ui.selectable_value(&mut t.font_family, family.to_string(), family);
+            }
+        });
+        choice(
+            ui,
+            "Singing word glow",
+            &mut t.glow,
+            &[(0, "Off"), (1, "Soft"), (2, "Radiant")],
+        );
+        choice(
+            ui,
+            "Long pill lyrics",
+            &mut t.single_line,
+            &[(false, "Fit or wrap"), (true, "One line")],
+        );
+        switch(
+            ui,
+            &mut t.surrounding_lines,
+            "Surrounding lyrics in fullscreen",
+        );
+        slider(ui, "Line spacing", &mut t.line_spacing, 0.8..=1.5);
         slider(ui, "Font size", &mut t.font_size, 8.0..=72.0);
         slider(ui, "Font weight", &mut t.font_weight, 100..=900);
         choice(
@@ -823,7 +935,7 @@ impl SettingsApp {
                         self.action(IpcRequest::ResetOffset);
                     }
                     if ui.button("Import .lrc or .ttml").clicked() {
-                        match select_lyrics_file() {
+                        match select_file(false) {
                             Ok(Some(path)) => self.action(IpcRequest::ImportLocalLyrics { path }),
                             Ok(None) => {}
                             Err(e) => self.note = e,

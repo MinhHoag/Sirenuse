@@ -9,7 +9,13 @@ impl Renderer {
         s: &Settings,
         width: f32,
     ) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
-        self.layout_lines(text, size, s, width, 2)
+        self.layout_lines(
+            text,
+            size,
+            s,
+            width,
+            if s.typography.single_line { 1 } else { 2 },
+        )
     }
     fn layout_lines(
         &self,
@@ -27,6 +33,7 @@ impl Renderer {
                 && e.family == s.typography.font_family
                 && e.width.to_bits() == width.to_bits()
                 && e.align == s.typography.text_align
+                && e.spacing == s.typography.line_spacing
                 && e.wrap_lines == lines
         }) {
             return Ok((entry.layout.clone(), entry.metrics));
@@ -47,13 +54,17 @@ impl Renderer {
                 size,
                 w!("en-us"),
             )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            format.SetWordWrapping(if lines == 1 {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_WRAP
+            })?;
             format.SetTextAlignment(match s.typography.text_align {
                 TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            let spacing = size * 1.35 + 4.;
+            let spacing = (size * 1.35 + 4.) * s.typography.line_spacing;
             format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, spacing, size * 1.05)?;
             let utf: Vec<u16> = text.encode_utf16().collect();
             let layout =
@@ -98,6 +109,7 @@ impl Renderer {
                 align: s.typography.text_align,
                 layout: layout.clone(),
                 metrics,
+                spacing: s.typography.line_spacing,
                 wrap_lines: lines,
                 hits: RefCell::new(HashMap::new()),
             });
@@ -162,6 +174,10 @@ impl Renderer {
             })
             .filter(|t| !t.is_empty());
         let mut size = s.typography.font_size;
+        let natural = self.layout_lines(&line.text, size, s, 16384., 1)?.1.width;
+        if natural > view_width && (s.typography.single_line || natural <= view_width * 1.35) {
+            size = (size * (view_width - 2.) / natural).max(size.min(10.));
+        }
         let mut metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
         // Keep both main lines and the optional subtitle within the compact surface.
         let limit = match (metrics.lineCount > 1, subtitle.is_some()) {
@@ -172,6 +188,10 @@ impl Renderer {
         };
         if size > limit {
             size = limit;
+            metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
+        }
+        while metrics.lineCount > 2 && size > 10. {
+            size = (size - 1.).max(10.);
             metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
         }
         let sub = subtitle
@@ -194,7 +214,6 @@ impl Renderer {
         let line = &lyrics.lines[index];
         let now = Instant::now();
         if self.active_line != Some(index) {
-            self.previous_line = self.active_line.and_then(|i| lyrics.lines.get(i)).cloned();
             self.line_entered = if self.active_line.is_none() || !playing {
                 now - Duration::from_secs(1)
             } else {
@@ -207,12 +226,12 @@ impl Renderer {
         } else {
             1.
         };
-        let (alpha, lift) = lyrics::transition(elapsed);
-        let outgoing = lyrics::outgoing_alpha(elapsed);
+        let (alpha, _) = lyrics::transition(elapsed);
+
         let height = viewport.bottom - viewport.top;
         let view_width = viewport.right - viewport.left;
         let (size, metrics, subtitle) = self.lyric_metrics(lyrics, index, s, view_width)?;
-        let main_height = metrics.height.min((size * 1.35 + 4.) * 2.);
+        let main_height = metrics.height;
         let content_height = main_height + subtitle.as_ref().map_or(0., |(_, m)| m.height + 2.);
         let y = viewport.top + ((height - content_height) * 0.5).max(0.);
         unsafe {
@@ -258,24 +277,7 @@ impl Renderer {
                         );
                     }
                 } else {
-                    if outgoing > 0. {
-                        if let Some(previous) = &self.previous_line {
-                            if !previous.gap {
-                                self.draw_lyric_line(
-                                    previous,
-                                    viewport,
-                                    y - (1. - outgoing) * 8.,
-                                    size,
-                                    s,
-                                    pos,
-                                    time,
-                                    outgoing,
-                                    0.,
-                                )?;
-                            }
-                        }
-                    }
-                    self.draw_lyric_line(line, viewport, y + lift, size, s, pos, time, alpha, 0.)?;
+                    self.draw_lyric_line(line, viewport, y, size, s, pos, time, alpha, 0.)?;
                     if let Some((layout, metrics)) = subtitle {
                         let brush = &self.lyric_brushes[1];
                         brush.SetColor(&self.warm_color(0.58));
@@ -458,15 +460,28 @@ impl Renderer {
                         // Both passes keep the same glyph origins, advances, and weight.
                         rt.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
                         let result = (|| -> Result<()> {
-                            if frame.glow > 0. {
+                            if s.typography.glow > 0 && segment_p > 0. && segment_p < 1. {
                                 let halo = &self.lyric_brushes[2];
-                                halo.SetColor(&color(hi.r, hi.g, hi.b, frame.glow * alpha * 0.22));
-                                rt.DrawTextLayout(
-                                    origin,
-                                    &layout,
-                                    halo,
-                                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                );
+                                for (radius, opacity) in [(1.4, 0.085), (3.2, 0.038)] {
+                                    halo.SetColor(&color(
+                                        hi.r,
+                                        hi.g,
+                                        hi.b,
+                                        alpha * opacity * s.typography.glow as f32,
+                                    ));
+                                    for i in 0..8 {
+                                        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                                        rt.DrawTextLayout(
+                                            Vector2 {
+                                                X: origin.X + radius * angle.cos(),
+                                                Y: origin.Y + radius * angle.sin(),
+                                            },
+                                            &layout,
+                                            halo,
+                                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                                        );
+                                    }
+                                }
                             }
                             let ink = if s.typography.word_animation == WordAnimation::Karaoke {
                                 color(hi.r * 0.7 + 0.3, hi.g * 0.7 + 0.3, hi.b * 0.7 + 0.3, alpha)
@@ -646,6 +661,15 @@ mod tests {
         island.configure(&settings, (0, 0, 1920), 96).unwrap();
         let renderer =
             Renderer::new(island.hwnd, island.width, island.height, island.scale).unwrap();
+        let example = sirenuse_core::lrc::parse_lrc(
+            "[00:21]Do you mind me sayin' \"I don't know how to feel?\"",
+            25000,
+        );
+        let (_, m, _) = renderer
+            .lyric_metrics(&example, 0, &settings, 320.)
+            .unwrap();
+        assert_eq!(m.lineCount, 1);
+        assert!(m.width <= 320.);
         let text = "Hello world with enough words to wrap cleanly";
         let (layout, metrics) = renderer.lyric_layout(text, 16., &settings, 250.).unwrap();
         assert_eq!(metrics.lineCount, 2);

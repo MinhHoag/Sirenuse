@@ -807,7 +807,13 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         last_hover = hover;
         let moving =
             visible && (now < track_animation_until || display_status == PlaybackStatus::Playing);
-        let frame_interval = Duration::from_secs_f64(1. / settings.appearance.fps_cap as f64);
+        let frame_interval = Duration::from_secs_f64(
+            1. / if settings.appearance.low_power {
+                15.
+            } else {
+                settings.appearance.fps_cap as f64
+            },
+        );
         if (island.dirty || moving || animating) && now.duration_since(last_frame) >= frame_interval
         {
             if let Err(e) = island.render(
@@ -838,7 +844,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 .max(1)
                 .min(33) as u32
         } else {
-            100
+            33
         };
         sirenuse_island::wait(wait);
     }

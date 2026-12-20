@@ -575,9 +575,18 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             .layout_no_wrap(format!("{word} "), font.clone(), color)
             .size()
             .x;
-        let rect = Rect::from_min_size(pos - vec2(0., size * 0.55), vec2(advance, size * 1.1));
-        if matches!(t.word_animation, Glow | Karaoke) {
-            p.rect_filled(rect, 5., accent.gamma_multiply(pulse * 0.5));
+        if t.glow > 0 && pulse > 0. {
+            for i in 0..8 {
+                let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                let offset = vec2(angle.cos(), angle.sin()) * (1. + t.glow as f32);
+                p.text(
+                    pos + offset,
+                    Align2::LEFT_CENTER,
+                    word,
+                    font.clone(),
+                    color.gamma_multiply(pulse * 0.12 * t.glow as f32),
+                );
+            }
         }
         let scale = if t.word_animation == Pop {
             1. + 0.1 * pulse

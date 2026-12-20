@@ -2283,6 +2283,7 @@ dependencies = [
  "image",
  "sirenuse-core",
  "sirenuse-island",
+ "sirenuse-win",
  "windows",
  "windows-numerics",
 ]

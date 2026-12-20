@@ -114,18 +114,20 @@ impl Renderer {
         unsafe {
             let b = &self.lyric_brushes[0];
             b.SetColor(&color(0.8, 0.8, 0.8, 0.19));
-            rt.FillRectangle(&rect(x - 75., y - 0.5, 150., 1.), b);
-            b.SetColor(&self.warm_color(0.46));
-            for i in -18i32..=18 {
-                let t = i.abs() as f32 / 18.;
-                let band = t * 3.;
+            rt.FillRectangle(&rect(x - 210., y - 0.5, 420., 1.), b);
+            b.SetColor(&color(0.84, 0.86, 0.88, 0.23));
+            for i in -52i32..=52 {
+                let t = i.abs() as f32 / 52.;
+                let band = (i as f32 * 0.31).sin().abs() * 3.;
                 let k = band as usize;
                 let amp = self.indicators.bands[k]
                     + (self.indicators.bands[(k + 1).min(3)] - self.indicators.bands[k])
                         * band.fract();
                 let h = 2.
                     + if playing {
-                        10. * amp * (1. - t * t)
+                        43. * (amp * 2.2).min(1.).sqrt()
+                            * (1. - t * t)
+                            * (0.48 + 0.52 * (i as f32 * 2.39).cos().abs())
                     } else {
                         0.
                     };
@@ -372,8 +374,10 @@ impl Renderer {
                     }
                 }
                 4 => {
-                    line((-5., -5.), (5., 5.));
-                    line((-5., 5.), (5., -5.));
+                    for (dx, dy) in [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
+                        line((7. * dx, 7. * dy), (2. * dx, 7. * dy));
+                        line((7. * dx, 7. * dy), (7. * dx, 2. * dy));
+                    }
                 }
                 _ => {}
             }
