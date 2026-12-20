@@ -14,7 +14,8 @@ impl Canvas {
         mini: Mini,
     ) -> Result<()> {
         let (w, h) = self.size();
-        let wide = Mini::wide(w, h);
+        let wide = Mini::wide(w, h) && !mini.fallback;
+        let show_lyrics = mini.lyrics && !mini.fallback;
         let art_width = if wide { w * 0.43 } else { w };
         let alpha = view.controls_alpha;
         let fill = |r: D2D_RECT_F, color: D2D1_COLOR_F| unsafe {
@@ -25,7 +26,7 @@ impl Canvas {
             self.text_aligned(text, pt(x, y), size, width, a, 650, TextAlign::Center)
         };
         fill(rect(0., 0., w, h), rgba(0.02, 0.03, 0.03, 0.44));
-        if wide || !mini.lyrics {
+        if wide || !show_lyrics {
             let size = (art_width - 38.).min(h - 114.);
             let cx = art_width * 0.5;
             let cy = (h - 34.) * 0.5;
@@ -61,7 +62,7 @@ impl Canvas {
                 _ => self.draw_vinyl(cx, cy, size * 0.49, view.vinyl_angle, 0.45)?,
             }
         }
-        if wide || mini.lyrics {
+        if wide || show_lyrics {
             let left = if wide { art_width + 8. } else { 18. };
             let width = w - left - 18.;
             if let Some((sample, lyrics)) = s.zip(
@@ -185,9 +186,11 @@ impl Canvas {
         // Keep view switches discoverable even while transport is hidden.
         let a = 0.65 + 0.35 * alpha;
         for (x, key, glyph, on) in [
-            (20., ControlHit::Pin, "Pin", mini.pinned),
-            (w - 95., ControlHit::Artwork, "◉", !mini.lyrics),
-            (w - 57., ControlHit::Words, "≡", mini.lyrics),
+            (20., ControlHit::Pin, "", mini.pinned),
+            (w - 171., ControlHit::Island, "", false),
+            (w - 133., ControlHit::Stage, "", false),
+            (w - 95., ControlHit::Artwork, "◉", !show_lyrics),
+            (w - 57., ControlHit::Words, "≡", show_lyrics),
             (w - 19., ControlHit::Exit, "×", false),
         ] {
             if view.hover == Some(key) || on {
@@ -203,16 +206,77 @@ impl Canvas {
                     );
                 }
             }
-            label(
-                glyph,
-                x - 18.,
-                if key == ControlHit::Pin { 11. } else { 6. },
-                36.,
-                if key == ControlHit::Pin { 12. } else { 20. },
-                a,
-            )?;
+            if glyph.is_empty() {
+                unsafe {
+                    self.brush.SetColor(&white(a));
+                    let stroke = |x1: f32, y1: f32, x2: f32, y2: f32| {
+                        self.rt.DrawLine(
+                            pt(x + x1, 20. + y1),
+                            pt(x + x2, 20. + y2),
+                            &self.brush,
+                            1.65,
+                            None,
+                        )
+                    };
+                    match key {
+                        ControlHit::Pin => {
+                            for (x1, y1, x2, y2) in [
+                                (-5., -7., 5., -7.),
+                                (-4., -7., -3., -1.),
+                                (4., -7., 3., -1.),
+                                (-3., -1., -6., 2.),
+                                (3., -1., 6., 2.),
+                                (-6., 2., 6., 2.),
+                                (0., 2., 0., 8.),
+                            ] {
+                                stroke(x1, y1, x2, y2);
+                            }
+                            if !mini.pinned {
+                                stroke(-8., -8., 8., 8.);
+                            }
+                        }
+                        ControlHit::Island => self.rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: rect(x - 9., 16., x + 9., 24.),
+                                radiusX: 4.,
+                                radiusY: 4.,
+                            },
+                            &self.brush,
+                            1.7,
+                            None,
+                        ),
+                        _ => {
+                            for dx in [-1., 1.] {
+                                for dy in [-1., 1.] {
+                                    stroke(dx * 8., dy * 7., dx * 3., dy * 7.);
+                                    stroke(dx * 8., dy * 7., dx * 8., dy * 2.);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                label(glyph, x - 18., 6., 36., 20., a)?;
+            }
         }
-        let grip = w * 0.5 - 8.5;
+        if let Some((text, x)) = match view.hover {
+            Some(ControlHit::Pin) => Some((if mini.pinned { "Unpin" } else { "Pin on top" }, 22.)),
+            Some(ControlHit::Island) => Some(("Dynamic Island", w - 171.)),
+            Some(ControlHit::Stage) => Some(("Fullscreen", w - 133.)),
+            Some(ControlHit::Words) => Some((
+                if show_lyrics {
+                    "Hide lyrics"
+                } else {
+                    "Show lyrics"
+                },
+                w - 57.,
+            )),
+            Some(ControlHit::Artwork) => Some(("Change artwork", w - 95.)),
+            _ => None,
+        } {
+            self.hint(text, x, 39.)?;
+        }
+        let grip = (40. + w - 190.) * 0.5 - 8.5;
         for i in 0..4 {
             for j in 0..2 {
                 let x = grip + i as f32 * 5.;

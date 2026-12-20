@@ -8,22 +8,25 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS, DeleteObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
+    UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
     NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, HICON, ICONINFO, MF_SEPARATOR,
-    MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOW_EX_STYLE,
-    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, GWLP_USERDATA, GetSystemMetrics, GetWindowLongPtrW, HICON,
+    ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU,
+    WM_DESTROY, WM_HOTKEY, WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -47,10 +50,11 @@ pub enum TrayAction {
     Restart,
     Quit,
     ToggleFullscreen,
+    PauseDisplays,
 }
 
 impl TrayAction {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::OpenSettings,
         Self::ToggleControls,
         Self::ToggleMode,
@@ -61,6 +65,7 @@ impl TrayAction {
         Self::Restart,
         Self::Quit,
         Self::ToggleFullscreen,
+        Self::PauseDisplays,
     ];
 
     fn from_id(id: u32) -> Option<Self> {
@@ -71,6 +76,7 @@ impl TrayAction {
 struct State {
     on_action: RefCell<Box<dyn FnMut(TrayAction)>>,
     mode: Cell<BehaviorMode>,
+    paused: Cell<bool>,
     controls_hotkey: RefCell<String>,
     fullscreen_hotkey: RefCell<String>,
     icon: HICON,
@@ -107,6 +113,7 @@ impl Tray {
             let state = Rc::new(State {
                 on_action: RefCell::new(Box::new(on_action)),
                 mode: Cell::new(mode),
+                paused: Cell::new(false),
                 controls_hotkey: RefCell::new(Hotkeys::default().toggle_controls),
                 fullscreen_hotkey: RefCell::new(Hotkeys::default().toggle_fullscreen),
                 icon: create_icon(size)?,
@@ -145,6 +152,10 @@ impl Tray {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.state.paused.set(paused);
+    }
+
     /// Mode shown in the menu.
     pub fn set_mode(&self, mode: BehaviorMode) {
         self.state.mode.set(mode);
@@ -153,20 +164,28 @@ impl Tray {
     /// (Re)registers both global hotkeys. Returns the combos that could not be registered
     /// (unparseable or already taken by another app).
     pub fn set_hotkeys(&self, hotkeys: &Hotkeys) -> Vec<String> {
-        self.state.fullscreen_hotkey.replace(hotkeys.toggle_fullscreen.clone());
-        self.state.controls_hotkey.replace(hotkeys.toggle_controls.clone());
-        [(HOTKEY_CONTROLS, &hotkeys.toggle_controls), (HOTKEY_FULLSCREEN, &hotkeys.toggle_fullscreen)]
-            .into_iter()
-            .filter(|(id, combo)| {
-                // SAFETY: hotkeys bound to our own window.
-                unsafe {
-                    let _ = UnregisterHotKey(Some(self.hwnd), *id);
-                    parse_hotkey(combo)
-                        .is_none_or(|(mods, vk)| RegisterHotKey(Some(self.hwnd), *id, mods | MOD_NOREPEAT, vk).is_err())
-                }
-            })
-            .map(|(_, combo)| combo.clone())
-            .collect()
+        self.state
+            .fullscreen_hotkey
+            .replace(hotkeys.toggle_fullscreen.clone());
+        self.state
+            .controls_hotkey
+            .replace(hotkeys.toggle_controls.clone());
+        [
+            (HOTKEY_CONTROLS, &hotkeys.toggle_controls),
+            (HOTKEY_FULLSCREEN, &hotkeys.toggle_fullscreen),
+        ]
+        .into_iter()
+        .filter(|(id, combo)| {
+            // SAFETY: hotkeys bound to our own window.
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hwnd), *id);
+                parse_hotkey(combo).is_none_or(|(mods, vk)| {
+                    RegisterHotKey(Some(self.hwnd), *id, mods | MOD_NOREPEAT, vk).is_err()
+                })
+            }
+        })
+        .map(|(_, combo)| combo.clone())
+        .collect()
     }
 }
 
@@ -189,8 +208,13 @@ pub fn parse_hotkey(combo: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             "win" => mods |= MOD_WIN,
             k if key.is_none() => {
                 let b = k.as_bytes();
-                key = match (b.len(), k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok())) {
-                    (1, _) if b[0].is_ascii_alphanumeric() => Some(b[0].to_ascii_uppercase() as u32),
+                key = match (
+                    b.len(),
+                    k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()),
+                ) {
+                    (1, _) if b[0].is_ascii_alphanumeric() => {
+                        Some(b[0].to_ascii_uppercase() as u32)
+                    }
                     (_, Some(n @ 1..=24)) => Some(0x70 + n - 1),
                     _ => return None,
                 };
@@ -235,8 +259,16 @@ fn show_menu(hwnd: HWND, st: &State, at: POINT) {
     };
     let controls = format!("Toggle Controls ({})", st.controls_hotkey.borrow());
     let stage = format!("Fullscreen lyrics ({})", st.fullscreen_hotkey.borrow());
-    let items: [Option<(TrayAction, &str)>; 13] = [
+    let items: [Option<(TrayAction, &str)>; 14] = [
         Some((TrayAction::OpenSettings, "Settings...")),
+        Some((
+            TrayAction::PauseDisplays,
+            if st.paused.get() {
+                "Resume Sirenuse"
+            } else {
+                "Pause Sirenuse"
+            },
+        )),
         None,
         Some((TrayAction::ToggleControls, &controls)),
         Some((TrayAction::ToggleFullscreen, &stage)),
@@ -245,7 +277,7 @@ fn show_menu(hwnd: HWND, st: &State, at: POINT) {
         Some((TrayAction::OffsetMinus, "Offset -100ms")),
         Some((TrayAction::OffsetPlus, "Offset +100ms")),
         Some((TrayAction::ResetOffset, "Reset Offset")),
-        Some((TrayAction::RefetchLyrics, "Find lyrics again")),
+        Some((TrayAction::RefetchLyrics, "Refresh lyrics")),
         None,
         Some((TrayAction::Restart, "Restart Sirenuse")),
         Some((TrayAction::Quit, "Quit")),
@@ -289,7 +321,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             TRAY_MSG => {
                 match lp.0 as u32 & 0xFFFF {
                     WM_CONTEXTMENU => {
-                        let at = POINT { x: (wp.0 & 0xFFFF) as i16 as i32, y: ((wp.0 >> 16) & 0xFFFF) as i16 as i32 };
+                        let at = POINT {
+                            x: (wp.0 & 0xFFFF) as i16 as i32,
+                            y: ((wp.0 >> 16) & 0xFFFF) as i16 as i32,
+                        };
                         show_menu(hwnd, &st, at);
                     }
                     NIN_SELECT | NIN_KEYSELECT => st.emit(TrayAction::OpenSettings),
@@ -324,8 +359,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 /// Monochrome Sirenuse mark: a white island pill with three lyric bars cut out and a
 /// soft dark rim so it reads on light taskbars. Straight-alpha BGRA, top-down rows.
 pub fn icon_pixels(size: i32) -> Vec<u32> {
-    sirenuse_core::icon_rgba(size as u32).chunks_exact(4)
-        .map(|p| u32::from_le_bytes([p[2], p[1], p[0], p[3]])).collect()
+    sirenuse_core::icon_rgba(size as u32)
+        .chunks_exact(4)
+        .map(|p| u32::from_le_bytes([p[2], p[1], p[0], p[3]]))
+        .collect()
 }
 
 fn create_icon(size: i32) -> Result<HICON> {
@@ -349,7 +386,13 @@ fn create_icon(size: i32) -> Result<HICON> {
         let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
         let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
-        let info = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+        let info = ICONINFO {
+            fIcon: true.into(),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask,
+            hbmColor: color,
+        };
         let icon = CreateIconIndirect(&info);
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());
@@ -364,7 +407,10 @@ mod tests {
     #[test]
     fn hotkey_parsing() {
         assert_eq!(parse_hotkey("Alt+I"), Some((MOD_ALT, b'I' as u32)));
-        assert_eq!(parse_hotkey("ctrl + shift + f5"), Some((MOD_CONTROL | MOD_SHIFT, 0x74)));
+        assert_eq!(
+            parse_hotkey("ctrl + shift + f5"),
+            Some((MOD_CONTROL | MOD_SHIFT, 0x74))
+        );
         assert_eq!(parse_hotkey("Win+0"), Some((MOD_WIN, b'0' as u32)));
         assert_eq!(parse_hotkey("Alt+"), None);
         assert_eq!(parse_hotkey("Alt+I+L"), None);

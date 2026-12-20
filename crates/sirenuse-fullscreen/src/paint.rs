@@ -1,3 +1,4 @@
+mod ambience;
 mod mini;
 use super::*;
 use sirenuse_core::{
@@ -20,6 +21,8 @@ pub(crate) struct ViewState {
     pub controls_alpha: f32,
     pub hover: Option<ControlHit>,
     pub mini: Option<Mini>,
+    pub windowed: bool,
+    pub translating: bool,
     pub anim_phase: f32,
     pub vinyl_angle: f32,
 }
@@ -79,6 +82,12 @@ struct CachedText {
     height: f32,
 }
 
+struct WordGeometry {
+    layout: IDWriteTextLayout,
+    time_ms: u64,
+    runs: Vec<Vec<DWRITE_HIT_TEST_METRICS>>,
+}
+
 pub(super) struct Canvas {
     factory: ID2D1Factory,
     rt: ID2D1HwndRenderTarget,
@@ -90,6 +99,9 @@ pub(super) struct Canvas {
     brush: ID2D1SolidColorBrush,
     family: Vec<u16>,
     layouts: RefCell<Vec<CachedText>>,
+    word_geometry: RefCell<Option<WordGeometry>>,
+    sweep_brush: RefCell<Option<(D2D1_COLOR_F, ID2D1LinearGradientBrush)>>,
+    icon_formats: RefCell<Vec<(f32, IDWriteTextFormat)>>,
 }
 
 fn identity() -> Matrix3x2 {
@@ -109,6 +121,31 @@ fn transform_scale_translate(cx: f32, cy: f32, scale: f32, tx: f32, ty: f32) -> 
         M31: cx * (1. - scale) + tx,
         M32: cy * (1. - scale) + ty,
     }
+}
+
+fn cue_transform(style: u8, t: f32, cx: f32, cy: f32, em: f32) -> Matrix3x2 {
+    let (scale, vertical, dx, dy, skew) = match style {
+        4 => (1. - 0.076 * t, 1., 0., 0.45 * t, 0.),
+        5 => (1. - 0.12 * t, 1. - 0.34 * t, 0., 0., 0.),
+        6 => (1. - 0.03 * t, 1., 1.8 * t, 0., -0.14 * t),
+        7 => (1. - 0.28 * t, 1., 0., 0., 0.),
+        8 => (
+            1.,
+            (t * std::f32::consts::FRAC_PI_2).cos().max(0.02),
+            0.,
+            0.,
+            0.,
+        ),
+        9 => (1. - 0.23 * t, 1., 0., 0.25 * t, 0.),
+        11 => (1. - 0.15 * t, 1., 0., 0., 0.),
+        _ => (1., 1., 0., 0., 0.),
+    };
+    let mut m = transform_scale_translate(cx, cy, scale, dx * em, dy * em);
+    m.M22 *= vertical;
+    m.M32 += cy * scale * (1. - vertical);
+    m.M21 = skew;
+    m.M31 -= skew * cy;
+    m
 }
 
 fn transform_rotate(cx: f32, cy: f32, angle_deg: f32) -> Matrix3x2 {
@@ -262,6 +299,9 @@ impl Canvas {
             Ok(Self {
                 factory,
                 layouts: RefCell::default(),
+                word_geometry: RefCell::default(),
+                sweep_brush: RefCell::default(),
+                icon_formats: RefCell::default(),
                 rt,
                 write,
                 wash: None,
@@ -281,6 +321,7 @@ impl Canvas {
 
     pub fn upload(&mut self, c: &Content) -> Result<()> {
         self.layouts.get_mut().clear();
+        self.word_geometry.get_mut().take();
         self.family = c
             .settings
             .typography
@@ -409,8 +450,13 @@ impl Canvas {
     pub fn draw(&self, s: Option<&Sample>, c: Option<&Content>, view: &ViewState) -> Result<()> {
         let (w, h) = self.size();
         let u = (w / 1920.).min(h / 1080.).max(0.5);
-        let default_settings = Settings::default();
-        let settings = c.map_or(&default_settings, |c| &c.settings);
+        let defaults;
+        let settings = if let Some(c) = c {
+            &c.settings
+        } else {
+            defaults = Settings::default();
+            &defaults
+        };
         let stage_layout = StageLayout::from_u8(settings.appearance.stage_layout);
 
         unsafe {
@@ -420,9 +466,36 @@ impl Canvas {
             self.draw_background(
                 w,
                 h,
-                settings.appearance.animate_background,
+                settings.appearance.animate_background
+                    && !settings.appearance.low_power
+                    && !settings.typography.reduced_motion,
                 view.anim_phase,
             );
+            if let Some(theme) = settings.appearance.scene.filter(|_| {
+                !settings.appearance.low_power
+                    && settings.appearance.custom_background.is_none()
+                    && view.mini.is_none_or(|mini| mini.lyrics && !mini.fallback)
+            }) {
+                let pulse = if settings.typography.reduced_motion
+                    || !settings.appearance.animate_background
+                {
+                    0.
+                } else {
+                    s.zip(c.and_then(|c| c.lyrics.as_ref()))
+                        .and_then(|(sample, lyrics)| {
+                            let pos = sample.position.saturating_add(sample.elapsed());
+                            let line = &lyrics.lines[lyrics::active(lyrics, pos)?];
+                            let word = line.words.get(line.word_index_at(pos)?)?;
+                            Some(
+                                (std::f32::consts::PI
+                                    * lyrics::progress(pos, word.time_ms, word.end_ms))
+                                .sin(),
+                            )
+                        })
+                        .unwrap_or(0.)
+                };
+                self.ambience(theme, view.anim_phase, pulse)?;
+            }
             let result = self.foreground(s, c, settings, stage_layout, view, u);
             self.rt.SetTransform(&identity());
             self.rt.EndDraw(None, None)?;
@@ -444,9 +517,9 @@ impl Canvas {
                 (h + dh) * 0.5,
             );
             if animate {
-                let scale = 1.10 + 0.03 * phase.sin();
-                let tx = (phase * 0.7).cos() * w * 0.028;
-                let ty = (phase * 0.5).sin() * h * 0.022;
+                let scale = 1.24 + 0.055 * (phase * 2.).sin();
+                let tx = phase.cos() * w * 0.085;
+                let ty = phase.sin() * h * 0.075;
                 self.rt
                     .SetTransform(&transform_scale_translate(w * 0.5, h * 0.5, scale, tx, ty));
             }
@@ -879,6 +952,48 @@ impl Canvas {
             return Ok(());
         };
 
+        if let Some(track) = s.status.track.as_ref().filter(|_| {
+            s.status.lyrics_status != "searching"
+                && c.is_some_and(|c| c.lyrics.as_ref().is_none_or(|l| l.lines.is_empty()))
+        }) {
+            let side = (h * 0.49).min(w * 0.58);
+            let left = (w - side) / 2.;
+            let top = h * 0.38 - side / 2.;
+            if let Some(cover) = &self.cover_sharp {
+                self.draw_rounded_cover(cover, rect(left, top, left + side, top + side), 18. * u)?;
+            }
+            if settings.music_when_missing {
+                self.text_aligned(
+                    "♫",
+                    pt(w * 0.1, h * 0.67),
+                    56. * u,
+                    w * 0.8,
+                    1.,
+                    700,
+                    TextAlign::Center,
+                )?;
+            } else {
+                self.text_aligned(
+                    &track.title,
+                    pt(w * 0.1, h * 0.66),
+                    42. * u,
+                    w * 0.8,
+                    1.,
+                    800,
+                    TextAlign::Center,
+                )?;
+                self.text_aligned(
+                    &track.artist,
+                    pt(w * 0.1, h * 0.73),
+                    24. * u,
+                    w * 0.8,
+                    0.8,
+                    600,
+                    TextAlign::Center,
+                )?;
+            }
+            return self.controls(s, view, u);
+        }
         self.draw_stage_art_and_meta(stage_layout, s, view, w, h, u)?;
 
         let mut lbox = lyrics_box(stage_layout, w, h, u);
@@ -907,8 +1022,10 @@ impl Canvas {
                 "Play a song to see lyrics"
             } else if status.lyrics_status == "searching" {
                 "Finding lyrics..."
+            } else if settings.music_when_missing {
+                "♫"
             } else {
-                "Lyrics unavailable"
+                ""
             };
             self.text_aligned(
                 status.active_line_text.as_deref().unwrap_or(fallback),
@@ -934,8 +1051,8 @@ impl Canvas {
         };
         if ty.duet_colors {
             match line.singer {
-                Singer::Left => color.r = (color.r * 0.72).max(0.55),
-                Singer::Right => color.g = (color.g * 0.78).max(0.55),
+                Singer::Left => color = rgba(0.68, 0.91, 1., 1.),
+                Singer::Right => color = rgba(1., 0.74, 0.82, 1.),
                 _ => {}
             }
         }
@@ -953,30 +1070,47 @@ impl Canvas {
     ) -> Result<()> {
         let (_, h) = self.size();
         let ty = &settings.typography;
-        let align = ty.text_align;
+        let alignment = |singer| match singer {
+            Singer::Left => TextAlign::Left,
+            Singer::Right => TextAlign::Right,
+            Singer::Group => TextAlign::Center,
+            _ => ty.text_align,
+        };
         let active_weight = ty.font_weight.clamp(100, 900) as i32;
         let dim_weight = (active_weight - 100).clamp(300, 800);
         let sub_weight = (active_weight - 200).clamp(300, 700);
         let spacing = 1.;
         let gap = lbox.base_size * ty.stage_gap_em;
-        let show_surrounding = ty.surrounding_lines && stage_layout != StageLayout::Captions;
+        let show_surrounding = ty.surrounding_lines
+            && stage_layout != StageLayout::Captions
+            && !matches!(ty.line_motion, 4 | 6 | 7 | 8 | 10);
 
         let active = lyrics::active(l, pos);
         let index = active.unwrap_or(0);
         let line = &l.lines[index];
+        let align = alignment(line.singer);
         let plain = l.sync == LyricsSyncKind::Plain;
 
-        let active_size = lbox.base_size;
         let text = if line.gap { "♪" } else { &line.text };
-        let (layout, height) = self.layout(
-            text,
-            active_size,
-            lbox.width,
-            h * 0.34,
-            active_weight,
-            align,
-            spacing,
-        )?;
+        let mut active_size = lbox.base_size;
+        let available = (lbox.bottom_limit - lbox.anchor_y)
+            .min(h * 0.34)
+            .max(active_size * 1.5);
+        let (layout, height) = loop {
+            let measured = self.layout(
+                text,
+                active_size,
+                lbox.width,
+                available,
+                active_weight,
+                align,
+                spacing,
+            )?;
+            if measured.1 < available - 1. || active_size <= lbox.base_size * 0.75 {
+                break measured;
+            }
+            active_size *= 0.91;
+        };
 
         let y = if !show_surrounding && stage_layout != StageLayout::Captions {
             let mid = (lbox.top_limit + lbox.bottom_limit) * 0.5;
@@ -990,11 +1124,11 @@ impl Canvas {
             1.
         } else {
             lyrics::line_ease(
-                pos.saturating_sub(line.time_ms) as f32 / 850.,
+                pos.saturating_sub(line.time_ms) as f32 / 440.,
                 ty.line_motion,
             )
         };
-        let y = if show_surrounding && ty.line_motion != 1 {
+        let y = if show_surrounding && matches!(ty.line_motion, 0 | 2 | 3 | 5 | 9) {
             y + (1. - phase) * (active_size * 1.16 + gap)
         } else {
             y
@@ -1014,7 +1148,7 @@ impl Canvas {
                     lbox.width,
                     h * 0.13,
                     dim_weight,
-                    align,
+                    alignment(prev.singer),
                     spacing,
                 )?;
                 top -= ph;
@@ -1040,38 +1174,54 @@ impl Canvas {
         let glow_level = ty.glow.min(2);
 
         unsafe {
-            // If line-synced (no word sweep) and active, render full-line glow behind text.
+            let cx = lbox.x + lbox.width * 0.5;
+            let cy = y + height * 0.5;
+            let remaining = 1. - phase.clamp(0., 1.);
+            let motion = cue_transform(ty.line_motion, remaining, cx, cy, active_size);
+            self.rt.SetTransform(&motion);
             if !sweep && glow_level > 0 && (active.is_some() || plain) {
-                self.draw_line_glow(
+                self.draw_glyph_glow(
                     &layout,
                     pt(lbox.x, y),
                     rect(lbox.x, y, lbox.x + lbox.width, y + height),
                     color,
                     glow_level,
+                    0.85,
                     u,
                 );
             }
-            self.brush.SetColor(&D2D1_COLOR_F {
-                a: if ty.line_motion == 1 {
-                    (0.35 + phase * 0.65) * if sweep { 0.46 } else { 1. }
-                } else if sweep {
-                    0.46
-                } else if active.is_none() && !plain {
-                    0.65
-                } else {
-                    1.
-                },
-                ..color
-            });
-            self.rt.DrawTextLayout(
-                pt(lbox.x, y),
-                &layout,
-                &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            );
-            if sweep {
-                self.sweep(&layout, line, pos, pt(lbox.x, y), color, glow_level, u);
+            let fade = if matches!(ty.line_motion, 1 | 4 | 6 | 7 | 8 | 9 | 10 | 11) {
+                1. - remaining * 0.88
+            } else {
+                1.
+            };
+            let ink = if sweep {
+                white(0.40 * fade)
+            } else {
+                D2D1_COLOR_F {
+                    a: if active.is_none() && !plain {
+                        0.65
+                    } else {
+                        fade
+                    },
+                    ..color
+                }
+            };
+            self.brush.SetColor(&ink);
+            if ty.line_motion == 10 && remaining > 0. && !line.words.is_empty() {
+                self.cascade(&layout, line, pt(lbox.x, y), phase, active_size, ink);
+            } else {
+                self.rt.DrawTextLayout(
+                    pt(lbox.x, y),
+                    &layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
             }
+            if sweep {
+                self.sweep(&layout, line, pos, pt(lbox.x, y), color, glow_level, u, ty);
+            }
+            self.rt.SetTransform(&identity());
         }
 
         let mut bottom = y + height + gap * 0.5;
@@ -1095,7 +1245,7 @@ impl Canvas {
                 spacing,
             )?;
             unsafe {
-                self.brush.SetColor(&white(0.84));
+                self.brush.SetColor(&white(0.30));
                 self.rt.DrawTextLayout(
                     pt(lbox.x, bottom),
                     &slayout,
@@ -1129,7 +1279,7 @@ impl Canvas {
                     lbox.width,
                     h * 0.12,
                     dim_weight,
-                    align,
+                    alignment(next.singer),
                     spacing,
                 )?;
                 if bottom + nh > lbox.bottom_limit {
@@ -1138,7 +1288,7 @@ impl Canvas {
                 let alpha = if plain {
                     0.72
                 } else if idx == 0 {
-                    0.38
+                    0.31
                 } else {
                     0.20
                 };
@@ -1173,7 +1323,12 @@ impl Canvas {
         }
         let rings: &[(f32, f32, usize)] = if glow_level >= 2 {
             // Radiant glow: inner tight halo, mid glow, wide luminous aura.
-            &[(2.8, 0.12, 8), (7.2, 0.06, 10), (13.8, 0.028, 12)]
+            &[
+                (1.4, 0.08, 6),
+                (4., 0.050, 8),
+                (9., 0.026, 10),
+                (16., 0.012, 12),
+            ]
         } else {
             // Soft glow: gentle readable halo.
             &[(2.4, 0.09, 8), (5.5, 0.042, 8)]
@@ -1188,25 +1343,6 @@ impl Canvas {
         unsafe {
             self.rt
                 .PushAxisAlignedClip(&expanded, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if glow_level >= 2 {
-                // Soft elliptical ambient bloom behind the active word.
-                let cx = (clip.left + clip.right) * 0.5;
-                let cy = (clip.top + clip.bottom) * 0.5;
-                let rx = ((clip.right - clip.left) * 0.55 + 14. * u).max(16. * u);
-                let ry = ((clip.bottom - clip.top) * 0.52 + 8. * u).max(12. * u);
-                self.brush.SetColor(&D2D1_COLOR_F {
-                    a: 0.11 * intensity,
-                    ..color
-                });
-                self.rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: pt(cx, cy),
-                        radiusX: rx,
-                        radiusY: ry,
-                    },
-                    &self.brush,
-                );
-            }
             for &(radius, base_alpha, steps) in rings {
                 let r = radius * u;
                 self.brush.SetColor(&D2D1_COLOR_F {
@@ -1229,20 +1365,77 @@ impl Canvas {
         }
     }
 
-    unsafe fn draw_line_glow(
-        &self,
-        layout: &IDWriteTextLayout,
-        origin: Vector2,
-        bounds: D2D_RECT_F,
-        color: D2D1_COLOR_F,
-        glow_level: u8,
-        u: f32,
-    ) {
-        unsafe {
-            self.draw_glyph_glow(layout, origin, bounds, color, glow_level, 0.85, u);
+    fn prepare_words(&self, layout: &IDWriteTextLayout, line: &Line) {
+        let mut cache = self.word_geometry.borrow_mut();
+        if cache
+            .as_ref()
+            .is_some_and(|g| g.layout == *layout && g.time_ms == line.time_ms)
+        {
+            return;
         }
+        let runs = lyrics::word_ranges(line)
+            .into_iter()
+            .map(|(start, len)| unsafe {
+                if len == 0 {
+                    return Vec::new();
+                }
+                let mut count = 0;
+                let _ = layout.HitTestTextRange(start, len, 0., 0., None, &mut count);
+                let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
+                if layout
+                    .HitTestTextRange(start, len, 0., 0., Some(&mut hits), &mut count)
+                    .is_err()
+                {
+                    hits.clear();
+                }
+                hits
+            })
+            .collect();
+        *cache = Some(WordGeometry {
+            layout: layout.clone(),
+            time_ms: line.time_ms,
+            runs,
+        });
     }
 
+    fn cascade(
+        &self,
+        layout: &IDWriteTextLayout,
+        line: &Line,
+        origin: Vector2,
+        phase: f32,
+        em: f32,
+        ink: D2D1_COLOR_F,
+    ) {
+        self.prepare_words(layout, line);
+        let cache = self.word_geometry.borrow();
+        let runs = &cache.as_ref().unwrap().runs;
+        for (i, hits) in runs.iter().enumerate() {
+            let delay = i as f32 / runs.len().max(1) as f32 * 0.65;
+            let t = ((phase - delay) / (1. - delay)).clamp(0., 1.);
+            let y = origin.Y + (1. - t) * em * 0.65;
+            unsafe {
+                self.brush.SetColor(&D2D1_COLOR_F {
+                    a: ink.a * t,
+                    ..ink
+                });
+                for hit in hits {
+                    let (x, top) = (origin.X + hit.left, y + hit.top);
+                    self.rt.PushAxisAlignedClip(
+                        &rect(x, top, x + hit.width, top + hit.height),
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    self.rt.DrawTextLayout(
+                        pt(origin.X, y),
+                        layout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    self.rt.PopAxisAlignedClip();
+                }
+            }
+        }
+    }
     // DirectWrite supplies visual runs for wrapped words and bidirectional text.
     #[allow(clippy::too_many_arguments)]
     fn sweep(
@@ -1254,34 +1447,68 @@ impl Canvas {
         color: D2D1_COLOR_F,
         glow_level: u8,
         u: f32,
+        ty: &sirenuse_core::settings::TypographySettings,
     ) {
+        self.prepare_words(layout, line);
+        let cache = self.word_geometry.borrow();
+        let runs = &cache.as_ref().unwrap().runs;
         unsafe {
-            for (word, (start, len)) in line.words.iter().zip(lyrics::word_ranges(line)) {
+            for (index, (word, hits)) in line.words.iter().zip(runs).enumerate() {
                 if word.time_ms > pos {
                     break;
                 }
-                if len == 0 {
-                    continue;
-                }
-                let mut count = 0;
-                let _ = layout.HitTestTextRange(start, len, origin.X, origin.Y, None, &mut count);
-                let mut hits = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
-                if layout
-                    .HitTestTextRange(start, len, origin.X, origin.Y, Some(&mut hits), &mut count)
-                    .is_err()
-                {
-                    continue;
-                }
                 let p = lyrics::progress(pos, word.time_ms, word.end_ms);
-                // Actively sung word glows strongest; already-sung words keep a gentle residual glow.
-                let glow_strength = if p < 1.0 {
-                    0.75 + 0.35 * (p * std::f32::consts::PI).sin()
+                let style = if ty.reduced_motion {
+                    sirenuse_core::settings::WordAnimation::Fill
                 } else {
-                    0.55
+                    ty.word_animation
                 };
-                let mut fill =
-                    hits.iter().map(|m| m.width).sum::<f32>() * if glow_level > 0 { 1. } else { p };
-                for m in hits {
+                let frame = lyrics::word_frame(
+                    style,
+                    p,
+                    pos as f32 / 1000.,
+                    index,
+                    line.words.len(),
+                    word.end_ms.saturating_sub(word.time_ms) > 900,
+                );
+                let glow_strength = (p * std::f32::consts::PI).sin() * (1. + frame.glow);
+                let p = if style == sirenuse_core::settings::WordAnimation::Typewriter {
+                    let count = word.text.chars().count().max(1) as f32;
+                    (p * count).ceil() / count
+                } else {
+                    frame.fill
+                };
+                let color = D2D1_COLOR_F {
+                    a: frame.alpha,
+                    ..color
+                };
+                let mut fill = hits.iter().map(|m| m.width).sum::<f32>() * p;
+                let mut base = identity();
+                let moving = !ty.reduced_motion
+                    && word.end_ms > pos
+                    && !hits.is_empty()
+                    && !matches!(
+                        style,
+                        sirenuse_core::settings::WordAnimation::Fill
+                            | sirenuse_core::settings::WordAnimation::Karaoke
+                    );
+                if moving {
+                    let hit = hits[0];
+                    self.rt.GetTransform(&mut base);
+                    let cx = origin.X + hit.left + hit.width * 0.5;
+                    let cy = origin.Y + hit.top + hit.height * 0.8;
+                    let mut transform = base;
+                    transform.M11 *= frame.x_scale;
+                    transform.M22 *= frame.y_scale;
+                    transform.M31 += cx * (base.M11 - transform.M11);
+                    transform.M32 += cy * (base.M22 - transform.M22)
+                        + frame.y_em * hit.height * 0.65 * glow_strength;
+                    self.rt.SetTransform(&transform);
+                }
+                for hit in hits {
+                    let mut m = *hit;
+                    m.left += origin.X;
+                    m.top += origin.Y;
                     let width = fill.min(m.width);
                     if width <= 0. {
                         break;
@@ -1292,7 +1519,7 @@ impl Canvas {
                         m.left
                     };
                     let clip = rect(x, m.top, x + width, m.top + m.height);
-                    if glow_level > 0 && p < 1. {
+                    if glow_level > 0 && glow_strength > 0.01 {
                         self.draw_glyph_glow(
                             layout,
                             origin,
@@ -1303,9 +1530,66 @@ impl Canvas {
                             u,
                         );
                     }
+                    // Feather the moving edge across the glyph rather than switching a whole word on.
+                    if width < m.width {
+                        let edge = (m.height * frame.edge_em * 0.66).min(m.width);
+                        let advance = (width / m.width) * (m.width + edge);
+                        let dir = if m.bidiLevel % 2 == 1 { -1. } else { 1. };
+                        let x0 = if dir < 0. { m.left + m.width } else { m.left };
+                        let tip = x0 + dir * advance;
+                        let mut cached = self.sweep_brush.borrow_mut();
+                        if cached
+                            .as_ref()
+                            .is_none_or(|(c, _)| c.r != color.r || c.g != color.g || c.b != color.b)
+                        {
+                            let stops = [
+                                D2D1_GRADIENT_STOP {
+                                    position: 0.,
+                                    color: D2D1_COLOR_F { a: 1., ..color },
+                                },
+                                D2D1_GRADIENT_STOP {
+                                    position: 1.,
+                                    color: D2D1_COLOR_F { a: 0., ..color },
+                                },
+                            ];
+                            *cached = self
+                                .rt
+                                .CreateGradientStopCollection(
+                                    &stops,
+                                    D2D1_GAMMA_2_2,
+                                    D2D1_EXTEND_MODE_CLAMP,
+                                )
+                                .and_then(|stops| {
+                                    self.rt.CreateLinearGradientBrush(
+                                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(),
+                                        None,
+                                        &stops,
+                                    )
+                                })
+                                .ok()
+                                .map(|b| (color, b));
+                        }
+                        if let Some((_, gradient)) = cached.as_ref() {
+                            gradient.SetOpacity(color.a);
+                            gradient.SetStartPoint(pt(tip - dir * edge, m.top));
+                            gradient.SetEndPoint(pt(tip, m.top));
+                            self.rt.PushAxisAlignedClip(
+                                &rect(m.left, m.top, m.left + m.width, m.top + m.height),
+                                D2D1_ANTIALIAS_MODE_ALIASED,
+                            );
+                            self.rt.DrawTextLayout(
+                                origin,
+                                layout,
+                                gradient,
+                                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            );
+                            self.rt.PopAxisAlignedClip();
+                            break;
+                        }
+                    }
                     self.brush.SetColor(&color);
                     self.rt
-                        .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                        .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     self.rt.DrawTextLayout(
                         origin,
                         layout,
@@ -1315,12 +1599,54 @@ impl Canvas {
                     self.rt.PopAxisAlignedClip();
                     fill -= width;
                 }
+                if moving {
+                    self.rt.SetTransform(&base);
+                }
             }
         }
     }
 
+    fn hint(&self, text: &str, cx: f32, top: f32) -> Result<()> {
+        let width = text.chars().count() as f32 * 7.5 + 22.;
+        let left = (cx - width / 2.).clamp(6., (self.size().0 - width - 6.).max(6.));
+        unsafe {
+            self.brush.SetColor(&rgba(0.03, 0.03, 0.04, 0.94));
+            self.rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(left, top, left + width, top + 27.),
+                    radiusX: 7.,
+                    radiusY: 7.,
+                },
+                &self.brush,
+            );
+        }
+        self.text_aligned(
+            text,
+            pt(left, top + 5.),
+            12.,
+            width,
+            1.,
+            600,
+            TextAlign::Center,
+        )
+    }
+
     fn controls(&self, s: &Sample, view: &ViewState, u: f32) -> Result<()> {
         let (w, h) = self.size();
+        if view.windowed {
+            unsafe {
+                self.brush.SetColor(&white(0.9));
+                let stroke = |x1, y1, x2, y2| {
+                    self.rt
+                        .DrawLine(pt(x1, y1), pt(x2, y2), &self.brush, 1.3, None)
+                };
+                stroke(w - 27., 14., w - 17., 24.);
+                stroke(w - 17., 14., w - 27., 24.);
+                self.rt
+                    .DrawRectangle(&rect(w - 71., 14., w - 61., 24.), &self.brush, 1.3, None);
+                stroke(w - 115., 19., w - 105., 19.);
+            }
+        }
         let m = control_metrics(w, h);
         let duration = s.status.duration_ms;
         let pos = view
@@ -1352,13 +1678,23 @@ impl Canvas {
             return Ok(());
         }
 
-        // Subtle dark scrim under the active control bar for contrast.
+        // Feather the transport into the album art.
         unsafe {
-            self.brush.SetColor(&rgba(0., 0., 0., 0.34 * alpha));
-            self.rt
-                .FillRectangle(&rect(0., h * 0.865, w, h), &self.brush);
+            for i in 0..96 {
+                let t = i as f32 / 96.;
+                self.brush
+                    .SetColor(&rgba(0., 0., 0., 0.52 * alpha * smootherstep(t)));
+                self.rt.FillRectangle(
+                    &rect(
+                        0.,
+                        (h * (0.76 + t * 0.24)).round(),
+                        w,
+                        (h * (0.76 + (t + 1. / 96.) * 0.24)).round(),
+                    ),
+                    &self.brush,
+                );
+            }
         }
-
         // Lyrics source badge on left.
         if let Some(source) = s
             .status
@@ -1368,7 +1704,7 @@ impl Canvas {
         {
             self.text_aligned(
                 source,
-                pt(w * 0.055, m.row_y - 10. * u),
+                pt(94. * u, m.row_y - 10. * u),
                 15. * u,
                 w * 0.20,
                 0.78 * alpha,
@@ -1468,6 +1804,21 @@ impl Canvas {
             );
 
             let buttons = [
+                (56. * u, 0xE775, ControlHit::Translate, 22. * u, false),
+                (
+                    m.audio_x - 104. * u,
+                    0xE738,
+                    ControlHit::Island,
+                    18. * u,
+                    false,
+                ),
+                (
+                    m.audio_x - 52. * u,
+                    0xEE49,
+                    ControlHit::Stage,
+                    18. * u,
+                    false,
+                ),
                 (m.prev_x, 0xE892u16, ControlHit::Previous, 18. * u, false),
                 (
                     m.play_x,
@@ -1483,7 +1834,33 @@ impl Canvas {
                 (m.exit_x, 0xE73F, ControlHit::Exit, 17. * u, false),
             ];
             for (cx, code, hit, size, dark_glyph) in buttons {
-                if !dark_glyph && view.hover == Some(hit) {
+                if view.hover == Some(hit) && alpha > 0.85 {
+                    let name = match hit {
+                        ControlHit::Island => Some("Dynamic Island"),
+                        ControlHit::Stage => Some("Mini player"),
+                        ControlHit::Translate => Some(if view.translating {
+                            "Hide translation"
+                        } else {
+                            "Translate lyrics"
+                        }),
+                        ControlHit::Refetch => Some("Refresh lyrics"),
+                        ControlHit::Audio => Some("Audio output"),
+                        ControlHit::Settings => Some("Settings"),
+                        ControlHit::Exit => Some(if view.windowed {
+                            "Fullscreen"
+                        } else {
+                            "Windowed"
+                        }),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        self.hint(name, cx, m.row_y - 27. * u - 30.)?;
+                    }
+                }
+                if !dark_glyph
+                    && (view.hover == Some(hit)
+                        || (hit == ControlHit::Translate && view.translating))
+                {
                     self.brush.SetColor(&white(0.16 * alpha));
                     self.rt.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -1494,17 +1871,49 @@ impl Canvas {
                         &self.brush,
                     );
                 }
-                let format = self.write.CreateTextFormat(
-                    w!("Segoe MDL2 Assets"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-us"),
-                )?;
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                if matches!(hit, ControlHit::Island | ControlHit::Stage) {
+                    let y = m.row_y;
+                    self.brush.SetColor(&white(0.94 * alpha));
+                    let island = hit == ControlHit::Island;
+                    let half = if island { 5. * u } else { 8. * u };
+                    let radius = if island { half } else { 2. * u };
+                    self.rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(cx - 11. * u, y - half, cx + 11. * u, y + half),
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &self.brush,
+                        (1.8 * u).max(1.2),
+                        None,
+                    );
+                    if !island {
+                        self.rt
+                            .FillRectangle(&rect(cx + u, y, cx + 8. * u, y + 5. * u), &self.brush);
+                    }
+                    continue;
+                }
+                let mut formats = self.icon_formats.borrow_mut();
+                let format = if let Some((_, format)) = formats.iter().find(|(s, _)| *s == size) {
+                    format.clone()
+                } else {
+                    let format = self.write.CreateTextFormat(
+                        w!("Segoe MDL2 Assets"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!("en-us"),
+                    )?;
+                    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    if formats.len() >= 12 {
+                        formats.clear();
+                    }
+                    formats.push((size, format.clone()));
+                    format
+                };
                 self.brush.SetColor(&if dark_glyph {
                     rgba(0.06, 0.06, 0.08, alpha)
                 } else {
@@ -1527,6 +1936,17 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_settles_without_moving_the_resting_cue() {
+        for style in 0..12 {
+            assert_eq!(cue_transform(style, 0., 240., 110., 40.), identity());
+            for t in [0.25, 0.5, 1.] {
+                let m = cue_transform(style, t, 240., 110., 40.);
+                assert!(m.M11 > 0. && m.M22 > 0. && m.M31.is_finite() && m.M32.is_finite());
+            }
+        }
+    }
 
     #[test]
     fn all_seven_stage_layouts_map_and_produce_valid_boxes() {

@@ -653,6 +653,34 @@ impl Providers {
             .iter()
             .filter(|v| lrclib_matches(track, v))
             .max_by(|a, b| lrclib_score(track, a).total_cmp(&lrclib_score(track, b)));
+        // Spotify can report a shortened timeline. Require independent release
+        // metadata before trusting a longer recording for lyric lookup.
+        if best.is_none()
+            && is_spotify(track)
+            && track.duration_ms > 0
+            && !track.album.trim().is_empty()
+        {
+            if let Some(entry) = list(&values).iter().find(|v| longer_recording(track, v)) {
+                let alternate = Track {
+                    duration_ms: (entry["duration"].as_f64().unwrap_or_default() * 1000.).round()
+                        as u64,
+                    ..track.clone()
+                };
+                if let Some(search) = self.itunes_search(track, "us").await? {
+                    if list(&search["results"]).iter().any(|song| {
+                        s(&song["kind"]) == "song"
+                            && n(&song["trackTimeMillis"]).abs_diff(alternate.duration_ms) <= 1500
+                            && normalize_title(s(&song["trackName"]))
+                                == normalize_title(&track.title)
+                            && normalize_artist(s(&song["artistName"]))
+                                == normalize_artist(&track.artist)
+                            && album_matches(&track.album, s(&song["collectionName"]))
+                    }) {
+                        return Ok(lrclib_lyrics(entry, alternate.duration_ms));
+                    }
+                }
+            }
+        }
         Ok(best
             .filter(|v| v["instrumental"].as_bool() != Some(true))
             .and_then(|v| lrclib_lyrics(v, track.duration_ms)))
@@ -775,6 +803,18 @@ pub fn pick_netease_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Va
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(v, _)| v)
 }
+fn longer_recording(track: &Track, entry: &Value) -> bool {
+    let ms = (entry["duration"].as_f64().unwrap_or_default() * 1000.).round() as u64;
+    let delta = ms.saturating_sub(track.duration_ms);
+    (5001..=30000).contains(&delta)
+        && delta <= track.duration_ms / 6
+        && !track.artist.trim().is_empty()
+        && normalize_title(&track.title) == normalize_title(s(&entry["trackName"]))
+        && normalize_artist(&track.artist) == normalize_artist(s(&entry["artistName"]))
+        && album_matches(&track.album, s(&entry["albumName"]))
+        && entry["instrumental"] != true
+        && !s(&entry["syncedLyrics"]).is_empty()
+}
 fn lrclib_matches(track: &Track, value: &Value) -> bool {
     same_song(
         track,
@@ -815,6 +855,29 @@ mod tests {
         assert!(params.contains(&("q_album", "23:40".into())));
         assert!(params.contains(&("q_duration", "224.5".into())));
         assert!(params.contains(&("f_subtitle_length", "224".into())));
+    }
+    #[test]
+    fn longer_spotify_release_requires_matching_metadata() {
+        let track = Track {
+            title: "23:40".into(),
+            artist: "Hào".into(),
+            album: "23:40".into(),
+            duration_ms: 198906,
+            ..Default::default()
+        };
+        let entry = json!({"trackName":"23:40","artistName":"Hào","albumName":"23:40","duration":224,"syncedLyrics":"[00:01] sample"});
+        assert!(longer_recording(&track, &entry));
+        for (field, value) in [
+            ("artistName", json!("Other")),
+            ("albumName", json!("Live")),
+            ("trackName", json!("23:40 (Instrumental)")),
+            ("duration", json!(270)),
+            ("instrumental", json!(true)),
+        ] {
+            let mut other = entry.clone();
+            other[field] = value;
+            assert!(!longer_recording(&track, &other));
+        }
     }
     #[test]
     fn vietnamese_recording_guard() {

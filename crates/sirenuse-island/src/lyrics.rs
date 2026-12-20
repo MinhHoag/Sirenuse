@@ -64,7 +64,7 @@ pub fn line_ease(x: f32, style: u8) -> f32 {
     bezier(t, y1, y2)
 }
 pub fn transition(elapsed: f32) -> (f32, f32) {
-    (0.46 + 0.54 * aurora_ease(elapsed / 0.7), 0.)
+    (0.46 + 0.54 * aurora_ease(elapsed / 0.24), 0.)
 }
 pub fn word_ranges(line: &sirenuse_core::model::Line) -> Vec<(u32, u32)> {
     let mut cursor = 0;

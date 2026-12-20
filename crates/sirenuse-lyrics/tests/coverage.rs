@@ -127,3 +127,40 @@ async fn live_vietnamese_second_line() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+#[ignore = "Checks the reported Spotify recording against live lyric services"]
+async fn hao_2340() {
+    let dir = std::env::temp_dir().join(format!("sirenuse-hao-{}", std::process::id()));
+    let engine = LyricsEngine::with_data_dir(dir.clone()).unwrap();
+    let track = Track {
+        title: "23:40".into(),
+        album: "23:40".into(),
+        artist: "Hào".into(),
+        duration_ms: 198906,
+        source_app: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
+        ..Default::default()
+    };
+    let mut stream = engine.resolve_stream(track, &Settings::default());
+    let mut found = false;
+    while let Some(event) = stream.recv().await {
+        match event {
+            ResolveEvent::Lyrics(l) => {
+                found = !l.lines.is_empty();
+                println!(
+                    "source {:?}, {} lines",
+                    l.source.map(|s| s.provider),
+                    l.lines.len()
+                );
+            }
+            ResolveEvent::Complete { errors, .. } => {
+                println!("{} provider errors", errors.len());
+                break;
+            }
+            ResolveEvent::Cancelled => panic!("cancelled"),
+        }
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(found);
+}

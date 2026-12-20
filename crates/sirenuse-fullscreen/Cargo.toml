@@ -11,3 +11,4 @@ sirenuse-island = { path = "../sirenuse-island" }
 windows.workspace = true
 windows-numerics = "0.3"
 image.workspace = true
+serde_json.workspace = true

@@ -2281,6 +2281,7 @@ name = "sirenuse-fullscreen"
 version = "0.1.0"
 dependencies = [
  "image",
+ "serde_json",
  "sirenuse-core",
  "sirenuse-island",
  "sirenuse-win",

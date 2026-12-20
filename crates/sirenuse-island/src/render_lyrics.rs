@@ -2,6 +2,23 @@ use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 
 impl Renderer {
+    pub(super) fn cinematic_size(
+        &self,
+        text: &str,
+        s: &Settings,
+        width: f32,
+        height: f32,
+    ) -> Result<f32> {
+        // Measure without trimming. Reserve a separate row for the quiet caption.
+        for size in [23., 22., 21., 20., 19., 18., 17., 16., 15., 14.] {
+            let (_, m) = self.layout_lines(text, size, s, width, 24)?;
+            if m.height + 24. <= height {
+                return Ok(size);
+            }
+        }
+        Ok(14.)
+    }
+
     pub(super) fn lyric_layout(
         &self,
         text: &str,
@@ -14,7 +31,13 @@ impl Renderer {
             size,
             s,
             width,
-            if s.typography.single_line { 1 } else { 3 },
+            if s.typography.single_line {
+                1
+            } else if self.content == IslandState::ExpandedDrawer {
+                5
+            } else {
+                3
+            },
         )
     }
     fn layout_lines(
@@ -177,7 +200,19 @@ impl Renderer {
         let size = s.typography.font_size;
         let metrics = self.lyric_layout(&line.text, size, s, view_width)?.1;
         let sub = subtitle
-            .map(|text| self.layout_lines(text, (size * 0.72).max(8.), s, view_width, 1))
+            .map(|text| {
+                self.layout_lines(
+                    text,
+                    if self.content == IslandState::ExpandedDrawer {
+                        12.5
+                    } else {
+                        (size * 0.69).max(8.)
+                    },
+                    s,
+                    view_width,
+                    1,
+                )
+            })
             .transpose()?;
         Ok((size, metrics, sub))
     }
@@ -219,11 +254,12 @@ impl Renderer {
         let view_width = viewport.right - viewport.left;
         let (size, metrics, subtitle) = self.lyric_metrics(lyrics, index, s, view_width)?;
         let main_height = metrics.height;
-        let next = if self.content == IslandState::ExpandedDrawer {
+        let drawer = self.content == IslandState::ExpandedDrawer;
+        let next = if drawer && subtitle.is_none() {
             lyrics.lines[index + 1..]
                 .iter()
                 .find(|l| !l.gap)
-                .map(|line| self.layout_lines(&line.text, 12., s, view_width, 1))
+                .map(|line| self.layout_lines(&line.text, 12.5, s, view_width, 1))
                 .transpose()?
         } else {
             None
@@ -276,10 +312,30 @@ impl Renderer {
                         );
                     }
                 } else {
-                    self.draw_lyric_line(line, viewport, y, size, s, pos, time, alpha, 0.)?;
+                    let mut original = identity();
+                    rt.GetTransform(&mut original);
+                    if drawer && elapsed < 0.32 {
+                        // Aurora Cinematic rises by .45em and grows from .97 to 1.05.
+                        // The resting font already includes the final scale.
+                        let remaining = 1. - lyrics::aurora_ease(elapsed / 0.32);
+                        let scale = 1. - remaining * (0.08 / 1.05);
+                        let cx = viewport.left + view_width * 0.5;
+                        let cy = y + main_height * 0.5;
+                        rt.SetTransform(&Matrix3x2 {
+                            M11: scale,
+                            M22: scale,
+                            M31: original.M31 + cx * (1. - scale),
+                            M32: original.M32 + cy * (1. - scale) + 0.45 * size * remaining,
+                            ..original
+                        });
+                    }
+                    let drawn =
+                        self.draw_lyric_line(line, viewport, y, size, s, pos, time, alpha, 0.);
+                    rt.SetTransform(&original);
+                    drawn?;
                     if let Some((layout, metrics)) = next {
                         let brush = &self.lyric_brushes[1];
-                        brush.SetColor(&color(1., 1., 1., alpha * 0.5));
+                        brush.SetColor(&color(1., 1., 1., alpha * 0.29));
                         rt.DrawTextLayout(
                             Vector2 {
                                 X: viewport.left + (view_width - metrics.layoutWidth).max(0.) * 0.5,
@@ -292,7 +348,7 @@ impl Renderer {
                     }
                     if let Some((layout, metrics)) = subtitle {
                         let brush = &self.lyric_brushes[1];
-                        brush.SetColor(&color(1., 1., 1., alpha * 0.58));
+                        brush.SetColor(&color(1., 1., 1., alpha * 0.30));
                         rt.DrawTextLayout(
                             Vector2 {
                                 X: viewport.left + (view_width - metrics.layoutWidth).max(0.) * 0.5,
@@ -327,24 +383,11 @@ impl Renderer {
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
             let view_width = viewport.right - viewport.left;
-            let mut aligned;
-            let aligned =
-                if s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right {
-                    aligned = s.clone();
-                    aligned.typography.text_align = TextAlign::Right;
-                    &aligned
-                } else {
-                    s
-                };
-            let (layout, metrics) = self.lyric_layout(&line.text, size, aligned, view_width)?;
+            let (layout, metrics) = self.lyric_layout(&line.text, size, s, view_width)?;
             let width = metrics.layoutWidth;
             let x = viewport.left + (view_width - width).max(0.) * 0.5 - pan;
             let origin = Vector2 { X: x, Y: y };
-            let mut hi = color(1., 1., 1., alpha);
-            if s.typography.duet_colors && line.singer == sirenuse_core::model::Singer::Right {
-                hi = tint(s, &self.palette);
-                hi.a = alpha;
-            }
+            let hi = color(1., 1., 1., alpha);
             let bright = &self.lyric_brushes[0];
             bright.SetColor(&hi);
             if !s.typography.word_by_word || line.words.is_empty() {
@@ -384,7 +427,8 @@ impl Renderer {
                 return Ok(());
             }
             let dim = &self.lyric_brushes[1];
-            dim.SetColor(&color(hi.r, hi.g, hi.b, alpha * 0.38));
+
+            dim.SetColor(&color(hi.r, hi.g, hi.b, alpha * 0.42));
             rt.DrawTextLayout(origin, &layout, dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
             let ranges = lyrics::word_ranges(line);
             let completed = if s.typography.text_color == TextColorMode::AlbumGradient {
@@ -452,7 +496,7 @@ impl Renderer {
                     vec![(start, len, p)]
                 };
                 for (segment_start, segment_len, segment_p) in segments {
-                    let mut frame = lyrics::word_frame(
+                    let frame = lyrics::word_frame(
                         s.typography.word_animation,
                         segment_p,
                         time,
@@ -460,10 +504,6 @@ impl Renderer {
                         line.words.len(),
                         long,
                     );
-                    if s.typography.glow > 0 && pos >= word.time_ms {
-                        frame.fill = 1.;
-                        frame.alpha = 1.;
-                    }
                     if frame.fill * frame.alpha <= 0. {
                         continue;
                     }
@@ -698,6 +738,16 @@ mod tests {
         assert_eq!(fixed, settings.typography.font_size);
         assert_eq!(m.lineCount, 2);
         assert!(m.width <= 240.);
+        let mut preview = settings.clone();
+        preview.typography.line_spacing = 0.90;
+        preview.typography.single_line = false;
+        let cue = "Và rồi ngày em đi mưa lòng anh vẫn còn rơi (bae)";
+        let size = renderer.cinematic_size(cue, &preview, 318., 118.).unwrap();
+        assert!(size >= 21.);
+        let (_, metrics) = renderer
+            .layout_lines(cue, size, &preview, 318., 24)
+            .unwrap();
+        assert!(metrics.height + 24. <= 118. && metrics.lineCount >= 2);
         let text = "Hello world with enough words to wrap cleanly";
         let (layout, metrics) = renderer.lyric_layout(text, 16., &settings, 250.).unwrap();
         assert_eq!(metrics.lineCount, 2);

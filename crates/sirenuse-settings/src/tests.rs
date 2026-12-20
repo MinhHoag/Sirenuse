@@ -307,3 +307,18 @@ fn mic_and_camera_switches_are_hidden() {
         }
     }
 }
+
+#[test]
+fn island_reset_keeps_advanced_timing_and_shortcuts() {
+    let mut s = Settings::default();
+    s.behavior.dwell_open_ms = 1219;
+    s.behavior.hotkeys.toggle_controls = "Alt+J".into();
+    s.behavior.song_peek_sec = 26;
+    pages::reset_page(&mut s, 6);
+    assert_eq!(s.behavior.dwell_open_ms, 1219);
+    assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+J");
+    assert_eq!(
+        s.behavior.song_peek_sec,
+        Settings::default().behavior.song_peek_sec
+    );
+}

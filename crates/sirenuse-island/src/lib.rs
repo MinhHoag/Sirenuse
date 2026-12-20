@@ -1,7 +1,7 @@
-﻿//! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
+//! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
 pub mod lyrics;
 mod render_controls;
-use render_controls::{foreground, tint};
+use render_controls::foreground;
 mod render_lyrics;
 use sirenuse_core::{
     model::{Line, Lyrics, PlaybackStatus, Track},
@@ -15,7 +15,6 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{w, Interface, Result},
     Win32::{
         Foundation::*,
         Graphics::{
@@ -34,6 +33,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
+    core::{Interface, Result, w},
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
@@ -137,7 +137,7 @@ pub fn ease(current: f32, target: f32, dt: f32) -> f32 {
         target
     } else {
         // Convert one 60 Hz sample of the Aurora curve to a time-based response.
-        let decay = 1. - lyrics::aurora_ease(1. / (60. * 0.28));
+        let decay = 1. - lyrics::aurora_ease(1. / (60. * 0.205));
         current + (target - current) * (1. - decay.powf(dt.min(0.1) * 60.))
     }
 }
@@ -199,7 +199,7 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 10] = [
     (326., 14., 40., 40., "Mini player"),
     (274., 56., 174., 32., "Audio devices & volume"),
     (274., 88., 174., 32., "Fullscreen"),
-    (274., 120., 174., 32., "Find lyrics again"),
+    (274., 120., 174., 32., "Refresh lyrics"),
     (274., 152., 174., 32., "Settings"),
 ];
 const SCRUB_LEFT: f32 = 18.;
@@ -1209,8 +1209,8 @@ impl Renderer {
                     sink.AddLines(&points[1..]);
                     sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                     sink.Close()?;
-                    shape.rect.left -= 12.;
-                    shape.rect.right += 12.;
+                    shape.rect.left -= 16.;
+                    shape.rect.right += 16.;
                     path.cast()?
                 } else {
                     self.clip_geometry(0, &shape)?.cast()?
@@ -1344,7 +1344,9 @@ impl Renderer {
                 rt.PopLayer();
                 self.rim.SetStartPoint(Vector2 { X: c.x, Y: 0. });
                 self.rim.SetEndPoint(Vector2 { X: c.x, Y: c.h });
-                rt.DrawGeometry(&geometry, &self.rim, 1., None);
+                if !s.appearance.attached {
+                    rt.DrawGeometry(&geometry, &self.rim, 1., None);
+                }
                 if self.dwell > 0. && p.state == IslandState::ThinLip {
                     let glow = &self.lyric_brushes[0];
                     glow.SetColor(&self.warm_color(self.dwell * 0.32));
@@ -1424,21 +1426,22 @@ impl Renderer {
                     let mut shown = false;
                     if let Some(lyrics) = lyrics {
                         let mut preview = s.clone();
-                        preview.typography.font_size = 18.5;
-                        preview.typography.line_spacing = 1.;
+                        preview.typography.line_spacing = 0.90;
                         preview.typography.text_align = TextAlign::Center;
                         preview.typography.single_line = false;
-                        preview.typography.second_line =
-                            sirenuse_core::settings::SecondLineMode::Off;
                         preview.typography.bg_vocals = false;
-                        shown = self.draw_lyrics(
-                            lyrics,
-                            effective,
-                            rect(c.x + left, 56., 450. - left, 114.),
-                            &preview,
-                            time,
-                            playing,
-                        )?;
+                        let left = if left > 100. { 134. } else { left };
+                        let area = rect(c.x + left, 46., 452. - left, 118.);
+                        if let Some(index) = lyrics::active(lyrics, effective) {
+                            preview.typography.font_size = self.cinematic_size(
+                                &lyrics.lines[index].text,
+                                &preview,
+                                area.right - area.left,
+                                area.bottom - area.top,
+                            )?;
+                        }
+                        shown =
+                            self.draw_lyrics(lyrics, effective, area, &preview, time, playing)?;
                     }
                     if !shown {
                         self.text_aligned(
@@ -1513,16 +1516,25 @@ impl Renderer {
                         IslandState::LyricsPill | IslandState::SongPeek
                     )
                 {
-                    let title = lyric.unwrap_or(if track.title.is_empty() {
+                    let music_only = s.music_when_missing
+                        && lyrics.is_none()
+                        && matches!(lyrics_status, "not_found" | "error");
+                    let title = lyric.unwrap_or(if music_only {
+                        "♫"
+                    } else if track.title.is_empty() {
                         "Sirenuse"
                     } else {
                         &track.title
                     });
-                    let artist = format!(
-                        "{} \u{00B7} {}",
-                        track.artist,
-                        if playing { "Playing" } else { "Paused" }
-                    );
+                    let artist = if music_only {
+                        String::new()
+                    } else {
+                        format!(
+                            "{} \u{00B7} {}",
+                            track.artist,
+                            if playing { "Playing" } else { "Paused" }
+                        )
+                    };
                     let cap = target(self.content, s);
                     let mut measure = pill_text_viewport(cap, s);
                     measure.right -= self.indicators.width();

@@ -44,7 +44,11 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
         "translation romanization next lyric subtitle",
     ),
     (2, "Translate to", "language google"),
-    (3, "Line motion", "slide fade flow spring animation"),
+    (
+        3,
+        "Line motion",
+        "slide fade flow spring animation cinematic wheel swipe zoom flip depth cascade scale",
+    ),
     (
         3,
         "Word effect",
@@ -92,7 +96,8 @@ pub fn search_hits(query: &str) -> Vec<(usize, &'static str)> {
     SEARCH
         .iter()
         .filter(|(_, label, words)| {
-            label.to_lowercase().contains(&q) || words.to_lowercase().contains(&q)
+            let text = format!("{label} {words}").to_lowercase();
+            q.split_whitespace().all(|term| text.contains(term))
         })
         .map(|&(page, label, _)| (page, label))
         .collect()
@@ -105,6 +110,7 @@ pub fn reset_page(s: &mut Settings, page: usize) {
         0 => {
             let (a, b) = (&mut s.appearance, &d.appearance);
             a.theme = b.theme;
+            a.scene = b.scene;
             a.attached = b.attached;
             a.animate_background = b.animate_background;
             a.blur = b.blur;
@@ -156,7 +162,15 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             s.lyrics.providers = d.lyrics.providers;
             s.lyrics.quality_target = d.lyrics.quality_target;
         }
-        6 => s.behavior = d.behavior,
+        6 => {
+            let (b, defaults) = (&mut s.behavior, d.behavior);
+            b.mode = defaults.mode;
+            b.fullscreen_rule = defaults.fullscreen_rule;
+            b.pause_retract_to_hidden = defaults.pause_retract_to_hidden;
+            b.song_peek_sec = defaults.song_peek_sec;
+            b.drag_suppression = defaults.drag_suppression;
+            b.monitor_id = defaults.monitor_id;
+        }
         7 => {
             let (a, b) = (&mut s.appearance, &d.appearance);
             a.pill_width = b.pill_width;
@@ -255,7 +269,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Neon",
-            "A tunnel of neon rings, one per beat",
+            "Pink light, bright words",
             [255, 47, 179],
             false,
             "Neon tube",
@@ -271,7 +285,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Minimal",
-            "Quiet frosted glass",
+            "Soft gray, clean type",
             [143, 152, 171],
             false,
             "System",
@@ -287,7 +301,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Karaoke",
-            "Glass KTV stage, color wipe lyrics",
+            "Sing along in pink",
             [255, 61, 139],
             true,
             "Rounded",
@@ -303,7 +317,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Gothic",
-            "Stained glass and candlelight",
+            "Crimson, ornate type",
             [194, 31, 63],
             true,
             "Gothic",
@@ -319,7 +333,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Black Metal",
-            "Frozen forest, ice glass",
+            "Icy gray, dark backdrop",
             [174, 191, 205],
             true,
             "Gothic",
@@ -335,7 +349,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Lounge",
-            "Amber bar, spinning vinyl",
+            "Amber, spinning vinyl",
             [227, 163, 90],
             true,
             "Serif",
@@ -351,7 +365,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Retro",
-            "Amber CRT terminal behind glass",
+            "Amber, fixed-width type",
             [255, 176, 0],
             true,
             "Mono",
@@ -367,7 +381,7 @@ const LOOKS: [Look; 15] = {
         ),
         look(
             "Synthwave",
-            "Outrun sunset, chrome type",
+            "Magenta, bold type",
             [255, 79, 216],
             true,
             "Outfit",
@@ -519,21 +533,26 @@ impl SettingsApp {
             grid(ui, 3, LOOKS.len(), |ui, i, w| {
                 let l = &LOOKS[i];
                 let c = Color32::from_rgb(l.rgb[0], l.rgb[1], l.rgb[2]);
-                if art_tile(ui, w, 40., l.name, l.hint, l.active(s), |p, r, _| {
-                    gradient(p, r, c);
-                    p.text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Aa",
-                        egui::FontId::proportional(20.),
-                        Color32::WHITE,
-                    );
-                }) {
+                if art_tile(
+                    ui,
+                    w,
+                    40.,
+                    l.name,
+                    l.hint,
+                    s.appearance
+                        .scene
+                        .map_or_else(|| l.active(s), |id| id as usize == i),
+                    |p, r, _| {
+                        gradient(p, r, c);
+                        font_art(p, r, l.family, Color32::WHITE);
+                    },
+                ) {
                     picked = Some(i);
                 }
             });
             if let Some(i) = picked {
                 LOOKS[i].apply(s);
+                s.appearance.scene = Some(i as u8);
             }
         });
         group(ui, "Island shape", |ui| {
@@ -600,10 +619,21 @@ impl SettingsApp {
             });
             if let Some(mode) = picked {
                 a.backdrop = mode;
+                a.scene = None;
             }
             slider(ui, "Blur", &mut a.blur, 0..=40);
             slider(ui, "Darkening", &mut a.darkening, 0.0..=0.9);
             switch(ui, &mut a.animate_background, "Animate background");
+            if let Some(id) = a.scene {
+                if let Some(look) = LOOKS.get(id as usize) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{} scene", look.name));
+                        if ui.button("Use plain background").clicked() {
+                            a.scene = None;
+                        }
+                    });
+                }
+            }
             switch(
                 ui,
                 &mut a.low_power,
@@ -665,8 +695,8 @@ impl SettingsApp {
                     (TextAlign::Right, "Right"),
                 ],
             );
-            slider(ui, "Stage text size (px)", &mut t.stage_font_size, 24..=104);
-            slider(ui, "Stage line gap (em)", &mut t.stage_gap_em, 0.1..=1.5);
+            slider(ui, "Fullscreen text size", &mut t.stage_font_size, 24..=104);
+            slider(ui, "Line spacing", &mut t.stage_gap_em, 0.1..=1.5);
             slider(ui, "Mini text size (px)", &mut t.mini_font_size, 14..=32);
             switch(ui, &mut t.surrounding_lines, "Show nearby lines");
             switch(ui, &mut t.duet_colors, "Different color for each singer");
@@ -781,14 +811,22 @@ impl SettingsApp {
     fn motion_page(&mut self, ui: &mut Ui) {
         let t = &mut self.settings.typography;
         group(ui, "Line motion", |ui| {
-            const MOTIONS: [(&str, &str); 4] = [
+            const MOTIONS: [(&str, &str); 12] = [
                 ("Slide", "Smooth scroll"),
-                ("Fade", "Soft three line carousel"),
+                ("Fade", "Soft crossfade"),
                 ("Flow", "Spring wave"),
                 ("Spring", "Bouncy wave"),
+                ("Cinematic", "One line, big"),
+                ("Wheel", "Rolling lines"),
+                ("Swipe", "Slides sideways"),
+                ("Zoom", "Fly through"),
+                ("Flip", "Flip into view"),
+                ("Depth", "Layered focus"),
+                ("Cascade", "Words rise in turn"),
+                ("Scale", "Springy focus"),
             ];
             let mut picked = None;
-            grid(ui, 4, MOTIONS.len(), |ui, i, w| {
+            grid(ui, 3, MOTIONS.len(), |ui, i, w| {
                 let (name, hint) = MOTIONS[i];
                 if art_tile(
                     ui,
@@ -813,7 +851,7 @@ impl SettingsApp {
             switch(
                 ui,
                 &mut t.estimate_words,
-                "Guess word timing for line synced lyrics",
+                "Estimate word timing when only lines are synced",
             );
         });
     }
@@ -862,7 +900,7 @@ impl SettingsApp {
                 ],
             );
             switch(ui, &mut b.pause_retract_to_hidden, "Hide when paused");
-            slider(ui, "Song peek (sec)", &mut b.song_peek_sec, 0..=30);
+            slider(ui, "Song preview (seconds)", &mut b.song_peek_sec, 0..=30);
             switch(ui, &mut b.drag_suppression, "Stay closed while dragging");
             egui::ComboBox::from_label("Monitor")
                 .selected_text(b.monitor_id.as_deref().unwrap_or("Primary monitor"))

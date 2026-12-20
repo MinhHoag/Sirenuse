@@ -115,6 +115,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--settings" => {
                 return sirenuse_settings::run_settings_window();
             }
+            "--switch-to-mini" => return sirenuse_fullscreen::switch_to_mini(),
             "--mini" => return sirenuse_fullscreen::run_mini(),
             "--fullscreen" => {
                 return sirenuse_fullscreen::run();
@@ -286,6 +287,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut changed = false;
     let mut track_animation_until = start;
     let mut quit = false;
+    let mut paused = false;
     let mut restart = false;
     let mut monitors = fullscreen::enumerate_monitors();
     let mut monitor_check = start;
@@ -304,8 +306,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut sample = preview_lyrics(&settings);
     let mut audio = sirenuse_win::audio::Analyzer::new();
     let mut audio_menu: Option<std::thread::JoinHandle<()>> = None;
-    let mut privacy = (None, false);
-    let mut privacy_due = start;
+
     let mut last_hover = island.hover();
     let mut output = PolicyOutput {
         state: IslandState::Hidden,
@@ -405,7 +406,17 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         for action in tray_rx.try_iter() {
             match action {
                 TrayAction::OpenSettings => launch("--settings"),
-                TrayAction::ToggleFullscreen => launch("--fullscreen"),
+                TrayAction::PauseDisplays => {
+                    paused = !paused;
+                    tray.set_paused(paused);
+                    sirenuse_fullscreen::pause_players(paused);
+                    island.dirty = true;
+                }
+                TrayAction::ToggleFullscreen => {
+                    if !paused {
+                        launch("--fullscreen")
+                    }
+                }
                 TrayAction::ToggleControls => toggle = true,
                 TrayAction::ToggleMode => requests.push(IpcRequest::ToggleMode),
                 TrayAction::OffsetMinus => {
@@ -751,7 +762,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             output.state = IslandState::LyricsPill;
             output.click_through = true;
         }
-        if sirenuse_fullscreen::stage_in_front() {
+        if paused || sirenuse_fullscreen::stage_in_front() {
             output.state = IslandState::Hidden;
             output.target_opacity = 0.;
             output.click_through = true;
@@ -801,17 +812,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 && snapshot.status == PlaybackStatus::Playing,
             settings.system.wasapi_sensitivity,
         );
-        if now >= privacy_due
-            && (settings.system.show_mic_indicator || settings.system.show_camera_indicator)
-        {
-            privacy = sirenuse_win::privacy::read();
-            privacy_due = now + Duration::from_secs(2);
-        }
-        island.set_indicators(
-            bands,
-            privacy.0.filter(|_| settings.system.show_mic_indicator),
-            privacy.1 && settings.system.show_camera_indicator,
-        );
+        island.set_indicators(bands, None, false);
         let animating = island.update(output, &settings, dt);
         let hover = island.hover();
         island.dirty |= hover != last_hover;
@@ -880,7 +881,14 @@ fn preview_lyrics(settings: &Settings) -> sirenuse_core::model::Lyrics {
         if mode == SecondLineMode::Romanization
             || (mode == SecondLineMode::Translation && language == "en")
         {
-            line.text = sirenuse_core::settings::sample_translation("ja")[n].into();
+            line.text = sirenuse_core::settings::sample_translation(
+                if mode == SecondLineMode::Romanization {
+                    "ja"
+                } else {
+                    "es"
+                },
+            )[n]
+                .into();
             line.words.clear();
             line.romanized = Some(["Ongaku o nagashite", "Asa made"][n].into());
         }
@@ -940,6 +948,7 @@ mod tests {
     fn preview_has_timed_words_and_localized_second_lines() {
         let mut s = Settings::default();
         s.typography.second_line = sirenuse_core::settings::SecondLineMode::Translation;
+        assert_eq!(preview_lyrics(&s).lines[0].text, "Que suene la música");
         s.lyrics.translation_language = "vi".into();
         let demo = preview_lyrics(&s);
         assert_eq!(demo.lines.len(), 4);

@@ -338,6 +338,26 @@ impl SettingsApp {
                         .push(file.into());
                 }
             }
+            // Use local typefaces for the small style and type samples.
+            for file in [
+                "segoeuib.ttf",
+                "consolab.ttf",
+                "ARIALNB.TTF",
+                "georgiab.ttf",
+                "OLDENGL.TTF",
+                "arialbd.ttf",
+                "seguisb.ttf",
+                "seguili.ttf",
+            ] {
+                if let Ok(bytes) = std::fs::read(windows_dir.join("Fonts").join(file)) {
+                    fonts
+                        .font_data
+                        .insert(file.into(), egui::FontData::from_owned(bytes).into());
+                    fonts
+                        .families
+                        .insert(egui::FontFamily::Name(file.into()), vec![file.into()]);
+                }
+            }
             ctx.set_fonts(fonts);
         }
         let settings = Settings::load(&Settings::default_path());
@@ -531,7 +551,7 @@ impl SettingsApp {
             Ok(IpcResponse::Error { message }) => self.note = message,
             _ => {
                 self.online = false;
-                self.note = "This action requires the running daemon".into();
+                self.note = "Open Sirenuse to use this action".into();
             }
         }
     }
@@ -551,7 +571,7 @@ impl SettingsApp {
         group(ui, "Color and performance", |ui| {
             let a = &mut self.settings.appearance;
             let mut custom = matches!(a.accent, AccentMode::Custom(_));
-            if switch(ui, &mut custom, "Custom accent RGB") {
+            if switch(ui, &mut custom, "Custom accent color") {
                 a.accent = if custom {
                     AccentMode::Custom([180, 180, 180])
                 } else {
@@ -568,19 +588,29 @@ impl SettingsApp {
             }
             choice(
                 ui,
-                "FPS cap",
+                "Frame rate",
                 &mut a.fps_cap,
                 &[(15, "15"), (30, "30"), (60, "60")],
             );
         });
         group(ui, "Pointer and timing", |ui| {
             let b = &mut self.settings.behavior;
-            slider(ui, "Dodge zone (px)", &mut b.dodge_zone_px, 0..=200);
-            slider(ui, "Edge trigger (px)", &mut b.edge_trigger_px, 1..=8);
-            slider(ui, "Dwell open (ms)", &mut b.dwell_open_ms, 0..=2000);
-            slider(ui, "Leave retract (ms)", &mut b.leave_retract_ms, 0..=3000);
+            slider(ui, "Hide near tabs (px)", &mut b.dodge_zone_px, 0..=200);
+            slider(ui, "Top edge height (px)", &mut b.edge_trigger_px, 1..=8);
+            slider(ui, "Hold to open (ms)", &mut b.dwell_open_ms, 0..=2000);
+            slider(
+                ui,
+                "Hide after leaving (ms)",
+                &mut b.leave_retract_ms,
+                0..=3000,
+            );
             slider(ui, "Return delay (ms)", &mut b.return_delay_ms, 0..=3000);
-            slider(ui, "Pause retract (sec)", &mut b.pause_retract_sec, 0..=600);
+            slider(
+                ui,
+                "Hide after pausing (sec)",
+                &mut b.pause_retract_sec,
+                0..=600,
+            );
         });
         group(ui, "Browser timing", |ui| {
             ui.horizontal(|ui| {

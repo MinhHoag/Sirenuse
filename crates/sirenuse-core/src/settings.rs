@@ -13,6 +13,7 @@ pub const FPS_CAPS: [u32; 3] = [15, 30, 60];
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub music_when_missing: bool,
     pub behavior: BehaviorSettings,
     pub appearance: AppearanceSettings,
     pub typography: TypographySettings,
@@ -122,6 +123,7 @@ pub struct AppearanceSettings {
     pub theme: ThemeMode,
     pub attached: bool,
     pub stage_layout: u8,
+    pub scene: Option<u8>,
     pub animate_background: bool,
     pub blur: u32,
     pub custom_background: Option<PathBuf>,
@@ -148,6 +150,7 @@ impl Default for AppearanceSettings {
             theme: ThemeMode::Dark,
             attached: false,
             stage_layout: 2,
+            scene: None,
             animate_background: true,
             blur: 20,
             custom_background: None,
@@ -369,6 +372,7 @@ impl Settings {
 
         let a = &mut self.appearance;
         a.stage_layout = a.stage_layout.min(6);
+        a.scene = a.scene.filter(|id| *id < 15);
         a.blur = a.blur.min(40);
         a.pill_width = a.pill_width.clamp(260, 1200);
         a.pill_height = a.pill_height.clamp(24, 120);
@@ -389,7 +393,7 @@ impl Settings {
         t.stage_font_size=t.stage_font_size.clamp(24,104);
         t.stage_gap_em=clamp_f32(t.stage_gap_em,0.1,1.5,0.55);
         t.mini_font_size=t.mini_font_size.clamp(14,32);
-        t.line_motion=t.line_motion.min(3);
+        t.line_motion = t.line_motion.min(11);
 
         let l = &mut self.lyrics;
         // Upgrade the old built-in order only. Keep custom ordering and opt-outs intact.

@@ -285,7 +285,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 fn cache_key(track: &Track, settings: &Settings) -> String {
     let spotify = if providers::is_spotify(track) {
-        "|spotify-retry-v1"
+        "|spotify-retry-v2"
     } else {
         ""
     };
@@ -321,7 +321,11 @@ impl LyricsEngine {
         let key = cache_key(track, settings);
         let mut cache = lock(&self.inner.cache);
         cache.remove(&key);
-        if providers::is_spotify(track) { cache.remove(&key.replacen("|spotify-retry-v1|", "|", 1)); }
+        if providers::is_spotify(track) {
+            for old in ["|spotify-retry-v1|", "|"] {
+                cache.remove(&key.replacen("|spotify-retry-v2|", old, 1));
+            }
+        }
     }
     pub fn cancel(&self) {
         let mut state = lock(&self.inner.state);
@@ -466,7 +470,10 @@ impl LyricsEngine {
             let mut cache = lock(&self.inner.cache);
             cache.get(key).or_else(|| {
                 if !providers::is_spotify(&track) { return None; }
-                cache.get(&key.replacen("|spotify-retry-v1|", "|", 1)).filter(|entry| entry.lyrics.is_some())
+                ["|spotify-retry-v1|", "|"].into_iter().find_map(|old| {
+                    cache.get(&key.replacen("|spotify-retry-v2|", old, 1))
+                        .filter(|entry| entry.lyrics.is_some())
+                })
             })
         };
         if let Some(entry) = cached {

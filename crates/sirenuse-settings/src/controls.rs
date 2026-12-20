@@ -613,7 +613,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
         let dim = if t.word_animation == Focus {
             0.22
         } else {
-            0.48
+            0.40
         };
         p.text(
             pos,
@@ -622,9 +622,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             font.clone(),
             color.gamma_multiply(dim),
         );
-        let fraction = if t.glow > 0 {
-            if progress > 0. { 1. } else { 0. }
-        } else if t.word_animation == Typewriter {
+        let fraction = if t.word_animation == Typewriter {
             (progress * word.len() as f32).ceil() / word.len() as f32
         } else {
             progress
@@ -645,8 +643,8 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             content.center() + vec2(0., size * 0.55),
             Align2::CENTER_CENTER,
             sub,
-            FontId::proportional(size * 0.76),
-            Color32::LIGHT_GRAY,
+            FontId::proportional(size * 0.69),
+            Color32::from_white_alpha(88),
         );
     }
     p.text(
@@ -665,8 +663,9 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
         FontId::proportional(12.),
         theme.muted,
     );
-    if !ui.input(|i| i.viewport().minimized.unwrap_or(false)) {
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    if !t.reduced_motion && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if a.low_power { 67 } else { 33 }));
     }
 }
 
@@ -826,6 +825,71 @@ pub fn layout_art(p: &egui::Painter, r: Rect, index: u8, ink: Color32) {
 pub fn motion_art(p: &egui::Painter, r: Rect, index: u8, ink: Color32) {
     let soft = ink.gamma_multiply(0.4);
     let c = r.center();
+    if index >= 4 {
+        // Coordinates follow Aurora's 60 by 40 motion illustrations.
+        let rect = |x: f32, y: f32, w: f32, h: f32, opacity: f32| {
+            let origin = c - vec2(30., 20.);
+            p.rect_filled(
+                Rect::from_min_size(origin + vec2(x, y), vec2(w, h)),
+                h / 2.,
+                ink.gamma_multiply(opacity),
+            );
+        };
+        match index {
+            4 => rect(5., 15., 50., 10., 1.),
+            5 | 9 => {
+                rect(12., 4., 30., 3., 0.2);
+                rect(8., 10., 38., 4., 0.4);
+                rect(5., 17., 48., 7., 1.);
+                rect(8., 28., 36., 4., 0.4);
+                rect(12., 35., 28., 3., 0.2);
+            }
+            6 => {
+                rect(0., 18., 8., 5., 0.2);
+                rect(12., 17., 36., 6., 1.);
+                rect(52., 18., 8., 5., 0.2);
+                p.arrow(
+                    c + vec2(10., 11.),
+                    vec2(10., 0.),
+                    Stroke::new(1.6_f32, soft),
+                );
+            }
+            7 => {
+                rect(2., 13., 56., 14., 0.12);
+                rect(11., 17., 38., 6., 1.);
+                rect(22., 25.5, 16., 2.5, 0.3);
+            }
+            8 => {
+                let o = c - vec2(30., 20.);
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        o + vec2(10., 9.),
+                        o + vec2(50., 9.),
+                        o + vec2(46., 17.),
+                        o + vec2(14., 17.),
+                    ],
+                    ink.gamma_multiply(0.3),
+                    Stroke::NONE,
+                ));
+                rect(8., 19., 44., 7., 1.);
+                rect(8., 22.2, 44., 0.8, 0.35);
+            }
+            10 => {
+                rect(14., 5., 32., 3., 0.15);
+                rect(4., 16., 12., 7., 1.);
+                rect(18., 18., 11., 7., 0.7);
+                rect(31., 21., 13., 7., 0.4);
+                rect(46., 24.5, 10., 7., 0.15);
+            }
+            11 => {
+                rect(6., 5., 26., 3., 0.25);
+                rect(6., 14., 48., 8., 1.);
+                rect(6., 28., 24., 3., 0.3);
+            }
+            _ => {}
+        }
+        return;
+    }
     for i in -1i32..=1 {
         let y = c.y + i as f32 * 9.;
         let (dx, w, color) = match (index, i) {
@@ -863,24 +927,29 @@ pub fn motion_art(p: &egui::Painter, r: Rect, index: u8, ink: Color32) {
 
 /// A big "Aa" sample, drawn the way the font family tends to look.
 pub fn font_art(p: &egui::Painter, r: Rect, family: &str, ink: Color32) {
-    let font = if family == "Mono" {
-        FontId::monospace(22.)
-    } else {
-        FontId::proportional(if family == "Condensed" { 20. } else { 23. })
+    let file = match family {
+        "Mono" => "consolab.ttf",
+        "Serif" => "georgiab.ttf",
+        "Gothic" => "OLDENGL.TTF",
+        "Condensed" => "ARIALNB.TTF",
+        "Wide" | "Spotify Mix" => "arialbd.ttf",
+        "Neon tube" => "seguili.ttf",
+        "Inter" | "System" => "seguisb.ttf",
+        _ => "segoeuib.ttf",
     };
-    let heavy = matches!(
-        family,
-        "Wide" | "Gothic" | "Rounded" | "Spotify Mix" | "Inter"
+    let face = egui::FontFamily::Name(file.into());
+    let face = if p.ctx().fonts(|fonts| fonts.families().contains(&face)) {
+        face
+    } else {
+        egui::FontFamily::Proportional
+    };
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        "Aa",
+        FontId::new(22., face),
+        ink,
     );
-    for dx in if heavy { vec![0., 0.9] } else { vec![0.] } {
-        p.text(
-            r.center() + vec2(dx, 0.),
-            Align2::CENTER_CENTER,
-            "Aa",
-            font.clone(),
-            ink,
-        );
-    }
 }
 
 /// Small drawings of the background styles.
