@@ -2855,6 +2855,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 name = "sirenuse"
 version = "0.1.0"
 dependencies = [
+ "image",
  "serde",
  "serde_json",
  "sirenuse-core",
@@ -2888,7 +2889,9 @@ dependencies = [
  "serde_json",
  "sirenuse-core",
  "sirenuse-island",
+ "sirenuse-lyrics",
  "sirenuse-win",
+ "tokio",
  "windows 0.62.2",
  "windows-numerics",
 ]

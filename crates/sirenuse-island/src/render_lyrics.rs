@@ -97,8 +97,8 @@ impl Renderer {
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            let spacing = (size * 1.35 + 4.) * s.typography.line_spacing;
-            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, spacing, size * 1.05)?;
+            let spacing = size * 1.22 * s.typography.line_spacing.clamp(0.95, 1.5);
+            format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, spacing, size * 0.95)?;
             let utf: Vec<u16> = text.encode_utf16().collect();
             let layout =
                 self.write
@@ -274,7 +274,7 @@ impl Renderer {
         };
         let content_height = main_height
             + subtitle.as_ref().map_or(0., |(_, m)| m.height + 2.)
-            + next.as_ref().map_or(0., |(_, m)| m.height + 6.);
+            + next.as_ref().map_or(0., |(_, m)| m.height + 2.);
         let y = viewport.top + ((height - content_height) * 0.5).max(0.);
         unsafe {
             let rt: ID2D1RenderTarget = self.context.cast()?;
@@ -344,7 +344,7 @@ impl Renderer {
                     if let Some((layout, metrics)) = next {
                         let origin = Vector2 {
                             X: aligned_x(viewport, metrics.layoutWidth, s.typography.text_align),
-                            Y: y + main_height + 6.,
+                            Y: y + main_height + 2.,
                         };
                         let shadow = &self.lyric_brushes[2];
                         shadow.SetColor(&color(0., 0., 0., alpha * 0.24));
@@ -404,7 +404,7 @@ impl Renderer {
             let x = aligned_x(viewport, width, s.typography.text_align) - pan;
             let origin = Vector2 { X: x, Y: y };
             let shadow = &self.lyric_brushes[2];
-            shadow.SetColor(&color(0., 0., 0., alpha * 0.38));
+            shadow.SetColor(&color(0., 0., 0., alpha * 0.22));
             rt.DrawTextLayout(
                 Vector2 { X: origin.X, Y: origin.Y + 1. },
                 &layout,
@@ -452,7 +452,7 @@ impl Renderer {
             }
             let dim = &self.lyric_brushes[1];
 
-            dim.SetColor(&color(hi.r, hi.g, hi.b, alpha * 0.42));
+            dim.SetColor(&color(hi.r, hi.g, hi.b, alpha * 0.54));
             rt.DrawTextLayout(origin, &layout, dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
             let ranges = lyrics::word_ranges(line);
             let completed = if s.typography.text_color == TextColorMode::AlbumGradient {
@@ -488,13 +488,11 @@ impl Renderer {
                 let (start, len) = ranges[i];
                 let p = lyrics::progress(pos, word.time_ms, word.end_ms);
                 let long = word.end_ms.saturating_sub(word.time_ms) > 900;
-                let split = s.typography.glow == 0
-                    && (s.typography.word_animation == WordAnimation::Typewriter
-                        || (s.typography.word_animation == WordAnimation::Wave && long));
+                let split = s.typography.word_animation == WordAnimation::Typewriter
+                    || (s.typography.word_animation == WordAnimation::Wave && long);
                 let segments: Vec<(u32, u32, f32)> = if split {
                     let count = word.text.trim().graphemes(true).count();
-                    let wave = if s.typography.glow == 0
-                        && s.typography.word_animation == WordAnimation::Typewriter
+                    let wave = if s.typography.word_animation == WordAnimation::Typewriter
                     {
                         1.1
                     } else {
@@ -543,33 +541,8 @@ impl Renderer {
                         // Both passes keep the same glyph origins, advances, and weight.
                         rt.PushAxisAlignedClip(&bounds, D2D1_ANTIALIAS_MODE_ALIASED);
                         let result = (|| -> Result<()> {
-                            if s.typography.glow > 0 && segment_p > 0. && segment_p < 1. {
-                                let halo = &self.lyric_brushes[2];
-                                for (radius, opacity) in [(1.4, 0.085), (3.2, 0.038)] {
-                                    halo.SetColor(&color(
-                                        hi.r,
-                                        hi.g,
-                                        hi.b,
-                                        alpha
-                                            * opacity
-                                            * if s.typography.glow == 2 { 1.7 } else { 1. }
-                                            * (0.65
-                                                + 0.35 * (segment_p * std::f32::consts::PI).sin()),
-                                    ));
-                                    for i in 0..8 {
-                                        let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-                                        rt.DrawTextLayout(
-                                            Vector2 {
-                                                X: origin.X + radius * angle.cos(),
-                                                Y: origin.Y + radius * angle.sin(),
-                                            },
-                                            &layout,
-                                            halo,
-                                            D2D1_DRAW_TEXT_OPTIONS_NONE,
-                                        );
-                                    }
-                                }
-                            }
+                            // Keep the highlight inside DirectWrite's original glyph mask.
+                            let light = s.typography.glow.min(2) as f32 * 0.5;
                             let ink = if s.typography.word_animation == WordAnimation::Karaoke {
                                 color(hi.r * 0.7 + 0.3, hi.g * 0.7 + 0.3, hi.b * 0.7 + 0.3, alpha)
                             } else if s.typography.text_color == TextColorMode::AlbumGradient {
@@ -591,7 +564,8 @@ impl Renderer {
                                 WordAnimation::Fill | WordAnimation::Rise | WordAnimation::Karaoke
                             ) && frame.fill < 1.
                             {
-                                let edge = size * frame.edge_em;
+                                let edge = (size * (frame.edge_em * 0.42 + light * 0.36))
+                                    .min(hit.width * 0.75).max(1.);
                                 let boundary = bounds.left + frame.fill * (hit.width + edge);
                                 let solid = color(ink.r, ink.g, ink.b, 1.);
                                 let mut cached = self.sweep_brush.borrow_mut();
@@ -603,6 +577,14 @@ impl Renderer {
                                             D2D1_GRADIENT_STOP {
                                                 position: 0.,
                                                 color: solid,
+                                            },
+                                            D2D1_GRADIENT_STOP {
+                                                position: 0.25,
+                                                color: color(ink.r, ink.g, ink.b, 0.84),
+                                            },
+                                            D2D1_GRADIENT_STOP {
+                                                position: 0.75,
+                                                color: color(ink.r, ink.g, ink.b, 0.16),
                                             },
                                             D2D1_GRADIENT_STOP {
                                                 position: 1.,
@@ -640,7 +622,7 @@ impl Renderer {
                                     ink.r,
                                     ink.g,
                                     ink.b,
-                                    alpha * frame.alpha * frame.fill,
+                                    alpha * frame.alpha * (frame.fill + light * 0.35 * frame.fill * (1. - frame.fill)),
                                 ));
                                 rt.DrawTextLayout(
                                     origin,
@@ -648,8 +630,7 @@ impl Renderer {
                                     bright,
                                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                                 );
-                                if s.typography.glow == 0
-                                    && s.typography.word_animation == WordAnimation::Typewriter
+                                if s.typography.word_animation == WordAnimation::Typewriter
                                     && pos >= word.time_ms
                                     && p < 1.
                                 {

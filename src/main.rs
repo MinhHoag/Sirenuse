@@ -307,7 +307,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let mut preview_start: Option<Instant> = None;
     let mut sample = preview_lyrics(&settings);
     let mut audio = sirenuse_win::audio::Analyzer::new();
-    let mut audio_menu: Option<std::thread::JoinHandle<()>> = None;
+    let mut audio_ctrl = sirenuse_win::audio::AudioController::new();
 
     let mut last_hover = island.hover();
     let mut output = PolicyOutput {
@@ -361,8 +361,33 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         let drawer = sirenuse_island::target(IslandState::ExpandedDrawer, &settings);
         let pill = island.pill_bounds(&settings);
         let expanded = output.state == IslandState::ExpandedDrawer && !positioning;
-        let frame = if expanded { drawer } else { pill };
-        let origin = placement.update(&mut settings, mon, frame, moving, (cursor.x, cursor.y), scale, &mut island);
+        let cover = output.state == IslandState::Cover;
+        let current = island.current_capsule();
+        let frame = if settings.behavior.floating && current.w > 0. && !positioning {
+            current
+        } else if cover {
+            sirenuse_island::target(IslandState::Cover, &settings)
+        } else if expanded { drawer } else { pill };
+        // A fast drag can start and finish between two render frames.
+        if let Some((start, end)) = island.released_drag() {
+            placement.update(&mut settings, mon, frame, Some(start), end, scale, &mut island);
+        }
+        let mut origin = placement.update(&mut settings, mon, frame, moving, (cursor.x, cursor.y), scale, &mut island);
+        if expanded {
+            let (min_left, max_right) = if settings.behavior.floating {
+                (mon.work_area.left, mon.work_area.right)
+            } else {
+                (mon.bounds.left, mon.bounds.right)
+            };
+            origin.0 = sirenuse_island::clamp_drawer_center(
+                origin.0,
+                island.current_capsule(),
+                &settings,
+                scale,
+                min_left,
+                max_right,
+            );
+        }
         island.configure(&settings, (origin.0, origin.1, 0), mon.dpi)?;
         for event in media_rx.try_iter() {
             match event {
@@ -456,14 +481,39 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 }),
                 Action::Offset(delta_ms) => requests.push(IpcRequest::AdjustOffset { delta_ms }),
                 Action::ResetOffset => requests.push(IpcRequest::ResetOffset),
+                Action::ToggleDock => {
+                    let b = &mut settings.behavior;
+                    b.floating = !b.floating;
+                    if b.floating && b.floating_y == 0. && b.floating_x == 0.5 {
+                        b.floating_y = 0.25;
+                    }
+                    if let Err(err) = settings.save(&Settings::default_path()) {
+                        eprintln!("Could not save island position: {err}");
+                    }
+                    revision += 1;
+                    island.dirty = true;
+                }
                 Action::Mode => requests.push(IpcRequest::ToggleMode),
                 Action::Settings => launch("--settings"),
                 Action::Fullscreen => launch("--fullscreen"),
                 Action::MiniPlayer => launch("--mini"),
                 Action::Audio => {
-                    if audio_menu.as_ref().is_none_or(|menu| menu.is_finished()) {
-                        audio_menu = Some(std::thread::spawn(sirenuse_win::audio::show_menu));
+                    if island.audio_open() {
+                        audio_ctrl.refresh();
+                        island.set_audio_state(audio_ctrl.state().clone());
                     }
+                }
+                Action::SetVolume(level) => {
+                    audio_ctrl.set_volume(level);
+                    island.set_audio_state(audio_ctrl.state().clone());
+                }
+                Action::ToggleMute => {
+                    audio_ctrl.toggle_mute();
+                    island.set_audio_state(audio_ctrl.state().clone());
+                }
+                Action::SelectAudioOutput(index) => {
+                    audio_ctrl.select_output(index);
+                    island.set_audio_state(audio_ctrl.state().clone());
                 }
                 Action::RefetchLyrics => requests.push(IpcRequest::RefetchLyrics),
             }
@@ -693,8 +743,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                     IpcResponse::State {
                         status,
                         settings: settings.clone(),
-                        installed_fonts: sirenuse_win::fonts::system_font_families()
-                            .unwrap_or_default(),
+                        installed_fonts: Vec::new(),
                         monitors: monitors
                             .iter()
                             .map(|m| MonitorInfo {
@@ -744,11 +793,11 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 locks: OverlayLocks {
                     dragging: positioning,
                     scrubbing: island.scrubbing(),
-                    menu_open: audio_menu.as_ref().is_some_and(|menu| !menu.is_finished()),
+                    menu_open: false,
                 },
                 monitor_top: Some(mon.bounds.top),
                 pill: screen(pill),
-                drawer: screen(drawer),
+                drawer: screen(island.drawer_hover_bounds(&settings)),
                 track_changed: changed,
                 toggle,
             },
@@ -764,7 +813,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             output.click_through = true;
         }
         if positioning && output.state != IslandState::Hidden && fullscreen == FullscreenKind::None {
-            output.state = IslandState::LyricsPill;
+            output.state = if cover && settings.behavior.floating { IslandState::Cover } else { IslandState::LyricsPill };
             output.click_through = false;
             output.target_opacity = 1.;
         }
@@ -810,7 +859,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
         }
         let visible = matches!(
             output.state,
-            IslandState::LyricsPill | IslandState::SongPeek | IslandState::ExpandedDrawer
+            IslandState::Cover | IslandState::LyricsPill | IslandState::SongPeek | IslandState::ExpandedDrawer
         );
         let bands = audio.update(
             visible
@@ -819,6 +868,9 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             settings.system.wasapi_sensitivity,
         );
         island.set_indicators(bands, None, false);
+        if island.audio_open() && audio_ctrl.poll() {
+            island.set_audio_state(audio_ctrl.state().clone());
+        }
         let animating = island.update(output, &settings, dt);
         let hover = island.hover();
         island.dirty |= hover != last_hover;

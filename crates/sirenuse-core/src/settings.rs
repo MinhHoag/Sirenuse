@@ -17,8 +17,50 @@ pub struct Settings {
     pub behavior: BehaviorSettings,
     pub appearance: AppearanceSettings,
     pub typography: TypographySettings,
+    pub mini: MiniPlayerSettings,
     pub lyrics: LyricsSettings,
     pub system: SystemSettings,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniArtworkStyle {
+    #[default]
+    Poster,
+    Framed,
+    Vinyl,
+}
+
+impl MiniArtworkStyle {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Poster => 0,
+            Self::Framed => 1,
+            Self::Vinyl => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MiniPlayerSettings {
+    pub always_on_top: bool,
+    pub show_lyrics: bool,
+    pub artwork_style: MiniArtworkStyle,
+    pub show_surrounding_lines: bool,
+    pub show_progress_bar: bool,
+}
+
+impl Default for MiniPlayerSettings {
+    fn default() -> Self {
+        Self {
+            always_on_top: true,
+            show_lyrics: false,
+            artwork_style: MiniArtworkStyle::Poster,
+            show_surrounding_lines: true,
+            show_progress_bar: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +538,11 @@ mod tests {
         assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
         assert_eq!(s.appearance.backdrop, BackdropMode::LiquidColorWave);
         assert_eq!(s.typography.word_animation, WordAnimation::Fill);
+        assert!(s.mini.always_on_top);
+        assert!(!s.mini.show_lyrics);
+        assert_eq!(s.mini.artwork_style, MiniArtworkStyle::Poster);
+        assert!(s.mini.show_surrounding_lines);
+        assert!(s.mini.show_progress_bar);
         let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, KNOWN_PROVIDERS);
         let mut v = s.clone();
@@ -511,6 +558,11 @@ mod tests {
         s.appearance.accent = AccentMode::Custom([10, 20, 30]);
         s.typography.word_animation = WordAnimation::Typewriter;
         s.typography.second_line = SecondLineMode::Romanization;
+        s.mini.always_on_top = false;
+        s.mini.show_lyrics = true;
+        s.mini.artwork_style = MiniArtworkStyle::Vinyl;
+        s.mini.show_surrounding_lines = false;
+        s.mini.show_progress_bar = false;
         s.lyrics.providers[0].enabled = false;
         s.system.preferred_players = vec!["Spotify".into()];
         s.save(&path).unwrap();

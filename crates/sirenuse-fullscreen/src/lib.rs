@@ -97,6 +97,7 @@ pub(crate) enum ControlHit {
     PlayPause,
     Next,
     Audio,
+    Equalizer,
     Refetch,
     Settings,
     Exit,
@@ -137,7 +138,7 @@ pub(crate) struct ControlMetrics {
 }
 
 pub(crate) fn control_metrics(w: f32, h: f32) -> ControlMetrics {
-    let u = (w / 1920.).min(h / 1080.).max(0.5);
+    let u = (w / 1920.).min(h / 1080.).max(0.44);
     let seek_left = w * 0.28;
     let seek_right = w * 0.72;
     let seek_y = h * 0.892;
@@ -189,6 +190,7 @@ pub(crate) fn hit_test(
     if (y - m.row_y).abs() <= 22. * u {
         for (cx, hit) in [
             (56. * u, ControlHit::Translate),
+            (m.audio_x - 156. * u, ControlHit::Equalizer),
             (m.audio_x - 104. * u, ControlHit::Island),
             (m.audio_x - 52. * u, ControlHit::Stage),
         ] {
@@ -271,11 +273,19 @@ pub(crate) fn should_exit_on_disconnect(
 }
 
 // Decoding and IPC never block Esc or repaint. Send large assets once per revision.
-fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>) {
+fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>, mini: bool) {
+    let mut cover_track = None;
+    let mut pending: Option<mpsc::Receiver<Vec<u8>>> = None;
+    let mut upgraded = None;
     let mut revision = 0;
     let mut seen_daemon = false;
     let mut consecutive_failures = 0u32;
     loop {
+        if let Some(bytes) = pending.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            upgraded = Some(bytes);
+            pending = None;
+            revision = 0;
+        }
         let result = send_request(IpcRequest::Stage { revision });
         let sample = if let Ok(IpcResponse::Stage {
             status,
@@ -304,7 +314,36 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>) {
                     }
                     prepared
                 });
-                let art_surfaces = build_art(art.as_deref(), &settings);
+                let track = status.track.as_ref().filter(|t| !mini && !t.album.is_empty()
+                    && sirenuse_lyrics::providers::is_spotify(t)
+                    && settings.lyrics.providers.iter().any(|p| p.id == "amll" && p.enabled));
+                let key = track.filter(|_| art.is_some()).map(|t| (t.key(), t.album.clone()));
+                if key != cover_track {
+                    cover_track = key;
+                    upgraded = None;
+                    pending = None;
+                    if let (Some(t), Some(bytes)) = (track, art.as_deref()) {
+                        if image_side(bytes).is_some_and(|side| side < 1200) {
+                            let t = t.clone();
+                            let (send, recv) = mpsc::channel();
+                            pending = Some(recv);
+                            std::thread::spawn(move || {
+                                let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+                                let Ok(provider) = sirenuse_lyrics::providers::Providers::new(&sirenuse_core::store::data_dir()) else { return };
+                                if let Some(bytes) = runtime.block_on(provider.album_cover(&t)) {
+                                    let _ = send.send(bytes);
+                                }
+                            });
+                        }
+                    }
+                }
+                let better = upgraded.as_deref().filter(|b| image_side(b) > art.as_deref().and_then(image_side));
+                let poster = paint::StageLayout::from_u8(settings.appearance.stage_layout) == paint::StageLayout::Poster;
+                let make = |bytes| build_surfaces(bytes, &settings, mini || !poster, mini || poster);
+                let mut art_surfaces = make(better.or(art.as_deref()));
+                if better.is_some() && art_surfaces.cover_sharp.is_none() && art_surfaces.cover_poster.is_none() {
+                    art_surfaces = make(art.as_deref());
+                }
                 Content {
                     lyrics: prepared_lyrics,
                     art: art_surfaces,
@@ -355,6 +394,12 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+fn image_side(bytes: &[u8]) -> Option<u32> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    Some(w.min(h))
 }
 
 fn decode_image_bytes(bytes: &[u8]) -> Option<DynamicImage> {
@@ -472,6 +517,12 @@ fn make_cover_poster(img: &DynamicImage) -> RgbaImage {
     } else {
         img.to_rgba8()
     };
+    // Resample small local thumbnails once before feathering, never per frame.
+    if w == h && w < 1000 {
+        let side = (w * 3).min(1200);
+        cover = image::imageops::resize(&cover, side, side, FilterType::Lanczos3);
+        cover = image::imageops::unsharpen(&cover, 1.2, 4);
+    }
     let (cw, ch) = cover.dimensions();
     let wf = cw.max(1) as f32;
     let hf = ch.max(1) as f32;
@@ -493,7 +544,12 @@ fn make_cover_poster(img: &DynamicImage) -> RgbaImage {
     cover
 }
 
-pub(crate) fn build_art(art_bytes: Option<&[u8]>, settings: &Settings) -> ArtSurfaces {
+#[cfg(test)]
+fn build_art(art_bytes: Option<&[u8]>, settings: &Settings) -> ArtSurfaces {
+    build_surfaces(art_bytes, settings, true, true)
+}
+
+fn build_surfaces(art_bytes: Option<&[u8]>, settings: &Settings, sharp: bool, poster: bool) -> ArtSurfaces {
     let album = art_bytes.and_then(decode_image_bytes);
     let custom = settings
         .appearance
@@ -513,8 +569,8 @@ pub(crate) fn build_art(art_bytes: Option<&[u8]>, settings: &Settings) -> ArtSur
 
     let (cover_sharp, cover_poster, accent) = if let Some(ref img) = album {
         (
-            Some(make_cover_sharp(img)),
-            Some(make_cover_poster(img)),
+            sharp.then(|| make_cover_sharp(img)),
+            poster.then(|| make_cover_poster(img)),
             extract_accent(img),
         )
     } else {
@@ -575,6 +631,27 @@ impl Default for Mini {
     }
 }
 impl Mini {
+    fn apply_settings(
+        &mut self,
+        prev: Option<&sirenuse_core::settings::MiniPlayerSettings>,
+        next: &sirenuse_core::settings::MiniPlayerSettings,
+    ) -> (bool, bool) {
+        let mut pin_changed = false;
+        let mut lyrics_changed = false;
+        if prev.is_none_or(|p| p.always_on_top != next.always_on_top) {
+            self.pinned = next.always_on_top;
+            pin_changed = true;
+        }
+        if prev.is_none_or(|p| p.show_lyrics != next.show_lyrics) {
+            self.lyrics = next.show_lyrics;
+            self.fallback = false;
+            lyrics_changed = true;
+        }
+        if prev.is_none_or(|p| p.artwork_style != next.artwork_style) {
+            self.art = next.artwork_style.as_u8();
+        }
+        (pin_changed, lyrics_changed)
+    }
     fn cycle(&mut self) {
         self.lyrics = self.fallback || !self.lyrics;
         self.fallback = false;
@@ -589,17 +666,15 @@ impl Mini {
     fn wide(w: f32, h: f32) -> bool {
         w >= 500. && w >= h * 1.38
     }
+    const RAIL: [ControlHit; 5] = [
+        ControlHit::Exit, ControlHit::Words, ControlHit::Artwork, ControlHit::Stage, ControlHit::Island,
+    ];
     fn hit(x: f32, y: f32, w: f32, h: f32) -> Option<ControlHit> {
-        if y < 38. {
-            return match x {
-                x if x < 40. => Some(ControlHit::Pin),
-                x if x > w - 38. => Some(ControlHit::Exit),
-                x if x > w - 76. => Some(ControlHit::Words),
-                x if x > w - 114. => Some(ControlHit::Artwork),
-                x if x > w - 152. => Some(ControlHit::Stage),
-                x if x > w - 190. => Some(ControlHit::Island),
-                _ => None,
-            };
+        if x < 40. && y < 38. {
+            return Some(ControlHit::Pin);
+        }
+        if x >= w - 38. && (0.0..38. * Self::RAIL.len() as f32).contains(&y) {
+            return Self::RAIL.get((y / 38.) as usize).copied();
         }
         if (y - (h - 70.)).abs() <= 12. {
             return Some(ControlHit::SeekActive);
@@ -826,12 +901,14 @@ fn open(mini: bool, explicit_switch: bool) -> Result<(), Box<dyn std::error::Err
 fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
     let (tx, rx) = mpsc::sync_channel(1);
     let (send, commands) = mpsc::channel();
-    std::thread::spawn(move || poll(tx, commands));
+    std::thread::spawn(move || poll(tx, commands, mini));
     let mut canvas = Canvas::new(hwnd)?;
     let mut sample: Option<Sample> = None;
     let mut content: Option<Content> = None;
     let mut drag: Option<DragMode> = None;
     let mut hover: Option<ControlHit> = None;
+    let mut equalizer = false;
+    let mut analyzer = sirenuse_win::audio::Analyzer::new();
     let mut audio_menu: Option<std::thread::JoinHandle<()>> = None;
     let mut dirty = true;
     let started = Instant::now();
@@ -846,6 +923,7 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
     let mut fullscreen = !mini;
     let mut restore = None;
     let mut player = Mini::default();
+    let mut last_mini_settings: Option<sirenuse_core::settings::MiniPlayerSettings> = None;
     let mut waiting = started;
     let mut rounded_size = (0, 0);
     let mut anim_phase: f32 = 0.0;
@@ -1039,6 +1117,10 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 last_activity = Instant::now();
                                 command = Some(PollCommand::Media(MediaCommand::Next));
                             }
+                            Some(ControlHit::Equalizer) => {
+                                equalizer = !equalizer;
+                                last_activity = Instant::now();
+                            }
                             Some(ControlHit::Audio) => {
                                 last_activity = Instant::now();
                                 if audio_menu.as_ref().is_none_or(|h| h.is_finished()) {
@@ -1097,6 +1179,31 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         match rx.try_recv() {
             Ok(mut next) => {
                 if let Some(change) = next.content.take() {
+                    if mini {
+                        let (pin_changed, lyrics_changed) = player
+                            .apply_settings(last_mini_settings.as_ref(), &change.settings.mini);
+                        last_mini_settings = Some(change.settings.mini.clone());
+                        if pin_changed {
+                            unsafe {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    Some(if player.pinned {
+                                        HWND_TOPMOST
+                                    } else {
+                                        HWND_NOTOPMOST
+                                    }),
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                        }
+                        if lyrics_changed {
+                            waiting = Instant::now();
+                        }
+                    }
                     canvas.upload(&change)?;
                     content = Some(change);
                     dirty = true;
@@ -1212,7 +1319,10 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         }
         let continuous = playing || transitioning;
         if dirty || (continuous && now >= frame) {
+            let levels = analyzer.update(equalizer && playing && !reduce,
+                content.as_ref().map_or(1., |c| c.settings.system.wasapi_sensitivity));
             let view = paint::ViewState {
+                equalizer: equalizer.then_some(levels),
                 drag: drag.map(DragMode::pos),
                 controls_alpha,
                 hover,
@@ -1266,6 +1376,32 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mini_applies_settings_changes_without_overwriting_unrelated_state() {
+        use sirenuse_core::settings::{MiniArtworkStyle, MiniPlayerSettings};
+        let mut mini = Mini::default();
+        let initial = MiniPlayerSettings {
+            always_on_top: false,
+            show_lyrics: true,
+            artwork_style: MiniArtworkStyle::Vinyl,
+            show_surrounding_lines: true,
+            show_progress_bar: true,
+        };
+        assert_eq!(mini.apply_settings(None, &initial), (true, true));
+        assert!(!mini.pinned);
+        assert!(mini.lyrics);
+        assert_eq!(mini.art, 2);
+
+        // Local toggle should persist if subsequent settings patch did not change show_lyrics.
+        mini.cycle();
+        assert!(!mini.lyrics);
+        let mut updated = initial.clone();
+        updated.artwork_style = MiniArtworkStyle::Framed;
+        assert_eq!(mini.apply_settings(Some(&initial), &updated), (false, false));
+        assert!(!mini.lyrics);
+        assert_eq!(mini.art, 1);
+    }
+
     fn png_bytes(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(Vec::new());
         RgbaImage::from_pixel(w, h, image::Rgba(rgba))
@@ -1283,8 +1419,10 @@ mod tests {
         assert!(mini.fallback && mini.lyrics);
         mini.update_wait(true, false, Duration::ZERO);
         assert!(!mini.fallback && mini.lyrics);
-        assert_eq!(Mini::hit(217., 20., 350., 350.), Some(ControlHit::Stage));
-        assert_eq!(Mini::hit(179., 20., 350., 350.), Some(ControlHit::Island));
+        for (row, hit) in Mini::RAIL.into_iter().enumerate() {
+            assert_eq!(Mini::hit(331., 19. + row as f32 * 38., 350., 350.), Some(hit));
+        }
+        assert_eq!(Mini::hit(217., 20., 350., 350.), None);
         assert!(!Mini::wide(350., 350.));
         assert!(Mini::wide(620., 340.));
         assert_eq!(Mini::hit(18., 15., 350., 350.), Some(ControlHit::Pin));
@@ -1348,6 +1486,14 @@ mod tests {
         assert!(poster.get_pixel(poster.width() - 1, 0)[3] < 2);
         // Wash has bottom vignette.
         assert!(wash.get_pixel(0, 0)[2] > wash.get_pixel(0, wash.height() - 1)[2]);
+    }
+
+    #[test]
+    fn small_poster_resamples_without_allocating_a_second_full_cover() {
+        let bytes = png_bytes(320, 320, [40, 80, 120, 255]);
+        let art = build_surfaces(Some(&bytes), &Settings::default(), false, true);
+        assert!(art.cover_sharp.is_none());
+        assert_eq!(art.cover_poster.unwrap().dimensions(), (960, 960));
     }
 
     #[test]

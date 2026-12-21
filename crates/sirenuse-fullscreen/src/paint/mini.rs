@@ -64,11 +64,12 @@ impl Canvas {
         }
         if wide || show_lyrics {
             let left = if wide { art_width + 8. } else { 18. };
-            let width = w - left - 18.;
+            let width = w - left - 44.;
             if let Some((sample, lyrics)) = s.zip(
                 c.and_then(|v| v.lyrics.as_ref())
                     .filter(|l| !l.lines.is_empty()),
             ) {
+                let nearby = if settings.mini.show_surrounding_lines { 3 } else { 0 };
                 let b = LyricsBox {
                     x: left,
                     width,
@@ -76,8 +77,8 @@ impl Canvas {
                     bottom_limit: h - 72.,
                     anchor_y: (h - 40.) * 0.5 - 23.,
                     base_size: settings.typography.mini_font_size as f32,
-                    max_prev: 3,
-                    max_next: 3,
+                    max_prev: nearby,
+                    max_next: nearby,
                 };
                 self.context(
                     lyrics,
@@ -92,18 +93,7 @@ impl Canvas {
             }
         }
         let track = s.and_then(|s| s.status.track.as_ref());
-        for i in 0..32 {
-            let f = i as f32 / 32.;
-            fill(
-                rect(
-                    0.,
-                    h - 104. + i as f32 * 3.25,
-                    w,
-                    h - 104. + (i + 1) as f32 * 3.25,
-                ),
-                rgba(0., 0., 0., 0.66 * f),
-            );
-        }
+        self.amb_vgrad(0., w, h - 104., h, [0.; 3], 0., 0.66);
         self.text_aligned(
             track.map_or("Sirenuse", |t| &t.title),
             pt(15., h - 56.),
@@ -185,20 +175,21 @@ impl Canvas {
         }
         // Keep view switches discoverable even while transport is hidden.
         let a = 0.65 + 0.35 * alpha;
-        for (x, key, glyph, on) in [
-            (20., ControlHit::Pin, "", mini.pinned),
-            (w - 171., ControlHit::Island, "", false),
-            (w - 133., ControlHit::Stage, "", false),
-            (w - 95., ControlHit::Artwork, "◉", !show_lyrics),
-            (w - 57., ControlHit::Words, "≡", show_lyrics),
-            (w - 19., ControlHit::Exit, "×", false),
-        ] {
+        for (x, y, key) in std::iter::once((20., 19., ControlHit::Pin)).chain(
+            Mini::RAIL.into_iter().enumerate().map(|(row, key)| (w - 19., 19. + row as f32 * 38., key))
+        ) {
+            let on = match key {
+                ControlHit::Pin => mini.pinned,
+                ControlHit::Words => show_lyrics,
+                ControlHit::Artwork => !show_lyrics,
+                _ => false,
+            };
             if view.hover == Some(key) || on {
                 unsafe {
                     self.brush.SetColor(&white(if on { 0.24 } else { 0.13 }));
                     self.rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: rect(x - 16., 7., x + 16., 33.),
+                            rect: rect(x - 15., y - 15., x + 15., y + 15.),
                             radiusX: 6.,
                             radiusY: 6.,
                         },
@@ -206,13 +197,13 @@ impl Canvas {
                     );
                 }
             }
-            if glyph.is_empty() {
+            {
                 unsafe {
                     self.brush.SetColor(&white(a));
                     let stroke = |x1: f32, y1: f32, x2: f32, y2: f32| {
                         self.rt.DrawLine(
-                            pt(x + x1, 20. + y1),
-                            pt(x + x2, 20. + y2),
+                            pt(x + x1, y + y1),
+                            pt(x + x2, y + y2),
                             &self.brush,
                             1.65,
                             None,
@@ -235,9 +226,20 @@ impl Canvas {
                                 stroke(-8., -8., 8., 8.);
                             }
                         }
+                        ControlHit::Exit => {
+                            stroke(-6., -6., 6., 6.);
+                            stroke(6., -6., -6., 6.);
+                        }
+                        ControlHit::Words => {
+                            for dy in [-5., 0., 5.] { stroke(-7., dy, if dy == 5. { 3. } else { 7. }, dy); }
+                        }
+                        ControlHit::Artwork => {
+                            self.rt.DrawEllipse(&D2D1_ELLIPSE { point: pt(x,y), radiusX: 8., radiusY: 8. }, &self.brush, 1.6, None);
+                            self.rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x,y), radiusX: 3., radiusY: 3. }, &self.brush);
+                        }
                         ControlHit::Island => self.rt.DrawRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: rect(x - 9., 16., x + 9., 24.),
+                                rect: rect(x - 9., y - 4., x + 9., y + 4.),
                                 radiusX: 4.,
                                 radiusY: 4.,
                             },
@@ -255,28 +257,25 @@ impl Canvas {
                         }
                     }
                 }
-            } else {
-                label(glyph, x - 18., 6., 36., 20., a)?;
             }
         }
-        if let Some((text, x)) = match view.hover {
-            Some(ControlHit::Pin) => Some((if mini.pinned { "Unpin" } else { "Pin on top" }, 22.)),
-            Some(ControlHit::Island) => Some(("Dynamic Island", w - 171.)),
-            Some(ControlHit::Stage) => Some(("Fullscreen", w - 133.)),
-            Some(ControlHit::Words) => Some((
-                if show_lyrics {
-                    "Hide lyrics"
-                } else {
-                    "Show lyrics"
-                },
-                w - 57.,
-            )),
-            Some(ControlHit::Artwork) => Some(("Change artwork", w - 95.)),
-            _ => None,
-        } {
-            self.hint(text, x, 39.)?;
+        if let Some(key) = view.hover {
+            let hint = match key {
+                ControlHit::Pin => if mini.pinned { "Unpin" } else { "Pin on top" },
+                ControlHit::Island => "Dynamic Island",
+                ControlHit::Stage => "Fullscreen",
+                ControlHit::Words => if show_lyrics { "Hide lyrics" } else { "Show lyrics" },
+                ControlHit::Artwork => "Change artwork",
+                ControlHit::Exit => "Close",
+                _ => "",
+            };
+            if let Some(row) = Mini::RAIL.iter().position(|&k| k == key) {
+                self.hint(hint, w - 56. - hint.len() as f32 * 3.75, 6. + row as f32 * 38.)?;
+            } else if key == ControlHit::Pin {
+                self.hint(hint, 90., 6.)?;
+            }
         }
-        if alpha < 1. {
+        if alpha < 1. && settings.mini.show_progress_bar {
             fill(rect(0., h - 2., w * f, h), white(0.85 * (1. - alpha)));
         }
         Ok(())

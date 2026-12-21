@@ -29,6 +29,11 @@ fn snap(pixel: i32, span: i32, margin: i32) -> f32 {
     }
 }
 
+fn drag_position(x: i32, y: i32, dx: i32, dy: i32, margin: i32) -> (f32, f32) {
+    let y = snap(y, dy, margin);
+    if y == 0. { (0.5, 0.) } else { (snap(x, dx, margin), y) }
+}
+
 impl Placement {
     // Position the visible capsule, not its larger transparent composition window.
     // Store fractions of the usable travel so a wrapped line stays on screen.
@@ -60,10 +65,7 @@ impl Placement {
                 docked,
             });
             let margin = (14. * scale).round() as i32;
-            position = (
-                snap(cursor.0 + drag.start.0, dx, margin),
-                snap(cursor.1 + drag.start.1, dy, margin),
-            );
+            position = drag_position(cursor.0 + drag.start.0, cursor.1 + drag.start.1, dx, dy, margin);
             docked = position == (0.5, 0.);
             drag.position = position;
             drag.docked = docked;
@@ -93,6 +95,9 @@ impl Placement {
 
 #[test]
 fn snap_preserves_free_positions_and_handles_small_displays() {
+    assert_eq!(drag_position(32, 10, 1500, 900, 14), (0.5, 0.));
+    assert_eq!(drag_position(1490, -5, 1500, 900, 14), (0.5, 0.));
+    assert_eq!(drag_position(32, 90, 1500, 900, 14), (32. / 1500., 0.1));
     assert_eq!(snap(-90, 500, 14), 0.);
     assert_eq!(snap(245, 500, 14), 0.5);
     assert_eq!(snap(490, 500, 14), 1.);

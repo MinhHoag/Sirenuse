@@ -99,16 +99,15 @@ fn test_app() -> SettingsApp {
         saved: settings.clone(),
         settings,
         status: None,
-        fonts: Vec::new(),
+        fallback_fonts: [false; 3],
         monitors: Vec::new(),
         pending: Pending::default(),
         offline_patch: serde_json::json!({}),
         online: false,
         note: String::new(),
-        tab: 0,
+        tab: PAGE_ISLAND,
         search: String::new(),
         players: String::new(),
-        font_filter: String::new(),
         system_dark: true,
         applied_dark: None,
         next_poll: now,
@@ -155,15 +154,16 @@ fn sidebar_and_settings_fit_both_themes() {
         };
         app.apply_theme(&ctx);
         for (tab, title) in [
-            "Styles",
+            "Island",
+            "Mini player",
             "Full screen",
+            "Styles",
             "Text",
             "Effects",
             "Lyrics",
             "Lyric sources",
-            "Island",
-            "Advanced",
             "General",
+            "Advanced",
         ]
         .iter()
         .enumerate()
@@ -186,9 +186,31 @@ fn sidebar_and_settings_fit_both_themes() {
                         if let egui::Shape::Text(text) = clipped.shape {
                             let label = text.galley.text();
                             found |= label == *title && text.pos.x > 80.;
-                            // A moving mask intentionally reveals each word of the sample.
-                            if clipped.clip_rect.height() <= 92.
-                                && matches!(label, "Let" | "the" | "music" | "play")
+                            // A moving mask intentionally reveals each word of the live samples.
+                            if clipped.clip_rect.height() <= 132.
+                                && matches!(
+                                    label,
+                                    "Let"
+                                        | "the"
+                                        | "music"
+                                        | "play"
+                                        | "Hold"
+                                        | "silence"
+                                        | "in"
+                                        | "dark"
+                                        | "carry"
+                                        | "on"
+                                        | "Every"
+                                        | "chorus"
+                                        | "finds"
+                                        | "a"
+                                        | "spark"
+                                        | "Until"
+                                        | "morning"
+                                        | "light"
+                                        | "is"
+                                        | "drawn"
+                                )
                             {
                                 continue;
                             }
@@ -205,7 +227,7 @@ fn sidebar_and_settings_fit_both_themes() {
         }
     }
 
-    app.tab = 7;
+    app.tab = PAGE_ADVANCED;
     let mut visible = false;
     for _ in 0..12 {
         let out = ctx.run(
@@ -265,9 +287,10 @@ fn shape_and_language_patch_preserves_other_settings() {
 #[test]
 fn search_finds_settings_across_pages() {
     assert!(pages::search_hits("  ").is_empty());
-    assert!(pages::search_hits("refresh").contains(&(4, "Refresh lyrics")));
-    assert!(pages::search_hits("missing").contains(&(4, "When lyrics are missing")));
-    assert!(pages::search_hits("singer").iter().any(|h| h.0 == 1));
+    assert!(pages::search_hits("refresh").contains(&(PAGE_LYRICS, "Refresh lyrics")));
+    assert!(pages::search_hits("missing").contains(&(PAGE_LYRICS, "When lyrics are missing")));
+    assert!(pages::search_hits("singer").iter().any(|h| h.0 == PAGE_FULLSCREEN));
+    assert!(pages::search_hits("mini").iter().any(|h| h.0 == PAGE_MINI));
     assert!(pages::search_hits("zzzz").is_empty());
 }
 
@@ -278,7 +301,8 @@ fn page_reset_only_touches_its_own_page() {
     s.typography.line_motion = 3;
     s.music_when_missing = true;
     s.appearance.opacity = 0.3;
-    pages::reset_page(&mut s, 3);
+    s.mini.artwork_style = MiniArtworkStyle::Vinyl;
+    pages::reset_page(&mut s, PAGE_EFFECTS);
     assert_eq!(
         s.typography.line_motion,
         Settings::default().typography.line_motion
@@ -286,15 +310,18 @@ fn page_reset_only_touches_its_own_page() {
     assert_eq!(s.typography.font_size, 40.);
     assert!(s.music_when_missing);
     assert_eq!(s.appearance.opacity, 0.3);
-    pages::reset_page(&mut s, 4);
+    assert_eq!(s.mini.artwork_style, MiniArtworkStyle::Vinyl);
+    pages::reset_page(&mut s, PAGE_LYRICS);
     assert!(!s.music_when_missing);
+    pages::reset_page(&mut s, PAGE_MINI);
+    assert_eq!(s.mini, MiniPlayerSettings::default());
 }
 
 #[test]
 fn mic_and_camera_switches_are_hidden() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.tab = 8;
+    app.tab = PAGE_GENERAL;
     let out = ctx.run(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -317,12 +344,71 @@ fn mic_and_camera_switches_are_hidden() {
 }
 
 #[test]
+fn text_page_removes_dead_font_dropdown() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tab = PAGE_TEXT;
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(680., 1800.),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.show_panels(ctx),
+    );
+    for clipped in out.shapes {
+        if let egui::Shape::Text(text) = clipped.shape {
+            let label = text.galley.text();
+            assert!(
+                !label.contains("Other fonts")
+                    && !label.contains("Type to filter")
+                    && !label.starts_with("Using "),
+                "dead font dropdown text still present: {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn effects_page_uses_multiline_motion_preview_not_island_sample() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tab = PAGE_EFFECTS;
+    let out = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(680., 1800.),
+            )),
+            ..Default::default()
+        },
+        |ctx| app.show_panels(ctx),
+    );
+    let mut labels = Vec::new();
+    for clipped in out.shapes {
+        if let egui::Shape::Text(text) = clipped.shape {
+            labels.push(text.galley.text().to_owned());
+        }
+    }
+    assert!(
+        labels.iter().any(|l| l.contains("Slide") && l.contains("Fill")),
+        "missing motion preview caption"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("Preview on island")),
+        "effects page should not show island preview button"
+    );
+}
+
+#[test]
 fn island_reset_keeps_advanced_timing_and_shortcuts() {
     let mut s = Settings::default();
     s.behavior.dwell_open_ms = 1219;
     s.behavior.hotkeys.toggle_controls = "Alt+J".into();
     s.behavior.song_peek_sec = 26;
-    pages::reset_page(&mut s, 6);
+    pages::reset_page(&mut s, PAGE_ISLAND);
     assert_eq!(s.behavior.dwell_open_ms, 1219);
     assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+J");
     assert_eq!(

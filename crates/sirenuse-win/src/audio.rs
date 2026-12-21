@@ -1330,6 +1330,142 @@ unsafe extern "system" fn popout_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
 }
 
+/// Public snapshot of a single active render endpoint for inline island audio controls.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioOutput {
+    pub id: String,
+    pub name: String,
+}
+
+/// Public snapshot of current default volume, mute state, and selectable render devices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioState {
+    pub volume_available: bool,
+    pub level: f32,
+    pub muted: bool,
+    pub outputs: Vec<AudioOutput>,
+    pub selected_id: Option<String>,
+}
+
+/// Stateful UI-thread controller for inline native volume, mute, and output device switching.
+#[derive(Default)]
+pub struct AudioController {
+    volume: Option<IAudioEndpointVolume>,
+    policy: Option<Policy>,
+    state: AudioState,
+    last_refresh: Option<Instant>,
+}
+
+impl AudioController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn state(&self) -> &AudioState {
+        &self.state
+    }
+
+    pub fn refresh(&mut self) -> bool {
+        let (volume, level, muted, policy, outputs, selected_id) = load_audio_snapshot();
+        self.volume = volume;
+        self.policy = policy;
+        self.last_refresh = Some(Instant::now());
+        let next = AudioState {
+            volume_available: self.volume.is_some(),
+            level,
+            muted,
+            outputs: outputs
+                .into_iter()
+                .map(|o| AudioOutput {
+                    id: o.id,
+                    name: o.name,
+                })
+                .collect(),
+            selected_id,
+        };
+        let changed = next != self.state;
+        self.state = next;
+        changed
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let now = Instant::now();
+        if self
+            .last_refresh
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500))
+        {
+            return false;
+        }
+        self.refresh()
+    }
+
+    pub fn set_volume(&mut self, level: f32) -> bool {
+        let level = level.clamp(0.0, 1.0);
+        if self.volume.is_none() {
+            self.refresh();
+        }
+        let Some(v) = &self.volume else {
+            return false;
+        };
+        unsafe {
+            if v.SetMasterVolumeLevelScalar(level, null()).is_ok() {
+                let mut changed = (self.state.level - level).abs() > 0.0005;
+                self.state.level = level;
+                if self.state.muted && level > 0.005 && v.SetMute(false, null()).is_ok() {
+                    self.state.muted = false;
+                    changed = true;
+                }
+                return changed;
+            }
+        }
+        false
+    }
+
+    pub fn toggle_mute(&mut self) -> bool {
+        if self.volume.is_none() {
+            self.refresh();
+        }
+        let Some(v) = &self.volume else {
+            return false;
+        };
+        let next = !self.state.muted;
+        unsafe {
+            if v.SetMute(next, null()).is_ok() {
+                self.state.muted = next;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn select_output(&mut self, index: usize) -> bool {
+        let Some(id) = self.state.outputs.get(index).map(|o| o.id.clone()) else {
+            return false;
+        };
+        let Some(policy) = &self.policy else {
+            return false;
+        };
+        let wide_id = crate::wide(&id);
+        let mut ok = true;
+        unsafe {
+            // Preserve the user's separate communications endpoint.
+            for role in [eMultimedia, eConsole] {
+                if (policy.vtable().set_default)(policy.as_raw(), PCWSTR(wide_id.as_ptr()), role)
+                    .is_err()
+                {
+                    ok = false;
+                }
+            }
+        }
+        if ok {
+            self.refresh();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Synchronous dark audio popout. Only explicit user interaction changes system audio.
 pub fn show_menu() {
     let _ = show_popout();

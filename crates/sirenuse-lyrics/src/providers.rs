@@ -257,6 +257,28 @@ impl Providers {
         .await
     }
 
+    /// Only use the exact album edition. A best-effort song match can have a different cover.
+    pub async fn album_cover(&self, track: &Track) -> Option<Vec<u8>> {
+        let search = self.itunes_search(track, "us").await.ok()??;
+        let song = pick_itunes_song(list(&search["results"]), track)?;
+        if !album_matches(&track.album, s(&song["collectionName"])) {
+            return None;
+        }
+        let url = s(&song["artworkUrl100"]);
+        let (base, _) = url.rsplit_once('/')?;
+        if !base.starts_with("https://") || !base.split('/').nth(2)?.ends_with(".mzstatic.com") {
+            return None;
+        }
+        let mut response = self.client.get(format!("{base}/1600x1600bb.jpg"))
+            .send().await.ok()?.error_for_status().ok()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if bytes.len() + chunk.len() > 6 * 1024 * 1024 { return None; }
+            bytes.extend_from_slice(&chunk);
+        }
+        Some(bytes)
+    }
+
     async fn apple_id(&self, track: &Track) -> Result<Option<u64>, ProviderError> {
         let key = apple_id_key(track);
         if let Some(id) = lock(&self.apple_ids).get(&key).copied() {

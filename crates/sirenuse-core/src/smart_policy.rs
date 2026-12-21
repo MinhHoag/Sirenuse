@@ -18,6 +18,7 @@ pub enum IslandState {
     #[default]
     Hidden,
     ThinLip,
+    Cover,
     LyricsPill,
     SongPeek,
     ExpandedDrawer,
@@ -121,12 +122,14 @@ pub struct PolicyOutput {
 #[derive(Debug, Clone, Default)]
 pub struct SmartPolicy {
     expanded: bool,
+    floating: bool,
     /// The cursor has been inside the open drawer, so leaving it may retract.
     entered_drawer: bool,
     dwell_since: Option<u64>,
     leave_since: Option<u64>,
     last_dodge_ms: Option<u64>,
     paused_since: Option<u64>,
+    resume_under_cursor: bool,
     peek_until: Option<u64>,
     last_cursor: Option<(i32, i32, u64)>,
     speed: f32,
@@ -139,12 +142,20 @@ impl SmartPolicy {
         let c = input.cursor;
         let mut timers = Timers { now, next: None };
         self.track_speed(c, now);
+        if b.floating != self.floating {
+            self.collapse();
+            self.peek_until = None;
+            self.floating = b.floating;
+        }
 
         if input.track_changed && b.song_peek_sec > 0 {
             self.peek_until = Some(now + b.song_peek_sec as u64 * 1000);
         }
         if input.status == PlaybackStatus::Playing {
-            self.paused_since = None;
+            if self.paused_since.take().is_some() {
+                self.resume_under_cursor = b.floating;
+                self.last_dodge_ms = None;
+            }
         } else {
             self.paused_since.get_or_insert(now);
         }
@@ -152,7 +163,8 @@ impl SmartPolicy {
             Some(t) => timers.elapsed(t, b.pause_retract_sec as u64 * 1000),
             None => false,
         };
-        let retract_state = if b.pause_retract_to_hidden { IslandState::Hidden } else { IslandState::ThinLip };
+        let compact = if b.floating { IslandState::Cover } else { IslandState::ThinLip };
+        let retract_state = if b.pause_retract_to_hidden { IslandState::Hidden } else { compact };
         let opacity = settings.appearance.opacity;
 
         let dragging = b.drag_suppression && c.left_button_down;
@@ -163,6 +175,8 @@ impl SmartPolicy {
         } else {
             let hit = dodge_hitbox(input.pill, input.monitor_top, b.floating, b.dodge_zone_px)
                 .is_some_and(|zone| zone.contains(c.x, c.y));
+            self.resume_under_cursor &= hit && b.floating;
+            let hit = hit && !self.resume_under_cursor;
             let held = self.last_dodge_ms.is_some_and(|t| now < t + b.return_delay_ms as u64);
             if hit || (dragging && held) {
                 self.last_dodge_ms = Some(now);
@@ -221,9 +235,8 @@ impl SmartPolicy {
                 }
             }
         } else {
-            let on_rail = ((!b.floating && rel_y >= 0 && rel_y <= b.edge_trigger_px as i32
+            let on_rail = (!b.floating && rel_y >= 0 && rel_y <= b.edge_trigger_px as i32
                 && c.x >= input.pill.left && c.x < input.pill.right)
-                || (b.floating && b.mode == BehaviorMode::Classic && input.pill.contains(c.x, c.y)))
                 && !input.locks.dragging
                 && !dragging
                 && self.speed <= MAX_DWELL_SPEED_PX_PER_MS;
@@ -247,13 +260,14 @@ impl SmartPolicy {
         } else if retracted {
             retract_state
         } else if dodged {
-            IslandState::ThinLip
+            compact
+        } else if b.floating {
+            IslandState::LyricsPill
         } else if peeking {
             IslandState::SongPeek
         } else {
             match b.mode {
                 BehaviorMode::InvertedSmart => IslandState::LyricsPill,
-                BehaviorMode::Classic if b.floating => IslandState::LyricsPill,
                 BehaviorMode::Classic => IslandState::ThinLip,
             }
         };
@@ -262,7 +276,7 @@ impl SmartPolicy {
             IslandState::ExpandedDrawer => 1.0,
             _ => opacity,
         };
-        let click_through = !matches!(state, IslandState::ThinLip | IslandState::ExpandedDrawer);
+        let click_through = !matches!(state, IslandState::ThinLip | IslandState::Cover | IslandState::ExpandedDrawer);
         PolicyOutput { state, target_opacity, click_through, next_timer_ms: timers.due() }
     }
 
@@ -408,17 +422,34 @@ mod tests {
         i.cursor = at(872, 85);
         assert_eq!(SmartPolicy::default().step(&i, &s).state, IslandState::ThinLip);
 
-        // Floating pill dodges symmetrically above as well and ignores top rail dwell.
         s.behavior.floating = true;
-        let floating_pill = Rect { left: 400, top: 500, right: 620, bottom: 560 };
         let mut p = SmartPolicy::default();
-        let mut fi = PolicyInput { pill: floating_pill, monitor_top: Some(0), ..input(0, at(500, 492)) };
-        assert_eq!(p.step(&fi, &s).state, IslandState::ThinLip);
-        fi.now_ms = 300;
-        fi.cursor = at(500, 0);
-        assert_eq!(p.step(&fi, &s).state, IslandState::LyricsPill);
-        fi.now_ms = 600;
-        assert_eq!(p.step(&fi, &s).state, IslandState::LyricsPill, "floating pill never dwells on top rail");
+        let mut fi = input(0, at(960, 18));
+        for t in [0, 300, 600] {
+            fi.now_ms = t;
+            let out = p.step(&fi, &s);
+            assert_eq!(out.state, IslandState::Cover);
+            assert!(!out.click_through);
+        }
+        fi.toggle = true;
+        assert_eq!(p.step(&fi, &s).state, IslandState::ExpandedDrawer);
+        assert_eq!(p.step(&fi, &s).state, IslandState::Cover);
+        assert_eq!(p.step(&input(1000, FAR), &s).state, IslandState::LyricsPill);
+    }
+
+    #[test]
+    fn floating_cover_reopens_on_playback_in_both_modes() {
+        let mut s = no_peek();
+        s.behavior.floating = true;
+        for mode in [BehaviorMode::InvertedSmart, BehaviorMode::Classic] {
+            s.behavior.mode = mode;
+            let mut p = SmartPolicy::default();
+            let paused = |t| PolicyInput { status: PlaybackStatus::Paused, ..input(t, FAR) };
+            p.step(&paused(0), &s);
+            assert_eq!(p.step(&paused(3000), &s).state, IslandState::Cover);
+            assert_eq!(p.step(&input(3001, at(960, 18)), &s).state, IslandState::LyricsPill);
+            assert_eq!(p.step(&input(3002, FAR), &s).state, IslandState::LyricsPill);
+        }
     }
 
     #[test]
@@ -589,6 +620,20 @@ mod tests {
     }
 
     #[test]
+    fn snapping_back_while_paused_restores_the_thin_line() {
+        let mut s = no_peek();
+        let mut p = SmartPolicy::default();
+        let paused = |t| PolicyInput { status: PlaybackStatus::Paused, ..input(t, FAR) };
+        s.behavior.floating = true;
+        p.step(&paused(0), &s);
+        assert_eq!(p.step(&paused(3000), &s).state, IslandState::Cover);
+        s.behavior.floating = false;
+        assert_eq!(p.step(&paused(3001), &s).state, IslandState::ThinLip);
+        s.behavior.floating = true;
+        assert_eq!(p.step(&paused(3002), &s).state, IslandState::Cover);
+    }
+
+    #[test]
     fn pause_retracts_after_delay_and_resume_restores() {
         let s = no_peek();
         let mut p = SmartPolicy::default();
@@ -599,7 +644,7 @@ mod tests {
         assert_eq!(p.step(&paused(2999), &s).state, IslandState::LyricsPill);
         let out = p.step(&paused(3000), &s);
         assert_eq!(out.state, IslandState::ThinLip);
-        assert!(!out.click_through, "lip stays clickable");
+        assert!(!out.click_through, "thin line stays interactive");
         assert_eq!(p.step(&input(4000, FAR), &s).state, IslandState::LyricsPill);
     }
 

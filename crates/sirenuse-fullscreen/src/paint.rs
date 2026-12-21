@@ -19,6 +19,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub(crate) struct ViewState {
     pub drag: Option<u64>,
     pub controls_alpha: f32,
+    pub equalizer: Option<[f32; 4]>,
     pub hover: Option<ControlHit>,
     pub mini: Option<Mini>,
     pub windowed: bool,
@@ -67,6 +68,7 @@ struct LyricsBox {
 
 #[derive(PartialEq)]
 struct TextKey {
+    lyric: bool,
     size: u32,
     width: u32,
     height: u32,
@@ -182,11 +184,17 @@ fn white(a: f32) -> D2D1_COLOR_F {
     rgba(1., 1., 1., a)
 }
 
+fn poster_title_y(h: f32, u: f32, alpha: f32, equalizer: bool) -> f32 {
+    let active = (h * 0.755).min(h * 0.892 - 132. * u);
+    let idle = h - 158. * u;
+    active + (idle - active).max(0.) * if equalizer { 0. } else { 1. - alpha }
+}
+
 fn text_shadow_passes(size: f32, alpha: f32) -> [(f32, f32, f32); 2] {
     let a = alpha.clamp(0., 1.);
     [
-        (0., (size * 0.075).clamp(1.2, 3.2), (0.24 * a).clamp(0., 0.28)),
-        (0., (size * 0.035).clamp(0.8, 1.6), (0.42 * a).clamp(0., 0.48)),
+        (0., (size * 0.040).clamp(0.8, 1.8), (0.10 * a).clamp(0., 0.28)),
+        (0., (size * 0.020).clamp(0.45, 1.0), (0.16 * a).clamp(0., 0.48)),
     ]
 }
 
@@ -375,8 +383,10 @@ impl Canvas {
         weight: i32,
         align: TextAlign,
         line_spacing: f32,
+        lyric: bool,
     ) -> Result<(IDWriteTextLayout, f32)> {
         let key = TextKey {
+            lyric,
             size: (size * 10.).round() as u32,
             width: width.round() as u32,
             height: height.round() as u32,
@@ -390,8 +400,8 @@ impl Canvas {
         }
         unsafe {
             let format = self.write.CreateTextFormat(
-                PCWSTR(self.family.as_ptr()),
-                sirenuse_win::fonts::collection(&self.family),
+                if lyric { PCWSTR(self.family.as_ptr()) } else { w!("Segoe UI") },
+                if lyric { sirenuse_win::fonts::collection(&self.family) } else { None },
                 DWRITE_FONT_WEIGHT(weight.clamp(100, 900)),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
@@ -469,7 +479,7 @@ impl Canvas {
         weight: i32,
         align: TextAlign,
     ) -> Result<()> {
-        let (layout, _) = self.layout(text, size, width, size * 1.5, weight, align, 1.0)?;
+        let (layout, _) = self.layout(text, size, width, size * 1.5, weight, align, 1.0, false)?;
         unsafe {
             self.draw_text_shadow(&layout, origin, size, alpha);
             self.brush.SetColor(&white(alpha));
@@ -481,7 +491,7 @@ impl Canvas {
 
     pub fn draw(&self, s: Option<&Sample>, c: Option<&Content>, view: &ViewState) -> Result<()> {
         let (w, h) = self.size();
-        let u = (w / 1920.).min(h / 1080.).max(0.5);
+        let u = control_metrics(w, h).u;
         let defaults;
         let settings = if let Some(c) = c {
             &c.settings
@@ -570,16 +580,22 @@ impl Canvas {
 
     fn draw_rounded_cover(&self, bitmap: &ID2D1Bitmap, r: D2D_RECT_F, radius: f32) -> Result<()> {
         unsafe {
-            // Subtle offset shadow behind cover card.
-            self.brush.SetColor(&rgba(0., 0., 0., 0.34));
-            self.rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: rect(r.left + 4., r.top + 10., r.right + 4., r.bottom + 10.),
-                    radiusX: radius,
-                    radiusY: radius,
-                },
-                &self.brush,
-            );
+            let unit = ((r.right - r.left) / 500.).clamp(0.5, 2.);
+            for step in 0..20 {
+                let t = step as f32 / 20.;
+                let spread = (t * 26. - 5.) * unit;
+                let x = -8. * unit;
+                let y = 3. * unit;
+                self.brush.SetColor(&rgba(0., 0., 0., 0.033 * (1. - t)));
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(r.left + x - spread, r.top + y - spread, r.right + x + spread, r.bottom + y + spread),
+                        radiusX: radius + spread,
+                        radiusY: radius + spread,
+                    },
+                    &self.brush,
+                );
+            }
             let geo = self
                 .factory
                 .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
@@ -714,7 +730,7 @@ impl Canvas {
             StageLayout::Poster => {
                 if let Some(poster) = &self.cover_poster {
                     let bmp_size = unsafe { poster.GetSize() };
-                    let target_w = w * 0.62;
+                    let target_w = (w * 0.62).min(h * 1.28);
                     let scale =
                         (target_w / bmp_size.width.max(1.)).max(h / bmp_size.height.max(1.));
                     let dw = bmp_size.width * scale;
@@ -731,9 +747,10 @@ impl Canvas {
                     }
                 }
                 if let Some(t) = track {
+                    let title_y = poster_title_y(h, u, view.controls_alpha, view.equalizer.is_some());
                     self.text_aligned(
                         &t.title,
-                        pt(w * 0.06, h * 0.755),
+                        pt(w * 0.06, title_y),
                         42. * u,
                         w * 0.42,
                         1.,
@@ -742,7 +759,7 @@ impl Canvas {
                     )?;
                     self.text_aligned(
                         &t.artist,
-                        pt(w * 0.06, h * 0.812),
+                        pt(w * 0.06, title_y + 62. * u),
                         20. * u,
                         w * 0.40,
                         0.88,
@@ -751,7 +768,7 @@ impl Canvas {
                     )?;
                     self.text_aligned(
                         &t.album,
-                        pt(w * 0.06, h * 0.840),
+                        pt(w * 0.06, title_y + 92. * u),
                         16. * u,
                         w * 0.40,
                         0.60,
@@ -1034,7 +1051,7 @@ impl Canvas {
             StageLayout::Split | StageLayout::Mirrored | StageLayout::Vinyl => 0.046,
             _ => 0.074,
         };
-        lbox.base_size = (settings.typography.stage_font_size as f32)
+        lbox.base_size = (settings.typography.stage_font_size as f32 * u.max(1.))
             .min(w * limit)
             .min(h * 0.105);
         if let Some((c, l)) =
@@ -1136,7 +1153,7 @@ impl Canvas {
                 available,
                 active_weight,
                 align,
-                spacing,
+                spacing, true,
             )?;
             if measured.1 < available - 1. || active_size <= lbox.base_size * 0.75 {
                 break measured;
@@ -1181,7 +1198,7 @@ impl Canvas {
                     h * 0.13,
                     dim_weight,
                     alignment(prev.singer),
-                    spacing,
+                    spacing, true,
                 )?;
                 top -= ph;
                 if top < lbox.top_limit {
@@ -1284,7 +1301,7 @@ impl Canvas {
                 h * 0.10,
                 sub_weight,
                 align,
-                spacing,
+                spacing, true,
             )?;
             unsafe {
                 self.brush.SetColor(&rgba(0., 0., 0., 0.22));
@@ -1329,7 +1346,7 @@ impl Canvas {
                     h * 0.12,
                     dim_weight,
                     alignment(next.singer),
-                    spacing,
+                    spacing, true,
                 )?;
                 if bottom + nh > lbox.bottom_limit {
                     break;
@@ -1382,18 +1399,11 @@ impl Canvas {
             return;
         }
         let rings: &[(f32, f32, usize)] = if glow_level >= 2 {
-            // Radiant glow: inner tight halo, mid glow, wide luminous aura.
-            &[
-                (1.4, 0.08, 6),
-                (4., 0.050, 8),
-                (9., 0.026, 10),
-                (16., 0.012, 12),
-            ]
+            &[(1.5, 0.032, 6), (4., 0.014, 8)]
         } else {
-            // Soft glow: gentle readable halo.
-            &[(2.4, 0.09, 8), (5.5, 0.042, 8)]
+            &[(1.6, 0.018, 6)]
         };
-        let pad = if glow_level >= 2 { 18. * u } else { 9. * u };
+        let pad = 5. * u;
         let expanded = rect(
             clip.left - pad,
             clip.top - pad,
@@ -1747,6 +1757,23 @@ impl Canvas {
         };
         let alpha = view.controls_alpha;
 
+        if let Some(levels) = view.equalizer {
+            let visibility = 1. - alpha;
+            if visibility > 0.01 {
+                let bottom = h - 36. * u;
+                unsafe {
+                    self.brush.SetColor(&white(0.86 * visibility));
+                    for (i, level) in levels.iter().enumerate() {
+                        let x = w * 0.06 + i as f32 * 11. * u;
+                        let height = (6. + 48. * level) * u;
+                        self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
+                            rect: rect(x, bottom - height, x + 6. * u, bottom),
+                            radiusX: 3. * u, radiusY: 3. * u,
+                        }, &self.brush);
+                    }
+                }
+            }
+        }
         // Idle bottom-edge full-width seekable progress bar (visible when controls hide).
         let idle_alpha = (1.0 - alpha).clamp(0., 1.);
         if idle_alpha > 0.01 {
@@ -1766,23 +1793,7 @@ impl Canvas {
             return Ok(());
         }
 
-        // Feather the transport into the album art.
-        unsafe {
-            for i in 0..96 {
-                let t = i as f32 / 96.;
-                self.brush
-                    .SetColor(&rgba(0., 0., 0., 0.52 * alpha * smootherstep(t)));
-                self.rt.FillRectangle(
-                    &rect(
-                        0.,
-                        (h * (0.76 + t * 0.24)).round(),
-                        w,
-                        (h * (0.76 + (t + 1. / 96.) * 0.24)).round(),
-                    ),
-                    &self.brush,
-                );
-            }
-        }
+        self.amb_vgrad(0., w, h * 0.76, h, [0.; 3], 0., 0.52 * alpha);
         // Lyrics source badge on left.
         if let Some(source) = s
             .status
@@ -1892,6 +1903,7 @@ impl Canvas {
             );
 
             let buttons = [
+                (m.audio_x - 156. * u, 0xE9D9, ControlHit::Equalizer, 18. * u, false),
                 (56. * u, 0xE775, ControlHit::Translate, 22. * u, false),
                 (
                     m.audio_x - 104. * u,
@@ -1932,6 +1944,7 @@ impl Canvas {
                             "Translate lyrics"
                         }),
                         ControlHit::Refetch => Some("Refresh lyrics"),
+                        ControlHit::Equalizer => Some(if view.equalizer.is_some() { "Hide equalizer" } else { "Show equalizer" }),
                         ControlHit::Audio => Some("Volume and output"),
                         ControlHit::Settings => Some("Settings"),
                         ControlHit::Exit => Some(if view.windowed {
@@ -1947,6 +1960,7 @@ impl Canvas {
                 }
                 if !dark_glyph
                     && (view.hover == Some(hit)
+                        || (hit == ControlHit::Equalizer && view.equalizer.is_some())
                         || (hit == ControlHit::Translate && view.translating))
                 {
                     self.brush.SetColor(&white(0.16 * alpha));
@@ -2046,6 +2060,21 @@ mod tests {
             assert!(b.base_size >= 40.);
         }
         assert_eq!(StageLayout::from_u8(99), StageLayout::Poster);
+    }
+
+    #[test]
+    fn poster_and_controls_fit_desktop_and_ultrawide_displays() {
+        for (w,h) in [(1920.,1080.), (3840.,2160.), (3440.,1440.), (5120.,1440.), (2560.,1600.), (620.,410.)] {
+            let m = control_metrics(w,h);
+            let active = poster_title_y(h, m.u, 1., false);
+            let idle = poster_title_y(h, m.u, 0., false);
+            assert_eq!(poster_title_y(h, m.u, 0., true), active);
+            assert!(idle > active && idle + 116. * m.u < h - m.idle_bar_h);
+            assert!(active + 116. * m.u < m.seek_y);
+            let eq = m.audio_x - 156. * m.u;
+            assert!(eq - m.next_x > 44. * m.u);
+            assert_eq!(hit_test(eq, m.row_y, w,h,true), Some(ControlHit::Equalizer));
+        }
     }
 
     #[test]

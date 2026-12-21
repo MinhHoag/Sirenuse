@@ -8,6 +8,7 @@ use sirenuse_core::{
     settings::{BackdropMode, Settings, TextAlign, TextColorMode, WordAnimation},
     smart_policy::{IslandState, PolicyOutput},
 };
+use sirenuse_win::audio::AudioState;
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
@@ -63,11 +64,21 @@ impl Capsule {
         }
     }
 }
+const COVER_INSET: f32 = 9.;
+
+fn album_side(s: &Settings) -> f32 {
+    (s.appearance.cover_art_size as f32).min(s.appearance.pill_height.max(48) as f32 - 16.)
+}
+
 pub fn target(state: IslandState, s: &Settings) -> Capsule {
     let canvas = s.appearance.pill_width.max(468) as f32 + 32.0;
     let (w, h, r) = match state {
         IslandState::Hidden => (0.0, 0.0, 0.0),
         IslandState::ThinLip => (120.0, 2.0, 1.0),
+        IslandState::Cover => {
+            let side = album_side(s) + 2. * COVER_INSET;
+            (side, side, 8. + COVER_INSET)
+        }
         IslandState::ExpandedDrawer => (468.0, 256.0, 24.0),
         _ => (
             s.appearance.pill_width as f32,
@@ -93,6 +104,29 @@ fn fitted(mut c: Capsule, width: f32, height: f32) -> Capsule {
     c.w = w;
     c.h = c.h.max(height.ceil());
     c
+}
+/// Clamp a placement center X so the given capsule (including any open right-side audio tab)
+/// stays within `[min_left, max_right]` in physical pixels.
+pub fn clamp_drawer_center(
+    center_x: i32,
+    capsule: Capsule,
+    s: &Settings,
+    scale: f32,
+    min_left: i32,
+    max_right: i32,
+) -> i32 {
+    let base_width = ((s.appearance.pill_width.max(468) + 32) as f32 * scale).ceil() as i32;
+    let origin_x = center_x - base_width / 2;
+    let left = origin_x + (capsule.x * scale).floor() as i32;
+    let right = origin_x + ((capsule.x + capsule.w) * scale).ceil() as i32;
+    let mut delta = 0;
+    if right > max_right {
+        delta -= right - max_right;
+    }
+    if left + delta < min_left {
+        delta += min_left - (left + delta);
+    }
+    center_x + delta
 }
 
 // Use the same contour for the D2D mask and the native input region.
@@ -168,6 +202,116 @@ pub enum Action {
     Fullscreen,
     MiniPlayer,
     Audio,
+    ToggleDock,
+    SetVolume(f32),
+    ToggleMute,
+    SelectAudioOutput(usize),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioHit {
+    Mute,
+    Slider,
+    Output(usize),
+}
+const DRAWER_W: f32 = 468.;
+pub const AUDIO_TAB_W: f32 = 248.;
+const AUDIO_VISIBLE_ROWS: usize = 4;
+const AUDIO_ROW_H: f32 = 30.;
+const AUDIO_ROW_GAP: f32 = 4.;
+#[derive(Clone, Copy, Debug)]
+struct AudioTabLayout {
+    divider_x: f32,
+    left: f32,
+    right: f32,
+    vol_header: D2D_RECT_F,
+    mute_btn: D2D_RECT_F,
+    slider_hit: D2D_RECT_F,
+    slider_track: D2D_RECT_F,
+    h_divider_y: f32,
+    out_header: D2D_RECT_F,
+    out_list: D2D_RECT_F,
+}
+fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+impl AudioTabLayout {
+    fn compute(c: Capsule) -> Self {
+        let divider_x = c.x + DRAWER_W;
+        let left = divider_x + 14.;
+        let right = divider_x + AUDIO_TAB_W - 14.;
+        let w = (right - left).max(1.);
+        let vol_header = rect(left, 16., w, 18.);
+        let mute_btn = rect(left, 39., 28., 28.);
+        let track_left = left + 38.;
+        let track_right = right - 4.;
+        let track_cy = 53.;
+        let slider_hit = rect(track_left - 6., 36., (track_right - track_left) + 12., 34.);
+        let slider_track = rect(track_left, track_cy - 2., (track_right - track_left).max(1.), 4.);
+        let h_divider_y = 78.;
+        let out_header = rect(left, 86., w, 18.);
+        let list_h = AUDIO_VISIBLE_ROWS as f32 * AUDIO_ROW_H
+            + (AUDIO_VISIBLE_ROWS - 1) as f32 * AUDIO_ROW_GAP;
+        let out_list = rect(left, 108., w, list_h);
+        Self {
+            divider_x,
+            left,
+            right,
+            vol_header,
+            mute_btn,
+            slider_hit,
+            slider_track,
+            h_divider_y,
+            out_header,
+            out_list,
+        }
+    }
+    fn output_row(&self, visible_idx: usize, scrollable: bool) -> D2D_RECT_F {
+        let top = self.out_list.top + visible_idx as f32 * (AUDIO_ROW_H + AUDIO_ROW_GAP);
+        let right = if scrollable {
+            self.out_list.right - 8.
+        } else {
+            self.out_list.right
+        };
+        rect(self.out_list.left, top, (right - self.out_list.left).max(1.), AUDIO_ROW_H)
+    }
+    fn slider_value(&self, x: f32) -> f32 {
+        let span = (self.slider_track.right - self.slider_track.left).max(1.);
+        ((x - self.slider_track.left) / span).clamp(0., 1.)
+    }
+    fn hit_test(
+        &self,
+        c: Capsule,
+        x: f32,
+        y: f32,
+        volume_available: bool,
+        output_count: usize,
+        scroll: usize,
+    ) -> Option<AudioHit> {
+        if c.w < DRAWER_W + 40. || x < self.divider_x || x > c.x + c.w {
+            return None;
+        }
+        if volume_available {
+            if rect_contains(self.mute_btn, x, y) {
+                return Some(AudioHit::Mute);
+            }
+            if rect_contains(self.slider_hit, x, y) {
+                return Some(AudioHit::Slider);
+            }
+        }
+        if output_count > 0 && rect_contains(self.out_list, x, y) {
+            let scrollable = output_count > AUDIO_VISIBLE_ROWS;
+            for i in 0..AUDIO_VISIBLE_ROWS {
+                let idx = scroll + i;
+                if idx >= output_count {
+                    break;
+                }
+                if rect_contains(self.output_row(i, scrollable), x, y) {
+                    return Some(AudioHit::Output(idx));
+                }
+            }
+        }
+        None
+    }
 }
 #[derive(Default)]
 struct Input {
@@ -176,6 +320,14 @@ struct Input {
     drawer: bool,
     attached: bool,
     menu: bool,
+    audio_open: bool,
+    audio_hover: Option<AudioHit>,
+    audio_pressed: Option<AudioHit>,
+    volume_dragging: bool,
+    audio_scroll: usize,
+    audio_volume_available: bool,
+    audio_output_count: usize,
+    audio_level: f32,
     scale: f32,
     hover: Option<usize>,
     pressed: Option<usize>,
@@ -183,6 +335,9 @@ struct Input {
     idle_drag: bool,
     moving: Option<(i32, i32)>,
     move_mode: bool,
+    cover: bool,
+    cover_press: Option<(i32, i32)>,
+    released_drag: Option<((i32, i32), (i32, i32))>,
     scrub_fraction: f32,
     display_changed: bool,
     frame_dirty: bool,
@@ -191,16 +346,18 @@ struct Input {
     actions: VecDeque<Action>,
 }
 const MORE: usize = 3;
-const MENU_START: usize = 6;
-const BUTTONS: [(f32, f32, f32, f32, &str); 10] = [
+const SPEAKER: usize = 6;
+const MENU_START: usize = 7;
+const BUTTONS: [(f32, f32, f32, f32, &str); 11] = [
     (150., 204., 44., 40., "Previous"),
     (212., 204., 44., 40., "Play"),
     (274., 204., 44., 40., "Next"),
     (410., 14., 40., 40., "More"),
     (368., 14., 40., 40., "Fullscreen"),
     (326., 14., 40., 40., "Mini player"),
+    (284., 14., 40., 40., "Audio"),
     (274., 56., 174., 32., "Audio devices & volume"),
-    (274., 88., 174., 32., "Fullscreen"),
+    (274., 88., 174., 32., "Detach pill"),
     (274., 120., 174., 32., "Refresh lyrics"),
     (274., 152., 174., 32., "Settings"),
 ];
@@ -245,13 +402,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ) {
             st.activity = Some(Instant::now());
         }
-        let before = (st.hover, st.pressed, st.scrubbing, st.scrub_fraction);
+        let before = (
+            st.hover,
+            st.pressed,
+            st.scrubbing,
+            st.scrub_fraction,
+            st.audio_hover,
+            st.audio_pressed,
+            st.volume_dragging,
+            st.audio_scroll,
+            st.audio_open,
+        );
         let xy = || {
             (
                 (lp.0 as u16 as i16 as f32) / st.scale,
                 ((lp.0 >> 16) as u16 as i16 as f32) / st.scale - st.capsule.y,
             )
         };
+        let audio_layout = || AudioTabLayout::compute(st.capsule);
         match msg {
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCHITTEST => {
@@ -273,7 +441,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     },
                 );
             }
-            WM_LBUTTONDOWN if st.move_mode => {
+            WM_LBUTTONDBLCLK if st.cover => {
+                st.actions.push_back(Action::Toggle);
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN if st.cover => {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    st.cover_press = Some((pt.x, pt.y));
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if st.cover_press.is_some() => {
+                let start = st.cover_press.unwrap();
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok()
+                    && ((pt.x - start.0).abs() >= GetSystemMetrics(SM_CXDRAG)
+                        || (pt.y - start.1).abs() >= GetSystemMetrics(SM_CYDRAG))
+                {
+                    st.moving = Some(start);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if st.move_mode => {
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     st.moving = Some((pt.x, pt.y));
@@ -281,15 +472,57 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
-            WM_LBUTTONUP if st.moving.is_some() => {
+            WM_LBUTTONUP if st.moving.is_some() || st.cover_press.is_some() => {
+                let mut pt = POINT::default();
+                if let Some(start) = st.moving && GetCursorPos(&mut pt).is_ok() {
+                    st.released_drag = Some((start, (pt.x, pt.y)));
+                }
+                st.cover_press = None;
                 st.moving = None;
                 let _ = ReleaseCapture();
                 return LRESULT(0);
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (x, y) = xy();
                 if !st.drawer {
                     st.actions.push_back(Action::Toggle)
+                } else if st.audio_open && !st.menu && !st.idle {
+                    let layout = audio_layout();
+                    if let Some(hit) = layout.hit_test(
+                        st.capsule,
+                        x,
+                        y,
+                        st.audio_volume_available,
+                        st.audio_output_count,
+                        st.audio_scroll,
+                    ) {
+                        match hit {
+                            AudioHit::Slider => {
+                                st.volume_dragging = true;
+                                st.audio_hover = Some(AudioHit::Slider);
+                                let val = layout.slider_value(x);
+                                st.audio_level = val;
+                                st.actions.push_back(Action::SetVolume(val));
+                            }
+                            AudioHit::Mute | AudioHit::Output(_) => {
+                                st.audio_pressed = Some(hit);
+                            }
+                        }
+                        st.frame_dirty = true;
+                        SetCapture(hwnd);
+                    } else if (SCRUB_Y - 5. ..SCRUB_Y + 7.).contains(&y)
+                        && x >= st.capsule.x + SCRUB_LEFT
+                        && x <= st.capsule.x + SCRUB_LEFT + SCRUB_WIDTH
+                    {
+                        st.scrubbing = true;
+                        st.idle_drag = false;
+                        st.hover = Some(BUTTONS.len());
+                        st.scrub_fraction = scrub_fraction(x, st.capsule, false);
+                        SetCapture(hwnd);
+                    } else {
+                        st.pressed = button(st.capsule, x, y, st.menu);
+                        SetCapture(hwnd);
+                    }
                 } else if !st.menu
                     && (if st.idle {
                         199. ..217.
@@ -317,36 +550,95 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 let (x, y) = xy();
-                st.hover = button(st.capsule, x, y, st.menu).or_else(|| {
-                    (!st.menu
-                        && (SCRUB_Y - 5. ..SCRUB_Y + 7.).contains(&y)
-                        && x >= st.capsule.x + SCRUB_LEFT
-                        && x <= st.capsule.x + SCRUB_LEFT + SCRUB_WIDTH)
-                        .then_some(BUTTONS.len())
-                });
-                if st.scrubbing {
-                    st.scrub_fraction = scrub_fraction(x, st.capsule, st.idle_drag);
+                if st.volume_dragging {
+                    let val = audio_layout().slider_value(x);
+                    if (val - st.audio_level).abs() > 0.001 {
+                        st.audio_level = val;
+                        st.actions.push_back(Action::SetVolume(val));
+                        st.frame_dirty = true;
+                    }
+                    st.audio_hover = Some(AudioHit::Slider);
+                } else {
+                    st.hover = button(st.capsule, x, y, st.menu).or_else(|| {
+                        (!st.menu
+                            && (SCRUB_Y - 5. ..SCRUB_Y + 7.).contains(&y)
+                            && x >= st.capsule.x + SCRUB_LEFT
+                            && x <= st.capsule.x + SCRUB_LEFT + SCRUB_WIDTH)
+                            .then_some(BUTTONS.len())
+                    });
+                    st.audio_hover = if st.drawer && st.audio_open && !st.menu && !st.idle {
+                        audio_layout().hit_test(
+                            st.capsule,
+                            x,
+                            y,
+                            st.audio_volume_available,
+                            st.audio_output_count,
+                            st.audio_scroll,
+                        )
+                    } else {
+                        None
+                    };
+                    if st.scrubbing {
+                        st.scrub_fraction = scrub_fraction(x, st.capsule, st.idle_drag);
+                    }
                 }
             }
             WM_LBUTTONUP => {
                 let (x, y) = xy();
-                if st.scrubbing {
+                if st.volume_dragging {
+                    let layout = audio_layout();
+                    let val = layout.slider_value(x);
+                    st.audio_level = val;
+                    st.actions.push_back(Action::SetVolume(val));
+                    st.volume_dragging = false;
+                    st.audio_hover = layout.hit_test(
+                        st.capsule,
+                        x,
+                        y,
+                        st.audio_volume_available,
+                        st.audio_output_count,
+                        st.audio_scroll,
+                    );
+                    st.frame_dirty = true;
+                } else if let Some(pressed_audio) = st.audio_pressed.take() {
+                    let hit = audio_layout().hit_test(
+                        st.capsule,
+                        x,
+                        y,
+                        st.audio_volume_available,
+                        st.audio_output_count,
+                        st.audio_scroll,
+                    );
+                    if hit == Some(pressed_audio) {
+                        match pressed_audio {
+                            AudioHit::Mute => st.actions.push_back(Action::ToggleMute),
+                            AudioHit::Output(idx) => {
+                                st.actions.push_back(Action::SelectAudioOutput(idx))
+                            }
+                            AudioHit::Slider => {}
+                        }
+                        st.frame_dirty = true;
+                    }
+                } else if st.scrubbing {
                     st.actions
                         .push_back(Action::Seek(scrub_fraction(x, st.capsule, st.idle_drag)));
                     st.scrubbing = false;
                 } else if st.pressed == button(st.capsule, x, y, st.menu) {
                     let selected = st.pressed;
                     st.menu = selected == Some(MORE) && !st.menu;
+                    if matches!(selected, Some(SPEAKER) | Some(MENU_START)) {
+                        st.audio_open = !st.audio_open;
+                    }
                     if let Some(action) = match selected {
                         Some(0) => Some(Action::Previous),
                         Some(1) => Some(Action::PlayPause),
                         Some(2) => Some(Action::Next),
                         Some(4) => Some(Action::Fullscreen),
                         Some(5) => Some(Action::MiniPlayer),
-                        Some(6) => Some(Action::Audio),
-                        Some(7) => Some(Action::Fullscreen),
-                        Some(8) => Some(Action::RefetchLyrics),
-                        Some(9) => Some(Action::Settings),
+                        Some(SPEAKER) | Some(MENU_START) => Some(Action::Audio),
+                        Some(8) => Some(Action::ToggleDock),
+                        Some(9) => Some(Action::RefetchLyrics),
+                        Some(10) => Some(Action::Settings),
                         _ => None,
                     } {
                         st.actions.push_back(action);
@@ -356,10 +648,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 st.pressed = None;
                 let _ = ReleaseCapture();
             }
+            WM_MOUSEWHEEL => {
+                if st.drawer && st.audio_open && !st.menu && !st.idle {
+                    let mut pt = POINT {
+                        x: lp.0 as u16 as i16 as i32,
+                        y: (lp.0 >> 16) as u16 as i16 as i32,
+                    };
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    let x = pt.x as f32 / st.scale;
+                    let y = pt.y as f32 / st.scale - st.capsule.y;
+                    let layout = audio_layout();
+                    if x >= layout.divider_x && x <= st.capsule.x + st.capsule.w {
+                        let delta = (wp.0 >> 16) as i16;
+                        let max_scroll = st.audio_output_count.saturating_sub(AUDIO_VISIBLE_ROWS);
+                        if max_scroll > 0 && rect_contains(layout.out_list, x, y) {
+                            st.audio_scroll = if delta > 0 {
+                                st.audio_scroll.saturating_sub(1)
+                            } else {
+                                (st.audio_scroll + 1).min(max_scroll)
+                            };
+                            st.frame_dirty = true;
+                        } else if st.audio_volume_available {
+                            let step = if delta > 0 { 0.05 } else { -0.05 };
+                            st.audio_level = (st.audio_level + step).clamp(0., 1.);
+                            st.actions.push_back(Action::SetVolume(st.audio_level));
+                            st.frame_dirty = true;
+                        }
+                    }
+                }
+            }
             WM_CAPTURECHANGED => {
+                st.cover_press = None;
                 st.moving = None;
                 st.scrubbing = false;
+                st.volume_dragging = false;
                 st.pressed = None;
+                st.audio_pressed = None;
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => st.display_changed = true,
             WM_ERASEBKGND => return LRESULT(1),
@@ -371,7 +695,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ => {}
         }
-        st.frame_dirty |= before != (st.hover, st.pressed, st.scrubbing, st.scrub_fraction);
+        st.frame_dirty |= before
+            != (
+                st.hover,
+                st.pressed,
+                st.scrubbing,
+                st.scrub_fraction,
+                st.audio_hover,
+                st.audio_pressed,
+                st.volume_dragging,
+                st.audio_scroll,
+                st.audio_open,
+            );
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 }
@@ -391,6 +726,7 @@ pub struct Island {
     hwnd: HWND,
     input: Box<Input>,
     gpu: Option<Renderer>,
+    base_width: u32,
     width: u32,
     height: u32,
     scale: f32,
@@ -403,6 +739,7 @@ pub struct Island {
     settle: Option<Instant>,
     window_region: Option<Option<[i32; 6]>>,
     indicators: Indicators,
+    audio: AudioState,
     dwell: f32,
     lyrics: Option<Lyrics>,
     raw_lyrics: Option<Lyrics>,
@@ -415,6 +752,7 @@ impl Island {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = GetModuleHandleW(None)?;
             RegisterClassW(&WNDCLASSW {
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(wndproc),
                 hInstance: instance.into(),
                 lpszClassName: w!("SirenuseIsland"),
@@ -448,6 +786,7 @@ impl Island {
                 hwnd,
                 input,
                 gpu: None,
+                base_width: 0,
                 width: 0,
                 height: 0,
                 scale: 1.,
@@ -460,6 +799,7 @@ impl Island {
                 settle: None,
                 window_region: None,
                 indicators: Indicators::default(),
+                audio: AudioState::default(),
                 dwell: 0.,
                 lyrics: None,
                 raw_lyrics: None,
@@ -471,15 +811,20 @@ impl Island {
     pub fn configure(&mut self, s: &Settings, bounds: (i32, i32, i32), dpi: u32) -> Result<()> {
         unsafe {
             let scale = dpi as f32 / 96.;
-            let width = ((s.appearance.pill_width.max(468) + 32) as f32 * scale).ceil() as u32;
+            let base_width = ((s.appearance.pill_width.max(468) + 32) as f32 * scale).ceil() as u32;
+            let width =
+                ((s.appearance.pill_width.max(468) as f32 + 32. + AUDIO_TAB_W) * scale).ceil()
+                    as u32;
             let height = (284. * scale).ceil() as u32;
-            let origin = (bounds.0 + (bounds.2 - width as i32) / 2, bounds.1);
-            let geometry_changed = self.width != width
+            let origin = (bounds.0 + (bounds.2 - base_width as i32) / 2, bounds.1);
+            let geometry_changed = self.base_width != base_width
+                || self.width != width
                 || self.height != height
                 || self.scale != scale
                 || self.input.display_changed;
             if geometry_changed {
                 self.gpu = None;
+                self.base_width = base_width;
                 self.width = width;
                 self.height = height;
                 self.scale = scale;
@@ -528,18 +873,71 @@ impl Island {
         }
         pill
     }
+    pub fn current_capsule(&self) -> Capsule {
+        self.current
+    }
+    pub fn drawer_bounds(&self, s: &Settings) -> Capsule {
+        let mut c = target(IslandState::ExpandedDrawer, s);
+        if self.input.audio_open {
+            c.w += AUDIO_TAB_W;
+        }
+        c
+    }
+    /// Expanded drawer hover hitbox covering the base drawer, audio side tab, and any active transition.
+    pub fn drawer_hover_bounds(&self, s: &Settings) -> Capsule {
+        let mut c = self.drawer_bounds(s);
+        if self.current.w > c.w {
+            let right = (c.x + c.w).max(self.current.x + self.current.w);
+            let left = c.x.min(self.current.x);
+            c.x = left;
+            c.w = right - left;
+        }
+        c
+    }
+    pub fn audio_open(&self) -> bool {
+        self.input.audio_open
+    }
+    pub fn set_audio_open(&mut self, open: bool) {
+        let open = open && self.input.drawer;
+        if self.input.audio_open != open {
+            self.input.audio_open = open;
+            if !open {
+                self.input.audio_hover = None;
+                self.input.audio_pressed = None;
+                self.input.volume_dragging = false;
+                self.input.audio_scroll = 0;
+            }
+            self.dirty = true;
+        }
+    }
+    pub fn set_audio_state(&mut self, state: AudioState) {
+        let max_scroll = state.outputs.len().saturating_sub(AUDIO_VISIBLE_ROWS);
+        self.input.audio_scroll = self.input.audio_scroll.min(max_scroll);
+        self.input.audio_volume_available = state.volume_available;
+        self.input.audio_output_count = state.outputs.len();
+        if !self.input.volume_dragging {
+            self.input.audio_level = state.level;
+        }
+        if self.audio != state {
+            self.audio = state;
+            self.dirty = true;
+        }
+    }
     pub fn dock_feedback(&mut self) {
         self.current.w *= 0.92;
-        self.current.x = (self.width as f32 / self.scale - self.current.w) * 0.5;
+        self.current.x = (self.base_width as f32 / self.scale - self.current.w) * 0.5;
         self.current.y += 5.;
         self.dirty = true;
+    }
+    pub fn released_drag(&mut self) -> Option<((i32, i32), (i32, i32))> {
+        self.input.released_drag.take()
     }
     pub fn move_mode(&mut self, active: bool) -> Option<(i32, i32)> {
         self.input.move_mode = active || self.input.moving.is_some();
         self.input.moving
     }
     pub fn scrubbing(&self) -> bool {
-        self.input.scrubbing
+        self.input.scrubbing || self.input.volume_dragging
     }
     pub fn preview_position(&self, duration: u64, position: u64) -> u64 {
         if self.input.scrubbing {
@@ -561,6 +959,9 @@ impl Island {
             let motion = dt.as_secs_f32();
             let retract = matches!(p.state, IslandState::ThinLip | IslandState::Hidden);
             let mut t = target(p.state, s);
+            if p.state == IslandState::ExpandedDrawer && self.input.audio_open {
+                t.w += AUDIO_TAB_W;
+            }
             if matches!(p.state, IslandState::LyricsPill | IslandState::SongPeek) {
                 if let Some(gpu) = &self.gpu {
                     t = gpu.desired_pill.unwrap_or(t);
@@ -572,7 +973,7 @@ impl Island {
                 && !p.click_through
                 && GetCursorPos(&mut pt).is_ok()
                 && (0..s.behavior.edge_trigger_px as i32).contains(&(pt.y - self.origin.1))
-                && ((pt.x - self.origin.0) as f32 - self.width as f32 / 2.).abs()
+                && ((pt.x - self.origin.0) as f32 - self.base_width as f32 / 2.).abs()
                     < s.appearance.pill_width as f32 * self.scale / 2.;
             self.dwell = if on_edge {
                 (self.dwell
@@ -603,9 +1004,18 @@ impl Island {
             }
             self.input.drawer = p.state == IslandState::ExpandedDrawer;
             self.input.idle = false;
-            self.input.attached = s.appearance.attached && !s.behavior.floating;
+            self.input.cover = p.state == IslandState::Cover;
+            self.input.attached = !self.input.cover && s.appearance.attached && !s.behavior.floating;
             if !self.input.drawer {
                 self.input.menu = false;
+                if self.input.audio_open || self.input.volume_dragging {
+                    self.input.audio_open = false;
+                    self.input.audio_hover = None;
+                    self.input.audio_pressed = None;
+                    self.input.volume_dragging = false;
+                    self.input.audio_scroll = 0;
+                    self.dirty = true;
+                }
             }
             // A shrinking drawer must release the browser tabs underneath immediately.
             let click_through =
@@ -660,7 +1070,7 @@ impl Island {
                             .collect();
                         CreatePolygonRgn(&points, WINDING)
                     } else {
-                        CreateRoundRectRgn(left, top, right, bottom, rx, ry)
+                        CreateRoundRectRgn(left - 2, top - 2, right + 2, bottom + 2, rx + 4, ry + 4)
                     };
                     if SetWindowRgn(self.hwnd, Some(region), true) == 0 {
                         let _ = DeleteObject(region.into());
@@ -718,9 +1128,13 @@ impl Island {
             self.gpu = Some(Renderer::new(self.hwnd, self.width, height, self.scale)?);
         }
         let hover = self.hover();
+        let audio_hover = (self.input.audio_hover, self.input.audio_pressed);
         let gpu = self.gpu.as_mut().unwrap();
         gpu.idle = self.input.idle;
         gpu.menu = self.input.menu;
+        gpu.audio_open = self.input.audio_open;
+        gpu.volume_dragging = self.input.volume_dragging;
+        gpu.audio_scroll = self.input.audio_scroll;
         gpu.dwell = self.dwell;
         gpu.indicators = self.indicators;
         let result = gpu.resize(self.width, height, self.scale).and_then(|_| {
@@ -737,6 +1151,8 @@ impl Island {
                 art,
                 time,
                 hover,
+                audio_hover,
+                &self.audio,
                 self.lyrics.as_ref(),
                 &self.lyrics_status,
             )
@@ -796,7 +1212,7 @@ struct Renderer {
     background_key: (u32, Option<std::path::PathBuf>),
     art_bytes: Vec<u8>,
     palette: Vec<sirenuse_core::color_wave::Rgb>,
-    formats: RefCell<Vec<(String, u32, u32, IDWriteTextFormat)>>,
+    formats: RefCell<Vec<(u32, IDWriteTextFormat)>>,
     track_key: sirenuse_core::model::TrackKey,
     track_entered: Instant,
     active_line: Option<usize>,
@@ -805,6 +1221,9 @@ struct Renderer {
     desired_pill: Option<Capsule>,
     indicators: Indicators,
     menu: bool,
+    audio_open: bool,
+    volume_dragging: bool,
+    audio_scroll: usize,
     dwell: f32,
     idle: bool,
     marquee: bool,
@@ -957,6 +1376,9 @@ impl Renderer {
                 desired_pill: None,
                 indicators: Indicators::default(),
                 menu: false,
+                audio_open: false,
+                volume_dragging: false,
+                audio_scroll: 0,
                 dwell: 0.,
                 idle: false,
                 marquee: false,
@@ -1040,6 +1462,16 @@ impl Renderer {
     fn text(&self, text: &str, r: D2D_RECT_F, size: f32, muted: bool, s: &Settings) -> Result<()> {
         self.text_aligned(text, r, size, muted, s, false)
     }
+    fn text_trailing(
+        &self,
+        text: &str,
+        r: D2D_RECT_F,
+        size: f32,
+        tint: D2D1_COLOR_F,
+        s: &Settings,
+    ) -> Result<()> {
+        self.text_styled(text, r, size, tint, s, DWRITE_TEXT_ALIGNMENT_TRAILING)
+    }
     fn text_aligned(
         &self,
         text: &str,
@@ -1049,30 +1481,42 @@ impl Renderer {
         s: &Settings,
         centered: bool,
     ) -> Result<()> {
+        self.text_styled(
+            text,
+            r,
+            size,
+            self.warm_color(if muted { 0.58 } else { 0.96 }),
+            s,
+            if centered {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            },
+        )
+    }
+    fn text_styled(
+        &self,
+        text: &str,
+        r: D2D_RECT_F,
+        size: f32,
+        tint: D2D1_COLOR_F,
+        _s: &Settings,
+        alignment: DWRITE_TEXT_ALIGNMENT,
+    ) -> Result<()> {
         unsafe {
             let cached = self
                 .formats
                 .borrow()
                 .iter()
-                .find(|(family, weight, bits, _)| {
-                    family == &s.typography.font_family
-                        && *weight == s.typography.font_weight
-                        && *bits == size.to_bits()
-                })
-                .map(|(_, _, _, format)| format.clone());
+                .find(|(bits, _)| *bits == size.to_bits())
+                .map(|(_, format)| format.clone());
             let format = if let Some(format) = cached {
                 format
             } else {
-                let family: Vec<u16> = s
-                    .typography
-                    .font_family
-                    .encode_utf16()
-                    .chain(Some(0))
-                    .collect();
                 let format = self.write.CreateTextFormat(
-                    windows::core::PCWSTR(family.as_ptr()),
-                    sirenuse_win::fonts::collection(&family),
-                    DWRITE_FONT_WEIGHT(s.typography.font_weight as i32),
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
@@ -1092,23 +1536,12 @@ impl Renderer {
                 if formats.len() >= 12 {
                     formats.clear();
                 }
-                formats.push((
-                    s.typography.font_family.clone(),
-                    s.typography.font_weight,
-                    size.to_bits(),
-                    format.clone(),
-                ));
+                formats.push((size.to_bits(), format.clone()));
                 format
             };
-            format.SetTextAlignment(if centered {
-                DWRITE_TEXT_ALIGNMENT_CENTER
-            } else {
-                DWRITE_TEXT_ALIGNMENT_LEADING
-            })?;
+            format.SetTextAlignment(alignment)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let brush = self
-                .context
-                .CreateSolidColorBrush(&self.warm_color(if muted { 0.58 } else { 0.96 }), None)?;
+            let brush = self.context.CreateSolidColorBrush(&tint, None)?;
             let utf: Vec<u16> = text.encode_utf16().collect();
             self.context.DrawText(
                 &utf,
@@ -1136,6 +1569,8 @@ impl Renderer {
         art: Option<&[u8]>,
         time: f32,
         hover: (Option<usize>, Option<usize>),
+        audio_hover: (Option<AudioHit>, Option<AudioHit>),
+        audio_state: &AudioState,
         lyrics: Option<&Lyrics>,
         lyrics_status: &str,
     ) -> Result<()> {
@@ -1163,7 +1598,7 @@ impl Renderer {
                 self.blur = None;
                 if let Ok(img) = image::load_from_memory(bytes) {
                     let rgba = img
-                        .resize_exact(224, 224, image::imageops::FilterType::Triangle)
+                        .resize_exact(384, 384, image::imageops::FilterType::Lanczos3)
                         .to_rgba8();
                     let mut bgra = rgba.into_raw();
                     for p in bgra.chunks_exact_mut(4) {
@@ -1173,11 +1608,11 @@ impl Renderer {
                         p[1] = (p[1] as u16 * a / 255) as u8;
                         p[2] = (r as u16 * a / 255) as u8;
                     }
-                    self.art = Some(bitmap(&rt, 224, 224, Some(&bgra))?);
+                    self.art = Some(bitmap(&rt, 384, 384, Some(&bgra))?);
                     // Feather once in premultiplied space. The poster has its own cached texture.
                     for (i, p) in bgra.chunks_exact_mut(4).enumerate() {
-                        let x = (i % 224) as f32;
-                        let y = (i / 224) as f32;
+                        let x = (i % 384) as f32 * (224. / 384.);
+                        let y = (i / 384) as f32 * (224. / 384.);
                         let smooth = |f: f32| {
                             let t = f.clamp(0., 1.);
                             t * t * (3. - 2. * t)
@@ -1187,7 +1622,7 @@ impl Renderer {
                             *channel = (*channel as f32 * a).round() as u8;
                         }
                     }
-                    self.poster_art = Some(bitmap(&rt, 224, 224, Some(&bgra))?);
+                    self.poster_art = Some(bitmap(&rt, 384, 384, Some(&bgra))?);
                 }
             }
             let a = &s.appearance;
@@ -1227,7 +1662,7 @@ impl Renderer {
             self.context.Clear(Some(&color(0., 0., 0., 0.)));
             if c.w > 0.1 && c.h > 0.1 {
                 let mut shape = c.rounded();
-                let geometry: ID2D1Geometry = if s.appearance.attached && !s.behavior.floating {
+                let geometry: ID2D1Geometry = if p.state != IslandState::Cover && s.appearance.attached && !s.behavior.floating {
                     let points = notch(c);
                     let path = self.factory.CreatePathGeometry()?;
                     let sink = path.Open()?;
@@ -1367,10 +1802,14 @@ impl Renderer {
                 self.shade.SetStartPoint(Vector2 { X: c.x, Y: 0. });
                 self.shade.SetEndPoint(Vector2 { X: c.x, Y: c.h });
                 rt.FillRectangle(&shape.rect, &self.shade);
+                // Artwork must share the antialiased silhouette, including during expansion.
+                if s.appearance.show_cover_art && c.h > 140. {
+                    self.poster(&rt, c, ((c.h - 140.) / 70.).clamp(0., 1.))?;
+                }
                 rt.PopLayer();
                 self.rim.SetStartPoint(Vector2 { X: c.x, Y: 0. });
                 self.rim.SetEndPoint(Vector2 { X: c.x, Y: c.h });
-                if !s.appearance.attached || s.behavior.floating {
+                if p.state == IslandState::Cover || !s.appearance.attached || s.behavior.floating {
                     rt.DrawGeometry(&geometry, &self.rim, 1., None);
                 }
                 if self.dwell > 0. && p.state == IslandState::ThinLip {
@@ -1389,7 +1828,13 @@ impl Renderer {
                 {
                     self.content = p.state;
                 }
+                let wrapping = p.state == IslandState::Cover;
+                if wrapping && c.h <= 140. {
+                    self.content = IslandState::Cover;
+                }
                 let drawer = self.content == IslandState::ExpandedDrawer;
+                let side = album_side(s);
+                let compact = ((120. - c.w) / (120. - side - 2. * COVER_INSET)).clamp(0., 1.);
                 let fade = if drawer {
                     ((c.h - 140.) / 70.).clamp(0., 1.)
                 } else {
@@ -1411,11 +1856,10 @@ impl Renderer {
                 if drawer && c.h > 140. {
                     rt.PushAxisAlignedClip(&rect(c.x, 0., c.w, c.h), D2D1_ANTIALIAS_MODE_ALIASED);
                     let left = if s.appearance.show_cover_art {
-                        self.poster(&rt, c)?;
                         self.header(
                             &rt,
                             &track.title,
-                            rect(c.x + 14., 115., 116., 24.),
+                            rect(c.x + 20., 113., 108., 24.),
                             14.,
                             false,
                             s,
@@ -1423,7 +1867,7 @@ impl Renderer {
                         self.header(
                             &rt,
                             &track.artist,
-                            rect(c.x + 14., 139., 116., 18.),
+                            rect(c.x + 20., 137., 108., 18.),
                             11.,
                             true,
                             s,
@@ -1448,14 +1892,14 @@ impl Renderer {
                         )?;
                         18.
                     };
-                    self.dots(&rt, c.x + 310., 34.);
+                    self.dots(&rt, c.x + 276., 34.);
                     let mut shown = false;
                     if let Some(lyrics) = lyrics {
                         let mut preview = s.clone();
                         preview.typography.line_spacing = 0.90;
                         preview.typography.single_line = false;
                         preview.typography.bg_vocals = false;
-                        let left = if left > 100. { 134. } else { left };
+                        let left = if left > 100. { 150. } else { left };
                         let area = rect(c.x + left, 46., 452. - left, 118.);
                         if let Some(index) = lyrics::active(lyrics, effective) {
                             preview.typography.font_size = self.cinematic_size(
@@ -1481,7 +1925,7 @@ impl Renderer {
                     if s.appearance.show_waveform {
                         self.waveform(&rt, c.x + 234., 223., playing);
                     }
-                    self.controls(&rt, c, hover, playing)?;
+                    self.controls(&rt, c, hover, playing, audio_state)?;
                     let bar = Capsule {
                         x: if self.idle { c.x } else { c.x + SCRUB_LEFT },
                         y: if self.idle { c.h - 5. } else { SCRUB_Y },
@@ -1532,6 +1976,10 @@ impl Renderer {
                     }
                     if self.menu {
                         self.overflow(&rt, c, hover, s)?;
+                    }
+                    if c.w > DRAWER_W + 4. {
+                        let tab_alpha = ((c.w - DRAWER_W - 8.) / 140.).clamp(0., 1.);
+                        self.audio_tab(&rt, c, s, tab_alpha, audio_state, audio_hover)?;
                     }
                     rt.PopAxisAlignedClip();
                 } else if c.h > 22.
@@ -1584,7 +2032,7 @@ impl Renderer {
                     let mut desired =
                         fitted(cap, cap.w - available + text_width + 4., text_height + 16.);
                     // A taller lyric must not change the wrap width by growing its cover.
-                    let cover_size = (s.appearance.cover_art_size as f32).min(cap.h - 16.);
+                    let cover_size = album_side(s);
                     desired.h = desired.h.min(256.);
                     self.desired_pill = Some(desired);
                     // The glyph layout belongs to the destination, never the in-flight mask.
@@ -1597,7 +2045,7 @@ impl Renderer {
                     );
                     view.bottom = desired.h - 8.;
                     view.right -= self.indicators.width();
-                    if s.appearance.show_cover_art {
+                    if s.appearance.show_cover_art && !wrapping && (!s.behavior.floating || c.w >= 120.) {
                         let z = cover_size.min(c.h - 12.);
                         self.cover(&rt, rect(c.x + 14., (c.h - z) / 2., z, z))?;
                     }
@@ -1635,6 +2083,16 @@ impl Renderer {
                 if fading {
                     rt.PopLayer();
                 }
+                // Slide the existing artwork inward as the shell closes around it.
+                let unfolding = s.behavior.floating && c.w >= side + 2. * COVER_INSET && (p.state == IslandState::ExpandedDrawer && self.art.is_some()
+                    || compact > 0. && matches!(p.state, IslandState::LyricsPill | IslandState::SongPeek));
+                if (wrapping || unfolding) && c.h > 10. && c.h <= 140. && c.w > 10. {
+                    let z = side.min(c.h - 10.).min(c.w - 10.);
+                    let inset = (14. + (COVER_INSET - 14.) * compact).min((c.w - z) * 0.5);
+                    if self.art.is_some() {
+                        self.cover(&rt, rect(c.x + inset, (c.h - z) * 0.5, z, z))?;
+                    }
+                }
             }
             self.context.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
@@ -1642,15 +2100,15 @@ impl Renderer {
             Ok(())
         }
     }
-    fn poster(&self, rt: &ID2D1RenderTarget, c: Capsule) -> Result<()> {
+    fn poster(&self, rt: &ID2D1RenderTarget, c: Capsule, opacity: f32) -> Result<()> {
         if let Some(art) = &self.poster_art {
             unsafe {
                 rt.DrawBitmap(
                     art,
                     Some(&rect(c.x, 0., 156., 256.)),
-                    1.,
+                    opacity,
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    Some(&rect(8., 0., 137., 224.)),
+                    Some(&rect(14., 0., 234., 384.)),
                 );
             }
         }
@@ -2000,6 +2458,10 @@ mod tests {
             ReleaseDC(None, dc);
             value
         };
+        let mut artwork = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(64, 64, |x, y| {
+            image::Rgba([(x * 4) as u8, (y * 4) as u8, 160, 255])
+        })).write_to(&mut artwork, image::ImageFormat::Png).unwrap();
         let baseline = pixel(600, 326);
         let margin = pixel(355, 480);
         for state in [
@@ -2008,11 +2470,12 @@ mod tests {
             IslandState::SongPeek,
             IslandState::ExpandedDrawer,
             IslandState::ThinLip,
+            IslandState::Cover,
         ] {
             let output = PolicyOutput {
                 state,
                 target_opacity: 1.,
-                click_through: !matches!(state, IslandState::ExpandedDrawer | IslandState::ThinLip),
+                click_through: !matches!(state, IslandState::ExpandedDrawer | IslandState::ThinLip | IslandState::Cover),
                 next_timer_ms: None,
             };
             for _ in 0..100 {
@@ -2037,7 +2500,7 @@ mod tests {
                         4000,
                         0,
                         None,
-                        None,
+                        Some(artwork.get_ref()),
                         0.,
                     )
                     .unwrap();
@@ -2069,6 +2532,10 @@ mod tests {
                     assert_eq!(hit(355, 480), backing);
                     assert_eq!(hit(371, 306), backing, "rounded corner must pass input");
                 }
+                IslandState::Cover => {
+                    assert_eq!(hit(600, 330), island.hwnd);
+                    assert_eq!(hit(560, 330), backing);
+                }
                 IslandState::ThinLip => {
                     assert_eq!(hit(600, 301), island.hwnd);
                     assert_eq!(hit(600, 320), backing);
@@ -2080,7 +2547,7 @@ mod tests {
                 "transparent canvas must not show a black box"
             );
             if let Ok(directory) = std::env::var("SIRENUSE_CAPTURE") {
-                if matches!(state, IslandState::LyricsPill | IslandState::ExpandedDrawer) {
+                if matches!(state, IslandState::LyricsPill | IslandState::ExpandedDrawer | IslandState::Cover) {
                     let image = unsafe {
                         use windows::Win32::Graphics::Gdi::*;
                         let dc = GetDC(None);
@@ -2170,6 +2637,7 @@ mod tests {
             settings.appearance.backdrop = backdrop;
             for state in [
                 IslandState::ThinLip,
+                IslandState::Cover,
                 IslandState::LyricsPill,
                 IslandState::SongPeek,
                 IslandState::ExpandedDrawer,
@@ -2180,7 +2648,7 @@ mod tests {
                     target_opacity: 1.,
                     click_through: !matches!(
                         state,
-                        IslandState::ThinLip | IslandState::ExpandedDrawer
+                        IslandState::ThinLip | IslandState::Cover | IslandState::ExpandedDrawer
                     ),
                     next_timer_ms: None,
                 };
@@ -2206,6 +2674,17 @@ mod tests {
                         SendMessageW(island.hwnd, WM_MOUSEACTIVATE, None, None).0,
                         MA_NOACTIVATE as isize
                     );
+                    if state == IslandState::Cover {
+                        assert_eq!(island.current.w, island.current.h);
+                        assert_eq!(island.current.w, album_side(&settings) + 2. * COVER_INSET);
+                        SendMessageW(island.hwnd, WM_LBUTTONDOWN, None, None);
+                        assert!(island.input.cover_press.is_some());
+                        SendMessageW(island.hwnd, WM_LBUTTONUP, None, None);
+                        assert!(island.actions().is_empty());
+                        SendMessageW(island.hwnd, WM_LBUTTONDBLCLK, None, None);
+                        SendMessageW(island.hwnd, WM_LBUTTONUP, None, None);
+                        assert_eq!(island.actions(), vec![Action::Toggle]);
+                    }
                     let x = island.origin.0 + (island.current.x + island.current.w / 2.) as i32;
                     let y = island.origin.1 + (island.current.y + island.current.h / 2.) as i32;
                     let point = LPARAM(((y as u32 & 65535) << 16 | x as u32 & 65535) as isize);
@@ -2290,7 +2769,8 @@ mod tests {
             Action::Fullscreen,
             Action::MiniPlayer,
             Action::Audio,
-            Action::Fullscreen,
+            Action::Audio,
+            Action::ToggleDock,
             Action::RefetchLyrics,
             Action::Settings,
         ]
@@ -2367,5 +2847,226 @@ mod tests {
         }
         assert!(!island.scrubbing());
         assert_eq!(island.actions(), vec![Action::Seek(1.)]);
+    }
+
+    #[test]
+    fn audio_tab_layout_and_hit_tests() {
+        let base = target(IslandState::ExpandedDrawer, &Settings::default());
+        let open = Capsule {
+            w: base.w + AUDIO_TAB_W,
+            ..base
+        };
+        let layout = AudioTabLayout::compute(open);
+        assert_eq!(layout.divider_x, open.x + DRAWER_W);
+        // Closed width rejects audio hits.
+        assert_eq!(
+            layout.hit_test(
+                base,
+                (layout.mute_btn.left + layout.mute_btn.right) * 0.5,
+                (layout.mute_btn.top + layout.mute_btn.bottom) * 0.5,
+                true,
+                3,
+                0
+            ),
+            None
+        );
+        // Open width hits mute, slider, and scrolled output rows.
+        assert_eq!(
+            layout.hit_test(
+                open,
+                (layout.mute_btn.left + layout.mute_btn.right) * 0.5,
+                (layout.mute_btn.top + layout.mute_btn.bottom) * 0.5,
+                true,
+                6,
+                0
+            ),
+            Some(AudioHit::Mute)
+        );
+        assert_eq!(
+            layout.hit_test(
+                open,
+                (layout.slider_track.left + layout.slider_track.right) * 0.5,
+                (layout.slider_track.top + layout.slider_track.bottom) * 0.5,
+                true,
+                6,
+                0
+            ),
+            Some(AudioHit::Slider)
+        );
+        assert_eq!(layout.slider_value(layout.slider_track.left - 10.), 0.);
+        assert_eq!(layout.slider_value(layout.slider_track.right + 10.), 1.);
+        let mid = (layout.slider_track.left + layout.slider_track.right) * 0.5;
+        assert!((layout.slider_value(mid) - 0.5).abs() < 1e-4);
+        let row0 = layout.output_row(0, true);
+        assert_eq!(
+            layout.hit_test(
+                open,
+                (row0.left + row0.right) * 0.5,
+                (row0.top + row0.bottom) * 0.5,
+                true,
+                6,
+                2
+            ),
+            Some(AudioHit::Output(2))
+        );
+        // Unavailable volume disables mute and slider targets.
+        assert_eq!(
+            layout.hit_test(
+                open,
+                (layout.mute_btn.left + layout.mute_btn.right) * 0.5,
+                (layout.mute_btn.top + layout.mute_btn.bottom) * 0.5,
+                false,
+                6,
+                0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn clamp_drawer_center_keeps_right_audio_tab_on_screen() {
+        let s = Settings::default();
+        let base = target(IslandState::ExpandedDrawer, &s);
+        let open = Capsule {
+            w: base.w + AUDIO_TAB_W,
+            ..base
+        };
+        // Centered on 1920px display needs no shift.
+        assert_eq!(clamp_drawer_center(960, open, &s, 1., 0, 1920), 960);
+        // Floating flush to right edge shifts left by AUDIO_TAB_W so right edge stays at 1920.
+        let right_edge_center = 1920 - (DRAWER_W * 0.5) as i32;
+        let clamped = clamp_drawer_center(right_edge_center, open, &s, 1., 0, 1920);
+        assert_eq!(clamped, right_edge_center - AUDIO_TAB_W as i32);
+        // Negative-origin secondary monitor clamps inside [-1920, 0].
+        let sec_center = -(DRAWER_W * 0.5) as i32;
+        assert_eq!(
+            clamp_drawer_center(sec_center, open, &s, 1., -1920, 0),
+            sec_center - AUDIO_TAB_W as i32
+        );
+    }
+
+    #[test]
+    fn audio_side_tab_extends_right_handles_controls_and_closes_on_unhover() {
+        let mut island = Island::new().unwrap();
+        let settings = Settings::default();
+        island.configure(&settings, (0, 0, 1920), 96).unwrap();
+        let drawer_out = PolicyOutput {
+            state: IslandState::ExpandedDrawer,
+            target_opacity: 1.,
+            click_through: false,
+            next_timer_ms: None,
+        };
+        for _ in 0..100 {
+            island.update(drawer_out, &settings, Duration::from_millis(33));
+        }
+        let base_capsule = island.current;
+        assert!(!island.audio_open());
+
+        island.set_audio_state(AudioState {
+            volume_available: true,
+            level: 0.5,
+            muted: false,
+            outputs: (0..6)
+                .map(|i| sirenuse_win::audio::AudioOutput {
+                    id: format!("dev-{i}"),
+                    name: format!("Speaker {i}"),
+                })
+                .collect(),
+            selected_id: Some("dev-0".into()),
+        });
+
+        let click = |x: f32, y: f32| LPARAM(((y as u32) << 16 | x as u32 & 65535) as isize);
+        let (sx, sy, sw, sh, _) = BUTTONS[SPEAKER];
+        let sp = click(
+            island.current.x + sx + sw / 2.,
+            island.current.y + sy + sh / 2.,
+        );
+        unsafe {
+            SendMessageW(island.hwnd, WM_LBUTTONDOWN, None, Some(sp));
+            SendMessageW(island.hwnd, WM_LBUTTONUP, None, Some(sp));
+        }
+        assert!(island.audio_open());
+        assert_eq!(island.actions(), vec![Action::Audio]);
+
+        for _ in 0..100 {
+            island.update(drawer_out, &settings, Duration::from_millis(33));
+        }
+        // Extended to the RIGHT while keeping left edge anchored.
+        assert!((island.current.x - base_capsule.x).abs() < 0.01);
+        assert!((island.current.w - (base_capsule.w + AUDIO_TAB_W)).abs() < 0.01);
+
+        // Render with audio side tab open.
+        island
+            .render(
+                &settings,
+                drawer_out,
+                &Track {
+                    title: "Audio Tab Test".into(),
+                    artist: "Sirenuse".into(),
+                    duration_ms: 180000,
+                    ..Default::default()
+                },
+                PlaybackStatus::Playing,
+                10000,
+                0,
+                None,
+                None,
+                0.,
+            )
+            .unwrap();
+
+        // Hit-test mute, slider drag, and output click inside the side tab.
+        let layout = AudioTabLayout::compute(island.current);
+        let mute_pt = click(
+            (layout.mute_btn.left + layout.mute_btn.right) * 0.5,
+            island.current.y + (layout.mute_btn.top + layout.mute_btn.bottom) * 0.5,
+        );
+        unsafe {
+            SendMessageW(island.hwnd, WM_LBUTTONDOWN, None, Some(mute_pt));
+            SendMessageW(island.hwnd, WM_LBUTTONUP, None, Some(mute_pt));
+        }
+        assert_eq!(island.actions(), vec![Action::ToggleMute]);
+
+        let slider_mid = click(
+            (layout.slider_track.left + layout.slider_track.right) * 0.5,
+            island.current.y + (layout.slider_track.top + layout.slider_track.bottom) * 0.5,
+        );
+        unsafe {
+            SendMessageW(island.hwnd, WM_LBUTTONDOWN, None, Some(slider_mid));
+            assert!(island.scrubbing());
+            SendMessageW(island.hwnd, WM_LBUTTONUP, None, Some(slider_mid));
+        }
+        assert!(!island.scrubbing());
+        assert!(island
+            .actions()
+            .iter()
+            .any(|a| matches!(a, Action::SetVolume(v) if (*v - 0.5).abs() < 0.05)));
+
+        let row1 = layout.output_row(1, true);
+        let row_pt = click(
+            (row1.left + row1.right) * 0.5,
+            island.current.y + (row1.top + row1.bottom) * 0.5,
+        );
+        unsafe {
+            SendMessageW(island.hwnd, WM_LBUTTONDOWN, None, Some(row_pt));
+            SendMessageW(island.hwnd, WM_LBUTTONUP, None, Some(row_pt));
+        }
+        assert_eq!(island.actions(), vec![Action::SelectAudioOutput(1)]);
+
+        // Unhovering collapses drawer and resets audio side tab so re-hover starts closed.
+        let pill_out = PolicyOutput {
+            state: IslandState::LyricsPill,
+            target_opacity: 1.,
+            click_through: true,
+            next_timer_ms: None,
+        };
+        island.update(pill_out, &settings, Duration::from_millis(33));
+        assert!(!island.audio_open());
+
+        for _ in 0..100 {
+            island.update(drawer_out, &settings, Duration::from_millis(33));
+        }
+        assert!(!island.audio_open());
+        assert!((island.current.w - base_capsule.w).abs() < 0.01);
     }
 }

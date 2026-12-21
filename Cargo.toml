@@ -83,3 +83,6 @@ tokio.workspace = true
 serde_json.workspace = true
 windows.workspace = true
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[build-dependencies]
+image = { workspace = true, features = ["ico"] }

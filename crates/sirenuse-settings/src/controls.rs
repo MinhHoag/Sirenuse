@@ -1,62 +1,86 @@
 use super::*;
 use egui::{Align2, FontId, Rect, Sense, Ui, pos2, vec2};
 
-pub const PAGES: [(&str, &str, &str); 9] = [
+pub const PAGE_ISLAND: usize = 0;
+pub const PAGE_MINI: usize = 1;
+pub const PAGE_FULLSCREEN: usize = 2;
+pub const PAGE_STYLES: usize = 3;
+pub const PAGE_TEXT: usize = 4;
+pub const PAGE_EFFECTS: usize = 5;
+pub const PAGE_LYRICS: usize = 6;
+pub const PAGE_SOURCES: usize = 7;
+pub const PAGE_GENERAL: usize = 8;
+pub const PAGE_ADVANCED: usize = 9;
+
+pub const PAGES: [(&str, &str, &str); 10] = [
     (
-        "Styles",
-        "Styles",
-        "Choose a look, then adjust the background and colors.",
+        "Island",
+        "Island",
+        "Choose where the island appears, its shape and how controls open.",
+    ),
+    (
+        "Mini player",
+        "Mini player",
+        "Customize the compact floating player window, artwork and lyrics.",
     ),
     (
         "Full screen",
         "Full screen",
-        "Set up the lyrics player and choose what happens in games and videos.",
+        "Set up the full screen stage layout, singers and spacing.",
+    ),
+    (
+        "Styles",
+        "Styles",
+        "Choose a look, then adjust theme, colors and background.",
     ),
     (
         "Text",
         "Text",
-        "Change the font, size and alignment of your lyrics.",
+        "Change the font, weight, color and second line across players.",
     ),
     (
         "Effects",
         "Effects",
-        "Choose how lyrics move as the song plays.",
+        "Choose how lines transition and how each word highlights.",
     ),
     (
         "Lyrics",
         "Lyrics",
-        "Fix the timing, reload a song or open a lyrics file.",
+        "Adjust timing, reload lyrics or open a local lyrics file.",
     ),
     (
         "Sources",
         "Lyric sources",
-        "Choose where to look when a song has no lyrics.",
-    ),
-    (
-        "Island",
-        "Island",
-        "Choose where the lyrics appear and how the player opens.",
-    ),
-    (
-        "Advanced",
-        "Advanced",
-        "Adjust the island dimensions, response times and performance.",
+        "Choose where to look and which timing quality to prefer.",
     ),
     (
         "General",
         "General",
-        "Manage startup, music apps and audio.",
+        "Manage startup, music apps and audio sensitivity.",
+    ),
+    (
+        "Advanced",
+        "Advanced",
+        "Adjust island dimensions, frame rate, pointer timing and browser port.",
     ),
 ];
 
 fn palette(ui: &Ui) -> Palette {
     Palette::new(ui.visuals().dark_mode)
 }
-fn green(ui: &Ui) -> Color32 {
+fn selection_blue(ui: &Ui) -> Color32 {
     if ui.visuals().dark_mode {
-        Color32::from_rgb(31, 212, 109)
+        Color32::from_rgb(94, 154, 184)
     } else {
-        Color32::from_rgb(0, 130, 68)
+        Color32::from_rgb(36, 85, 115)
+    }
+}
+
+fn selection_fill(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode {
+        Color32::from_rgb(32, 41, 45)
+    } else {
+        Color32::from_rgb(222, 230, 234)
     }
 }
 
@@ -87,7 +111,7 @@ fn tile(ui: &mut Ui, width: f32, height: f32, label: &str, selected: bool) -> (R
         )
     });
     let fill = if selected {
-        p.surface.lerp_to_gamma(green(ui), 0.15)
+        selection_fill(ui)
     } else if response.hovered() {
         p.border
     } else {
@@ -100,7 +124,7 @@ fn tile(ui: &mut Ui, width: f32, height: f32, label: &str, selected: bool) -> (R
         Stroke::new(
             1.0_f32,
             if selected || response.has_focus() {
-                green(ui)
+                selection_blue(ui)
             } else {
                 p.border
             },
@@ -119,23 +143,18 @@ fn tile(ui: &mut Ui, width: f32, height: f32, label: &str, selected: bool) -> (R
 
 pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
     let p = palette(ui);
-    let (r, response) = ui.allocate_exact_size(
-        vec2(
-            ui.available_width(),
-            ((ui.max_rect().height() - 32.) / 9.).clamp(44., 56.),
-        ),
-        Sense::click(),
-    );
+    let item_h = ((ui.max_rect().height() - 48.) / PAGES.len() as f32).clamp(36., 48.);
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), item_h), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
     });
     let painter = ui.painter();
     if selected || response.hovered() || response.has_focus() {
-        painter.rect_filled(r, 10., if selected { p.selection } else { p.card });
+        painter.rect_filled(r, 9., if selected { p.selection } else { p.card });
     }
     if selected {
         painter.rect_filled(
-            Rect::from_center_size(r.left_center(), vec2(3., 17.)),
+            Rect::from_center_size(r.left_center(), vec2(3., 16.)),
             2.,
             p.ink,
         );
@@ -145,89 +164,100 @@ pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
     } else {
         p.muted
     };
-    let c = r.center() - vec2(0., 10.);
-    let stroke = Stroke::new(1.55_f32, color);
+    let c = pos2(r.center().x, r.top() + item_h * 0.36);
+    let stroke = Stroke::new(1.45_f32, color);
     let line = |x, y, u, v| {
         painter.line_segment([c + vec2(x, y), c + vec2(u, v)], stroke);
     };
-    match [0, 8, 7, 1, 2, 3, 4, 5, 99][index.min(8)] {
-        0 => {
+    match index {
+        PAGE_ISLAND => {
             painter.rect_stroke(
-                Rect::from_center_size(c, vec2(21., 12.)),
-                6.,
+                Rect::from_center_size(c, vec2(20., 10.)),
+                5.,
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            painter.circle_filled(c - vec2(4., 0.), 2., color);
+            painter.circle_filled(c - vec2(4., 0.), 1.8, color);
         }
-        1 => {
-            for (i, h) in [3., 6., 9., 4., 2.].into_iter().enumerate() {
-                let x = i as f32 * 4. - 8.;
+        PAGE_MINI => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(18., 13.)),
+                3.,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(c + vec2(-4., 0.), vec2(5., 7.)),
+                1.5,
+                color,
+            );
+            line(1., -2., 6., -2.);
+            line(1., 2., 5., 2.);
+        }
+        PAGE_FULLSCREEN => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(20., 13.)),
+                3.,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            line(-3., -6., -3., 6.);
+            line(1., -2., 6., -2.);
+            line(1., 2., 5., 2.);
+        }
+        PAGE_STYLES => {
+            painter.circle_stroke(c - vec2(3., 1.), 5.5, stroke);
+            painter.circle_stroke(c + vec2(3., 1.), 5.5, stroke);
+        }
+        PAGE_TEXT => {
+            line(-7., -6., 7., -6.);
+            line(0., -6., 0., 6.);
+            line(-3.5, 6., 3.5, 6.);
+            line(-7., -6., -7., -3.);
+            line(7., -6., 7., -3.);
+        }
+        PAGE_EFFECTS => {
+            for (i, h) in [2.5, 5.5, 8., 4., 2.].into_iter().enumerate() {
+                let x = i as f32 * 3.8 - 7.6;
                 line(x, -h, x, h);
             }
         }
-        2 => {
-            for y in [-6., -1., 4.] {
-                line(-9., y, -1., y);
+        PAGE_LYRICS => {
+            for y in [-5., -1., 3.] {
+                line(-8., y, -1., y);
             }
-            line(5., 5., 5., -5.);
-            line(5., -5., 10., -6.);
-            painter.circle_filled(c + vec2(2., 5.), 3., color);
+            line(4., 4., 4., -4.5);
+            line(4., -4.5, 9., -5.5);
+            painter.circle_filled(c + vec2(1.5, 4.), 2.6, color);
         }
-        3 => {
-            for y in [-6., 0., 6.] {
-                painter.circle_stroke(c + vec2(-7., y), 1., stroke);
-                line(-2., y, 8., y);
-            }
-        }
-        4 => {
-            painter.add(egui::Shape::closed_line(
-                [(-6., -8.), (8., 2.), (1., 3.), (-3., 9.)]
-                    .map(|(x, y)| c + vec2(x, y))
-                    .to_vec(),
-                stroke,
-            ));
-        }
-        5 => {
-            for (x, y) in [(-4., -6.), (4., 0.), (-2., 6.)] {
-                line(-9., y, 9., y);
-                painter.circle_filled(c + vec2(x, y), 2.6, color);
+        PAGE_SOURCES => {
+            for y in [-5., 0., 5.] {
+                painter.circle_stroke(c + vec2(-6.5, y), 1., stroke);
+                line(-2., y, 7.5, y);
             }
         }
-        8 => {
+        PAGE_GENERAL => {
             painter.rect_stroke(
-                Rect::from_center_size(c, vec2(22., 15.)),
-                3.,
+                Rect::from_center_size(c - vec2(0., 1.5), vec2(18., 12.)),
+                2.5,
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            line(-3., -7., -3., 7.);
-            line(1., -2., 7., -2.);
-            line(1., 2., 6., 2.);
-        }
-        7 => {
-            line(-8., -7., 8., -7.);
-            line(0., -7., 0., 8.);
-            line(-4., 8., 4., 8.);
-            line(-8., -7., -8., -3.);
-            line(8., -7., 8., -3.);
+            line(0., 4.5, 0., 7.);
+            line(-4.5, 7., 4.5, 7.);
         }
         _ => {
-            painter.rect_stroke(
-                Rect::from_center_size(c - vec2(0., 2.), vec2(20., 14.)),
-                3.,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            line(0., 5., 0., 8.);
-            line(-5., 8., 5., 8.);
+            for (x, y) in [(-4., -5.), (4., 0.), (-2., 5.)] {
+                line(-8., y, 8., y);
+                painter.circle_filled(c + vec2(x, y), 2.3, color);
+            }
         }
     }
     painter.text(
-        r.center_bottom() - vec2(0., 13.),
+        pos2(r.center().x, r.bottom() - 9.),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(12.),
+        FontId::proportional(11.5),
         color,
     );
     response.clicked()
@@ -245,7 +275,7 @@ pub fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
     });
     let track = Rect::from_center_size(r.right_center() - vec2(19., 0.), vec2(38., 22.));
     let t = ui.ctx().animate_bool(response.id, *value);
-    let fill = Color32::from_gray(if p.dark { 87 } else { 142 }).lerp_to_gamma(green(ui), t);
+    let fill = Color32::from_gray(if p.dark { 87 } else { 142 }).lerp_to_gamma(selection_blue(ui), t);
     ui.painter().rect_filled(track, 11., fill);
     if response.hovered() || response.has_focus() {
         ui.painter().rect_stroke(
@@ -284,13 +314,13 @@ pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, choi
                         .stroke(Stroke::new(
                             1.0_f32,
                             if *value == v {
-                                green(ui)
+                                selection_blue(ui)
                             } else {
                                 palette(ui).border
                             },
                         ))
                         .fill(if *value == v {
-                            palette(ui).surface.lerp_to_gamma(green(ui), 0.13)
+                            selection_fill(ui)
                         } else {
                             palette(ui).surface
                         }),
@@ -447,7 +477,7 @@ pub fn animation_choices(ui: &mut Ui, chosen: &mut WordAnimation) {
                 }
                 let c = r.center_top() + vec2(0., 21.);
                 let ink = if *chosen == mode {
-                    green(ui)
+                    selection_blue(ui)
                 } else {
                     palette(ui).ink
                 };
@@ -636,19 +666,6 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             .layout_no_wrap(format!("{word} "), font.clone(), color)
             .size()
             .x;
-        if t.glow > 0 && pulse > 0. {
-            for i in 0..8 {
-                let angle = i as f32 * std::f32::consts::FRAC_PI_4;
-                let offset = vec2(angle.cos(), angle.sin()) * (1. + t.glow as f32);
-                p.text(
-                    pos + offset,
-                    Align2::LEFT_CENTER,
-                    word,
-                    font.clone(),
-                    color.gamma_multiply(pulse * 0.04 * t.glow as f32),
-                );
-            }
-        }
         let scale = if !t.reduced_motion && t.word_animation == Pop {
             1. + 0.1 * pulse
         } else {
@@ -666,6 +683,7 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
             font.clone(),
             color.gamma_multiply(dim),
         );
+        let progress = progress + 0.175 * t.glow.min(2) as f32 * progress * (1. - progress);
         let fraction = if t.word_animation == Typewriter {
             (progress * word.len() as f32).ceil() / word.len() as f32
         } else {
@@ -718,6 +736,461 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     }
 }
 
+/// Live multiline animated lyrics preview for the Effects page.
+pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
+    const LINES: [&str; 4] = [
+        "Hold the silence in the dark",
+        "Let the music carry on",
+        "Every chorus finds a spark",
+        "Until the morning light is drawn",
+    ];
+    const MOTION_NAMES: [&str; 12] = [
+        "Slide",
+        "Fade",
+        "Flow",
+        "Spring",
+        "Cinematic",
+        "Wheel",
+        "Swipe",
+        "Zoom",
+        "Flip",
+        "Depth",
+        "Cascade",
+        "Scale",
+    ];
+
+    let a = &settings.appearance;
+    let t = &settings.typography;
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 156.), Sense::hover());
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+
+    let time = ui.input(|i| i.time) as f32;
+    let accent = match a.accent {
+        AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
+        _ => Color32::from_rgb(56, 194, 166),
+    };
+    let p = ui.painter_at(area);
+    let pal = palette(ui);
+    let bg_base = Color32::from_gray(14).lerp_to_gamma(accent, 0.24 * (1. - a.darkening));
+    p.rect(
+        area,
+        12.,
+        bg_base,
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let stage = area.shrink2(vec2(18., 14.));
+    let stage_clip = p.with_clip_rect(Rect::from_min_max(
+        stage.min,
+        pos2(stage.max.x, area.bottom() - 26.),
+    ));
+
+    let line_dur = 2.4_f32;
+    let cycle = if t.reduced_motion {
+        1.45
+    } else {
+        time / line_dur
+    };
+    let active_idx = (cycle.floor() as usize) % LINES.len();
+    let prev_idx = (active_idx + LINES.len() - 1) % LINES.len();
+    let next_idx = (active_idx + 1) % LINES.len();
+    let line_frac = if t.reduced_motion {
+        1.0
+    } else {
+        cycle.fract()
+    };
+    let raw_t = if t.reduced_motion {
+        1.0
+    } else {
+        (line_frac * line_dur / 0.56).clamp(0.0, 1.0)
+    };
+    let eased = match t.line_motion {
+        3 | 11 => {
+            if raw_t >= 1.0 {
+                1.0
+            } else {
+                (1.0 - (-6.0 * raw_t).exp() * (raw_t * 10.5).cos()).clamp(0.0, 1.12)
+            }
+        }
+        2 => 1.0 - (1.0 - raw_t).powi(3),
+        _ => 1.0 - (1.0 - raw_t).powi(2),
+    };
+    let rem = 1.0 - eased;
+
+    let single_focus = matches!(t.line_motion, 4 | 6 | 7 | 8 | 10);
+    let face = preview_face(&p, &t.font_family);
+    let color = match t.text_color {
+        TextColorMode::White => Color32::WHITE,
+        TextColorMode::AccentTint => accent.lerp_to_gamma(Color32::WHITE, 0.65),
+        TextColorMode::AlbumGradient => accent,
+    };
+
+    let center_y = stage.top() + (stage.height() - 22.) * 0.5;
+    let base_size = if single_focus { 22.0_f32 } else { 18.0_f32 };
+    let row_gap = 29.0_f32;
+    let scroll_y = if !single_focus && matches!(t.line_motion, 0 | 2 | 3 | 5 | 9) {
+        rem * row_gap
+    } else {
+        0.0
+    };
+
+    let aligned_x = |w: f32| match t.text_align {
+        TextAlign::Left => stage.left(),
+        TextAlign::Center => stage.center().x - w * 0.5,
+        TextAlign::Right => stage.right() - w,
+    };
+
+    if !single_focus {
+        for (line_text, base_y, base_alpha, stagger) in [
+            (LINES[prev_idx], center_y - row_gap, 0.42_f32, 0.0_f32),
+            (LINES[next_idx], center_y + row_gap, 0.42_f32, 0.12_f32),
+        ] {
+            let mut size = base_size * 0.78;
+            if t.line_motion == 5 {
+                size *= 0.88;
+            } else if t.line_motion == 9 {
+                size *= 0.82;
+            }
+            let font = FontId::new(size, face.clone());
+            let w = stage_clip
+                .layout_no_wrap(line_text.into(), font.clone(), color)
+                .size()
+                .x;
+            let scale_fit = (stage.width() / w.max(1.)).min(1.);
+            let font = FontId::new(size * scale_fit, face.clone());
+            let fit_w = stage_clip
+                .layout_no_wrap(line_text.into(), font.clone(), color)
+                .size()
+                .x;
+            let wave_dx = if t.line_motion == 2 {
+                rem * 12. * (1.0 - stagger)
+            } else {
+                0.0
+            };
+            let fade = if t.line_motion == 1 {
+                base_alpha * (0.45 + 0.55 * eased.clamp(0., 1.))
+            } else {
+                base_alpha
+            };
+            let x = aligned_x(fit_w) + wave_dx;
+            let y = base_y + scroll_y;
+            stage_clip.text(
+                pos2(x, y),
+                Align2::LEFT_CENTER,
+                line_text,
+                font,
+                Color32::WHITE.gamma_multiply(fade),
+            );
+        }
+    }
+
+    let active_text = LINES[active_idx];
+    let mut active_scale = match t.line_motion {
+        4 => 1.0 - 0.08 * rem,
+        5 => 1.0 - 0.14 * rem.clamp(0., 1.),
+        7 => 1.0 - 0.28 * rem.clamp(0., 1.),
+        8 => 0.35 + 0.65 * eased.clamp(0., 1.),
+        9 => 1.0 - 0.22 * rem.clamp(0., 1.),
+        11 => 0.85 + 0.15 * eased,
+        _ => 1.0,
+    };
+    let active_dx = match t.line_motion {
+        6 => rem.clamp(0., 1.) * 54.,
+        _ => 0.0,
+    };
+    let active_dy = match t.line_motion {
+        4 => rem.clamp(0., 1.) * 12.,
+        8 => -rem.clamp(0., 1.) * 8.,
+        9 => rem.clamp(0., 1.) * 8.,
+        _ => 0.0,
+    };
+    let active_fade = if matches!(t.line_motion, 1 | 4 | 6 | 7 | 8 | 9 | 10 | 11) {
+        (1.0 - rem.clamp(0., 1.) * 0.85).clamp(0.15, 1.0)
+    } else {
+        1.0
+    };
+
+    let probe_font = FontId::new(base_size * active_scale, face.clone());
+    let measured = stage_clip
+        .layout_no_wrap(active_text.into(), probe_font, color)
+        .size()
+        .x;
+    if measured > stage.width() {
+        active_scale *= stage.width() / measured;
+    }
+    let active_size = (base_size * active_scale).max(10.);
+    let active_font = FontId::new(active_size, face.clone());
+    let total_w = stage_clip
+        .layout_no_wrap(active_text.into(), active_font.clone(), color)
+        .size()
+        .x;
+    let mut x = aligned_x(total_w) + active_dx;
+    let base_y = center_y + scroll_y + active_dy;
+    let word_count = active_text.split_whitespace().count().max(1) as f32;
+    let word_phase = if t.reduced_motion {
+        1.0
+    } else {
+        ((line_frac - 0.08) / 0.84).clamp(0.0, 1.0)
+    };
+
+    for (i, word) in active_text.split_whitespace().enumerate() {
+        use WordAnimation::*;
+        let advance = stage_clip
+            .layout_no_wrap(format!("{word} "), active_font.clone(), color)
+            .size()
+            .x;
+        let cascade_t = if t.line_motion == 10 && !t.reduced_motion {
+            ((raw_t * 1.55) - i as f32 * 0.14).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let cascade_dy = (1.0 - cascade_t) * 14.0;
+        let cascade_alpha = active_fade * (0.15 + 0.85 * cascade_t);
+
+        let progress = if t.word_by_word {
+            (word_phase * word_count - i as f32).clamp(0., 1.)
+        } else {
+            1.0
+        };
+        let pulse = (progress * std::f32::consts::PI).sin();
+        let word_dy = match t.word_animation {
+            _ if t.reduced_motion => 0.,
+            Rise => active_size * 0.12 * (1. - progress),
+            Bounce => -active_size * 0.15 * pulse,
+            Wave => active_size * 0.1 * (progress * std::f32::consts::TAU).sin(),
+            _ => 0.,
+        };
+        let pos = pos2(x, base_y + cascade_dy + word_dy);
+        if t.glow > 0 && pulse > 0. {
+            for k in 0..8 {
+                let angle = k as f32 * std::f32::consts::FRAC_PI_4;
+                let offset = vec2(angle.cos(), angle.sin()) * (1. + t.glow as f32);
+                stage_clip.text(
+                    pos + offset,
+                    Align2::LEFT_CENTER,
+                    word,
+                    active_font.clone(),
+                    color.gamma_multiply(pulse * 0.045 * t.glow as f32 * cascade_alpha),
+                );
+            }
+        }
+        let word_scale = if !t.reduced_motion && t.word_animation == Pop {
+            1. + 0.08 * pulse
+        } else {
+            1.
+        };
+        let dim = if t.word_animation == Focus { 0.45 } else { 0.62 };
+        stage_clip.text(
+            pos,
+            Align2::LEFT_CENTER,
+            word,
+            active_font.clone(),
+            color.gamma_multiply(dim * cascade_alpha),
+        );
+        let fraction = if t.word_animation == Typewriter {
+            (progress * word.len() as f32).ceil() / word.len().max(1) as f32
+        } else {
+            progress
+        };
+        let mut word_clip = Rect::from_min_max(stage.min, pos2(stage.max.x, area.bottom() - 26.));
+        word_clip.max.x = (x + advance * fraction).min(word_clip.max.x);
+        p.with_clip_rect(word_clip).text(
+            pos,
+            Align2::LEFT_CENTER,
+            word,
+            FontId::new(active_size * word_scale, face.clone()),
+            color.gamma_multiply(cascade_alpha),
+        );
+        x += advance;
+    }
+
+    let motion_name = MOTION_NAMES
+        .get(t.line_motion as usize)
+        .copied()
+        .unwrap_or("Slide");
+    let word_name = if t.reduced_motion {
+        "Reduced motion"
+    } else if !t.word_by_word {
+        "Line highlight"
+    } else {
+        match t.word_animation {
+            WordAnimation::Fill => "Fill",
+            WordAnimation::Glow => "Glow",
+            WordAnimation::Pop => "Pop",
+            WordAnimation::Rise => "Rise",
+            WordAnimation::Karaoke => "Karaoke",
+            WordAnimation::Focus => "Focus",
+            WordAnimation::Bounce => "Bounce",
+            WordAnimation::Wave => "Wave",
+            WordAnimation::Typewriter => "Typewriter",
+        }
+    };
+    p.text(
+        area.center_bottom() - vec2(0., 13.),
+        Align2::CENTER_CENTER,
+        format!("{motion_name}   /   {word_name}"),
+        FontId::proportional(11.5),
+        Color32::from_white_alpha(190),
+    );
+    if !t.reduced_motion && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if a.low_power { 67 } else { 33 }));
+    }
+}
+
+/// Live preview card for the Mini player page.
+pub fn mini_sample(ui: &mut Ui, settings: &Settings) {
+    let a = &settings.appearance;
+    let t = &settings.typography;
+    let m = &settings.mini;
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 144.), Sense::hover());
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+    let p = ui.painter_at(area);
+    let pal = palette(ui);
+    p.rect_filled(
+        area,
+        11.,
+        if ui.visuals().dark_mode {
+            Color32::from_gray(52)
+        } else {
+            Color32::from_gray(214)
+        },
+    );
+    let accent = match a.accent {
+        AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
+        _ => Color32::from_rgb(56, 194, 166),
+    };
+    let card_w = (area.width() - 48.).min(268.);
+    let card_h = 112.;
+    let card = Rect::from_center_size(area.center() - vec2(0., 4.), vec2(card_w, card_h));
+    let bg = Color32::from_gray(16).lerp_to_gamma(accent, 0.24 * (1. - a.darkening));
+    p.rect(
+        card,
+        12.,
+        bg,
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let art_w = if m.show_lyrics { card.width() * 0.42 } else { card.width() };
+    let art_rect = Rect::from_min_size(card.min, vec2(art_w, card.height()));
+    let c = art_rect.center() - vec2(0., 8.);
+    match m.artwork_style {
+        MiniArtworkStyle::Poster => {
+            gradient(&p, art_rect.shrink(4.), accent);
+        }
+        MiniArtworkStyle::Framed => {
+            let side = (art_w - 28.).min(58.);
+            let r = Rect::from_center_size(c, vec2(side, side));
+            gradient(&p, r, accent);
+            p.rect_stroke(r, 6., Stroke::new(1.0_f32, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
+        }
+        MiniArtworkStyle::Vinyl => {
+            let rad = (art_w * 0.34).min(29.);
+            p.circle_filled(c, rad, Color32::from_gray(24));
+            p.circle_stroke(c, rad * 0.72, Stroke::new(1.0_f32, Color32::from_white_alpha(45)));
+            p.circle_filled(c, rad * 0.32, accent);
+            p.circle_filled(c, 3., Color32::from_gray(16));
+        }
+    }
+
+    if m.show_lyrics {
+        let lrect = Rect::from_min_max(
+            pos2(art_rect.right() + 6., card.top() + 14.),
+            pos2(card.right() - 10., card.bottom() - 28.),
+        );
+        let lp = p.with_clip_rect(lrect);
+        let face = preview_face(&p, &t.font_family);
+        let active_sz = ((t.mini_font_size as f32) * 0.62).clamp(10., 16.);
+        let (x, anchor) = match t.text_align {
+            TextAlign::Left => (lrect.left(), Align2::LEFT_CENTER),
+            TextAlign::Center => (lrect.center().x, Align2::CENTER_CENTER),
+            TextAlign::Right => (lrect.right(), Align2::RIGHT_CENTER),
+        };
+        if m.show_surrounding_lines {
+            lp.text(
+                pos2(x, lrect.center().y - active_sz * 1.15),
+                anchor,
+                "Hold the silence",
+                FontId::new(active_sz * 0.78, face.clone()),
+                Color32::from_white_alpha(110),
+            );
+            lp.text(
+                pos2(x, lrect.center().y + active_sz * 1.15),
+                anchor,
+                "Until the morning",
+                FontId::new(active_sz * 0.78, face.clone()),
+                Color32::from_white_alpha(110),
+            );
+        }
+        lp.text(
+            pos2(x, lrect.center().y),
+            anchor,
+            "Let the music play",
+            FontId::new(active_sz, face),
+            Color32::WHITE,
+        );
+    }
+
+    if m.always_on_top {
+        p.circle_filled(card.left_top() + vec2(12., 12.), 3.5, selection_blue(ui));
+    }
+    p.text(
+        pos2(card.left() + 10., card.bottom() - 18.),
+        Align2::LEFT_CENTER,
+        "Sirenuse",
+        FontId::proportional(11.),
+        Color32::WHITE,
+    );
+    if m.show_progress_bar {
+        let bar_y = card.bottom() - 3.;
+        p.rect_filled(
+            Rect::from_min_max(pos2(card.left() + 8., bar_y), pos2(card.left() + card.width() * 0.58, bar_y + 2.)),
+            1.,
+            Color32::from_white_alpha(210),
+        );
+    }
+    p.text(
+        area.center_bottom() - vec2(0., 10.),
+        Align2::CENTER_CENTER,
+        format!(
+            "{}   /   {} px text",
+            if m.always_on_top { "Pinned on top" } else { "Normal window" },
+            t.mini_font_size
+        ),
+        FontId::proportional(11.5),
+        if ui.visuals().dark_mode {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(30)
+        },
+    );
+}
+
+/// Small drawings of the mini player artwork styles.
+pub fn mini_art(p: &egui::Painter, r: Rect, style: MiniArtworkStyle, ink: Color32) {
+    let soft = ink.gamma_multiply(0.45);
+    let c = r.center();
+    match style {
+        MiniArtworkStyle::Poster => {
+            gradient(p, r.shrink2(vec2(6., 2.)), ink);
+        }
+        MiniArtworkStyle::Framed => {
+            p.rect_stroke(r.shrink2(vec2(6., 2.)), 4., Stroke::new(1.1_f32, soft), egui::StrokeKind::Inside);
+            p.rect_filled(Rect::from_center_size(c, vec2(22., 22.)), 4., ink);
+        }
+        MiniArtworkStyle::Vinyl => {
+            p.circle_filled(c, 13., soft);
+            p.circle_filled(c, 4.5, ink);
+        }
+    }
+}
+
 /// Lays items out in equal columns. `item` receives the column width.
 pub fn grid(ui: &mut Ui, cols: usize, count: usize, mut item: impl FnMut(&mut Ui, usize, f32)) {
     let gap = ui.spacing().item_spacing.x;
@@ -758,7 +1231,7 @@ pub fn art_tile(
     });
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if selected {
-        p.surface.lerp_to_gamma(green(ui), 0.15)
+        selection_fill(ui)
     } else if response.hovered() {
         p.border
     } else {
@@ -772,7 +1245,7 @@ pub fn art_tile(
         Stroke::new(
             1.0_f32,
             if selected || response.has_focus() {
-                green(ui)
+                selection_blue(ui)
             } else {
                 p.border
             },
@@ -780,7 +1253,7 @@ pub fn art_tile(
         egui::StrokeKind::Inside,
     );
     let area = Rect::from_min_size(r.min + vec2(10., 10.), vec2(width - 20., art_height));
-    art(painter, area, if selected { green(ui) } else { p.ink });
+    art(painter, area, if selected { selection_blue(ui) } else { p.ink });
     let mut y = area.bottom() + 8.;
     painter.text(
         pos2(r.left() + 10., y),

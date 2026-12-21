@@ -293,7 +293,7 @@ struct SettingsApp {
     settings: Settings,
     saved: Settings,
     status: Option<DaemonStatus>,
-    fonts: Vec<String>,
+    fallback_fonts: [bool; 3],
     monitors: Vec<MonitorInfo>,
     pending: Pending,
     offline_patch: Value,
@@ -302,7 +302,6 @@ struct SettingsApp {
     tab: usize,
     search: String,
     players: String,
-    font_filter: String,
     system_dark: bool,
     applied_dark: Option<bool>,
     next_poll: Instant,
@@ -311,7 +310,7 @@ struct SettingsApp {
     confirm_offsets: bool,
 }
 impl SettingsApp {
-    fn new(ctx: &egui::Context) -> Self {
+    fn install_fonts(ctx: &egui::Context, fallback: [bool; 3]) {
         // The bundled egui font lacks Vietnamese glyphs used by real track metadata.
         let windows_dir = std::env::var_os("WINDIR")
             .map(PathBuf::from)
@@ -326,7 +325,8 @@ impl SettingsApp {
                 .entry(egui::FontFamily::Proportional)
                 .or_default()
                 .insert(0, "Segoe UI".into());
-            for file in ["YuGothM.ttc", "malgun.ttf", "msyh.ttc"] {
+            for (file, needed) in ["YuGothM.ttc", "malgun.ttf", "msyh.ttc"].into_iter().zip(fallback) {
+                if !needed { continue; }
                 if let Ok(bytes) = std::fs::read(windows_dir.join("Fonts").join(file)) {
                     fonts
                         .font_data
@@ -349,13 +349,17 @@ impl SettingsApp {
             }
             ctx.set_fonts(fonts);
         }
+    }
+
+    fn new(ctx: &egui::Context) -> Self {
+        Self::install_fonts(ctx, [false; 3]);
         let settings = Settings::load(&Settings::default_path());
         let now = Instant::now();
         let mut app = Self {
             saved: settings.clone(),
             settings,
             status: None,
-            fonts: sirenuse_win::fonts::system_font_families().unwrap_or_default(),
+            fallback_fonts: [false; 3],
             monitors: sirenuse_win::fullscreen::enumerate_monitors()
                 .into_iter()
                 .map(|m| MonitorInfo {
@@ -371,10 +375,9 @@ impl SettingsApp {
             offline_patch: serde_json::json!({}),
             online: false,
             note: String::new(),
-            tab: 6,
+            tab: PAGE_ISLAND,
             search: String::new(),
             players: String::new(),
-            font_filter: String::new(),
             system_dark: system_is_dark(),
             applied_dark: None,
             next_poll: now,
@@ -431,12 +434,11 @@ impl SettingsApp {
             Ok(IpcResponse::State {
                 status,
                 mut settings,
-                installed_fonts,
+                installed_fonts: _,
                 monitors,
             }) => {
                 self.online = true;
                 self.status = Some(status);
-                self.fonts = installed_fonts;
                 self.monitors = monitors;
                 if self.offline_patch != serde_json::json!({}) {
                     match send(IpcRequest::PatchSettings {
@@ -611,103 +613,146 @@ impl SettingsApp {
         });
     }
     fn lyrics(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().item_spacing.y = 5.0;
-        ui.spacing_mut().button_padding.y = 3.0;
-        if let Some(s) = &self.status {
-            if let Some(t) = &s.track {
-                ui.label(RichText::new(format!("{} - {}", t.artist, t.title)).strong());
+        let has_track = self.status.as_ref().is_some_and(|s| s.track.is_some());
+        group(ui, "Current track", |ui| {
+            if let Some(s) = &self.status {
+                if let Some(t) = &s.track {
+                    ui.label(RichText::new(format!("{} - {}", t.artist, t.title)).strong());
+                } else {
+                    ui.label("No current track");
+                }
+                let source = s
+                    .lyrics_source
+                    .as_deref()
+                    .or(s.lyrics_provider.as_deref())
+                    .unwrap_or("Local file");
+                let timing = match s.lyrics_sync.as_str() {
+                    "word" => "Word by word",
+                    "line" => "Line by line",
+                    _ => "Plain text",
+                };
+                if s.lyrics_line_count > 0 {
+                    ui.weak(format!(
+                        "{source}   /   {timing}   /   {} lines",
+                        s.lyrics_line_count
+                    ));
+                } else if s.track.is_some() {
+                    ui.weak(match s.lyrics_status.as_str() {
+                        "not_found" => {
+                            "No lyrics found. Try another source or open a lyrics file."
+                        }
+                        "error" => "Could not load lyrics. Try refreshing in a moment.",
+                        _ => "Looking for lyrics...",
+                    });
+                }
+                if let Some(line) = &s.active_line_text {
+                    ui.weak(line);
+                }
             } else {
-                ui.label("No current track");
+                ui.weak("Track and lyrics status unavailable");
             }
-            let source = s
-                .lyrics_source
-                .as_deref()
-                .or(s.lyrics_provider.as_deref())
-                .unwrap_or("Local file");
-            let timing = match s.lyrics_sync.as_str() {
-                "word" => "Word by word",
-                "line" => "Line by line",
-                _ => "Plain text",
-            };
-            if s.lyrics_line_count > 0 {
-                ui.weak(format!(
-                    "{source}   /   {timing}   /   {} lines",
-                    s.lyrics_line_count
-                ));
-            } else if s.track.is_some() {
-                ui.weak(match s.lyrics_status.as_str() {
-                    "not_found" => "No lyrics found. Try another source or open a lyrics file.",
-                    "error" => "Could not load lyrics. Try refreshing in a moment.",
-                    _ => "Looking for lyrics...",
+            if ui
+                .add_enabled(self.online, egui::Button::new("Refresh lyrics"))
+                .clicked()
+            {
+                self.action(IpcRequest::RefetchLyrics);
+            }
+        });
+
+        group(ui, "This song timing", |ui| {
+            let offset = self
+                .status
+                .as_ref()
+                .map(|s| s.offset_ms - self.settings.lyrics.global_offset_ms)
+                .unwrap_or(0);
+            ui.horizontal(|ui| {
+                ui.label("Song offset");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.strong(format_offset(offset));
                 });
-            }
-            if let Some(line) = &s.active_line_text {
-                ui.weak(line);
-            }
-        } else {
-            ui.weak("Track and lyrics status unavailable");
-        }
-        if ui
-            .add_enabled(self.online, egui::Button::new("Refresh lyrics"))
-            .clicked()
-        {
-            self.action(IpcRequest::RefetchLyrics);
-        }
-        ui.separator();
-        slider(
-            ui,
-            "All songs (ms)",
-            &mut self.settings.lyrics.global_offset_ms,
-            -5000..=5000,
-        );
-        ui.weak("Move right if the words appear late. Move left if they appear early.");
-        let offset = self
-            .status
-            .as_ref()
-            .map(|s| s.offset_ms - self.settings.lyrics.global_offset_ms)
-            .unwrap_or(0);
-        ui.label(format!("This song: {}", format_offset(offset)));
-        ui.add_enabled_ui(
-            self.online && self.status.as_ref().is_some_and(|s| s.track.is_some()),
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Later by 100 ms").clicked() {
-                        self.action(IpcRequest::AdjustOffset { delta_ms: -100 });
-                    }
-                    if ui.button("Earlier by 100 ms").clicked() {
+            });
+            ui.add_enabled_ui(self.online && has_track, |ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let w = ((ui.available_width() - 2. * gap) / 3.).max(60.);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([w, 30.], egui::Button::new("Earlier 100 ms"))
+                        .clicked()
+                    {
                         self.action(IpcRequest::AdjustOffset { delta_ms: 100 });
                     }
-                    if ui.button("Reset this song").clicked() {
+                    if ui
+                        .add_sized([w, 30.], egui::Button::new("Reset song"))
+                        .clicked()
+                    {
                         self.action(IpcRequest::ResetOffset);
                     }
-                    if ui.button("Open lyrics file").clicked() {
-                        match select_file(false) {
-                            Ok(Some(path)) => self.action(IpcRequest::ImportLocalLyrics { path }),
-                            Ok(None) => {}
-                            Err(e) => self.note = e,
-                        }
+                    if ui
+                        .add_sized([w, 30.], egui::Button::new("Later 100 ms"))
+                        .clicked()
+                    {
+                        self.action(IpcRequest::AdjustOffset { delta_ms: -100 });
                     }
                 });
-            },
-        );
-        if ui
-            .add_enabled(self.online, egui::Button::new("Reset timing for all songs"))
-            .clicked()
-        {
-            self.confirm_offsets = true;
-        }
-        if self.confirm_offsets {
-            ui.horizontal(|ui| {
-                ui.label("Clear all saved track offsets?");
-                if ui.button("Clear offsets").clicked() {
-                    self.action(IpcRequest::ClearTrackOffsets);
-                    self.confirm_offsets = false;
+            });
+            ui.weak("Shift lyrics earlier if words arrive late, or later if they arrive early.");
+        });
+
+        group(ui, "Local lyrics file", |ui| {
+            ui.weak("Load a local .lrc or .ttml file for the current song.");
+            if ui
+                .add_enabled(
+                    self.online && has_track,
+                    egui::Button::new("Open lyrics file"),
+                )
+                .clicked()
+            {
+                match select_file(false) {
+                    Ok(Some(path)) => self.action(IpcRequest::ImportLocalLyrics { path }),
+                    Ok(None) => {}
+                    Err(e) => self.note = e,
                 }
-                if ui.button("Cancel").clicked() {
-                    self.confirm_offsets = false;
+            }
+        });
+
+        group(ui, "All songs timing", |ui| {
+            slider(
+                ui,
+                "Global offset (ms)",
+                &mut self.settings.lyrics.global_offset_ms,
+                -5000..=5000,
+            );
+            ui.weak("Move right if words appear late across all songs. Move left if they appear early.");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        self.settings.lyrics.global_offset_ms != 0,
+                        egui::Button::new("Reset global offset"),
+                    )
+                    .clicked()
+                {
+                    self.settings.lyrics.global_offset_ms = 0;
+                }
+                if ui
+                    .add_enabled(self.online, egui::Button::new("Clear saved song offsets"))
+                    .clicked()
+                {
+                    self.confirm_offsets = true;
                 }
             });
-        }
+            if self.confirm_offsets {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Clear all saved per-song offsets?");
+                    if ui.button("Clear offsets").clicked() {
+                        self.action(IpcRequest::ClearTrackOffsets);
+                        self.confirm_offsets = false;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_offsets = false;
+                    }
+                });
+            }
+        });
     }
     fn sources(&mut self, ui: &mut egui::Ui) {
         ui.label("Sirenuse tries the first source, then works down the list.");
@@ -847,6 +892,23 @@ impl eframe::App for SettingsApp {
         }
         if !minimized && now >= self.next_poll {
             self.refresh();
+            // These three Windows font collections total about 45 MiB. Load only
+            // scripts the current metadata needs and release them on track change.
+            let mut fallback = [false; 3];
+            if let Some(t) = self.status.as_ref().and_then(|s| s.track.as_ref()) {
+                for c in t.artist.chars().chain(t.title.chars()).chain(t.album.chars()) {
+                    match c as u32 {
+                        0x3040..=0x30ff | 0x31f0..=0x31ff => fallback[0] = true,
+                        0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af => fallback[1] = true,
+                        0x3400..=0x9fff | 0xf900..=0xfaff => fallback[2] = true,
+                        _ => {}
+                    }
+                }
+            }
+            if fallback != self.fallback_fonts {
+                Self::install_fonts(ctx, fallback);
+                self.fallback_fonts = fallback;
+            }
         }
         self.apply_theme(ctx);
         let before = self.settings.clone();

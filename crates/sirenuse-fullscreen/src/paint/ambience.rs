@@ -101,13 +101,18 @@ impl Canvas {
         }
     }
 
-    /// Soft blob: concentric ellipses whose alphas add up to a smooth falloff.
     fn amb_glow(&self, x: f32, y: f32, rx: f32, ry: f32, c: Rgb, a: f32) {
-        const N: usize = 7;
-        for i in 0..N {
-            let f = i as f32 / N as f32;
-            let k = 1. - f * 0.88;
-            self.amb_disc(x, y, rx * k, ry * k, col(c, a * 1.5 / N as f32));
+        unsafe {
+            let Ok(stops) = self.rt.CreateGradientStopCollection(
+                &[D2D1_GRADIENT_STOP { position: 0., color: col(c, a * 1.45) },
+                  D2D1_GRADIENT_STOP { position: 0.55, color: col(c, a * 0.52) },
+                  D2D1_GRADIENT_STOP { position: 1., color: col(c, 0.) }],
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let Ok(brush) = self.rt.CreateRadialGradientBrush(
+                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: pt(x,y), gradientOriginOffset: pt(0.,0.), radiusX: rx, radiusY: ry,
+                }, None, &stops) else { return };
+            self.rt.FillEllipse(&D2D1_ELLIPSE { point: pt(x,y), radiusX: rx, radiusY: ry }, &brush);
         }
     }
 
@@ -128,16 +133,22 @@ impl Canvas {
     }
 
     /// Vertical gradient over `y0..y1` from alpha `a0` to `a1`.
-    fn amb_vgrad(&self, x0: f32, x1: f32, y0: f32, y1: f32, c: Rgb, a0: f32, a1: f32) {
-        const N: usize = 20;
-        let step = (y1 - y0) / N as f32;
-        for i in 0..N {
-            let t = (i as f32 + 0.5) / N as f32;
-            let top = y0 + step * i as f32;
-            self.amb_fill(
-                rect(x0, top, x1, top + step + 0.6),
-                col(c, a0 + (a1 - a0) * t),
-            );
+    pub(super) fn amb_vgrad(&self, x0: f32, x1: f32, y0: f32, y1: f32, c: Rgb, a0: f32, a1: f32) {
+        self.fade_rect(rect(x0,y0,x1,y1), false, col(c,a0), col(c,a1));
+    }
+
+    fn fade_rect(&self, r: D2D_RECT_F, horizontal: bool, from: D2D1_COLOR_F, to: D2D1_COLOR_F) {
+        unsafe {
+            let Ok(stops) = self.rt.CreateGradientStopCollection(
+                &[D2D1_GRADIENT_STOP { position: 0., color: from },
+                  D2D1_GRADIENT_STOP { position: 1., color: to }],
+                D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let Ok(brush) = self.rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(r.left,r.top),
+                    endPoint: if horizontal { pt(r.right,r.top) } else { pt(r.left,r.bottom) },
+                }, None, &stops) else { return };
+            self.rt.FillRectangle(&r, &brush);
         }
     }
 
@@ -150,19 +161,13 @@ impl Canvas {
 
     /// Darkens the edges so the centre, where lyrics sit, stays calm and readable.
     fn amb_vignette(&self, s: &Scene) {
-        const N: usize = 8;
-        let (w, h) = (s.w, s.h);
-        for i in 0..N {
-            let f = 1. - i as f32 / N as f32;
-            let a = 0.05 * f;
-            let inset_x = w * 0.16 * i as f32 / N as f32;
-            let inset_y = h * 0.16 * i as f32 / N as f32;
-            let c = rgba(0., 0., 0., a);
-            self.amb_fill(rect(0., 0., inset_x + w * 0.02, h), c);
-            self.amb_fill(rect(w - inset_x - w * 0.02, 0., w, h), c);
-            self.amb_fill(rect(0., 0., w, inset_y + h * 0.02), c);
-            self.amb_fill(rect(0., h - inset_y - h * 0.02, w, h), c);
-        }
+        let (w,h) = (s.w,s.h);
+        let edge = rgba(0.,0.,0.,0.20);
+        let clear = rgba(0.,0.,0.,0.);
+        self.fade_rect(rect(0.,0.,w * 0.20,h), true, edge, clear);
+        self.fade_rect(rect(w * 0.80,0.,w,h), true, clear, edge);
+        self.fade_rect(rect(0.,0.,w,h * 0.20), false, edge, clear);
+        self.fade_rect(rect(0.,h * 0.80,w,h), false, clear, edge);
     }
 
     // ---- themes -----------------------------------------------------------------------------

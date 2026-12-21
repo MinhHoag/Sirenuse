@@ -252,27 +252,80 @@ fn add_icon(hwnd: HWND, icon: HICON) {
     }
 }
 
+// Let Windows keep keyboard navigation, shortcut layout and high-contrast selection.
+fn menu_icon(action: TrayAction, paused: bool, size: i32) -> Result<windows::Win32::Graphics::Gdi::HBITMAP> {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::*;
+    let glyph = match action {
+        TrayAction::ToggleControls => 0xE7F4,
+        TrayAction::ToggleFullscreen => 0xE740,
+        TrayAction::PauseDisplays if paused => 0xE768,
+        TrayAction::PauseDisplays => 0xE769,
+        TrayAction::RefetchLyrics => 0xE72C,
+        TrayAction::OpenSettings => 0xE713,
+        TrayAction::Quit => 0xE7E8,
+        _ => unreachable!(),
+    };
+    unsafe {
+        let (bitmap, bits) = square_bitmap(size)?;
+        let dc = CreateCompatibleDC(None);
+        let old = SelectObject(dc, bitmap.into());
+        let font = CreateFontW(-size * 3 / 5, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, 0, w!("Segoe MDL2 Assets"));
+        let previous = SelectObject(dc, font.into());
+        let _ = PatBlt(dc, 0, 0, size, size, BLACKNESS);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0xffffff));
+        let mut area = RECT { right: size, bottom: size, ..Default::default() };
+        DrawTextW(dc, &mut [glyph], &mut area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, previous);
+        SelectObject(dc, old);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        let _ = GdiFlush();
+        // Keep the antialiased glyph coverage as alpha over black.
+        for pixel in std::slice::from_raw_parts_mut(bits, (size * size) as usize) {
+            *pixel = (*pixel & 255) << 24;
+        }
+        Ok(bitmap)
+    }
+}
+
 fn show_menu(hwnd: HWND, st: &State, at: POINT) {
-    let controls = format!("Playback controls\t{}", st.controls_hotkey.borrow());
-    let stage = format!("Full screen lyrics\t{}", st.fullscreen_hotkey.borrow());
+    let controls = format!("Hover\t{}", st.controls_hotkey.borrow());
+    let stage = format!("Fullscreen\t{}", st.fullscreen_hotkey.borrow());
     let items: [Option<(TrayAction, &str)>; 8] = [
         Some((TrayAction::ToggleControls, &controls)),
         Some((TrayAction::ToggleFullscreen, &stage)),
-        Some((TrayAction::PauseDisplays, if st.paused.get() { "Resume displays" } else { "Pause displays" })),
+        Some((TrayAction::PauseDisplays, if st.paused.get() { "Resume Sirenuse" } else { "Pause Sirenuse" })),
         None,
         Some((TrayAction::RefetchLyrics, "Refresh lyrics")),
-        Some((TrayAction::OpenSettings, "Settings...")),
+        Some((TrayAction::OpenSettings, "Settings")),
         None,
         Some((TrayAction::Quit, "Quit Sirenuse")),
     ];
     // SAFETY: the menu and label buffers live until TrackPopupMenuEx returns.
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
+        use windows::Win32::UI::WindowsAndMessaging::{MENUITEMINFOW, MIIM_BITMAP, SetMenuItemInfoW};
+        let mut icons = Vec::new();
+        let size = GetSystemMetrics(SM_CXSMICON).max(16) * 3 / 2;
         for item in items {
             let _ = match item {
                 Some((action, label)) => {
                     let label = wide(label);
-                    AppendMenuW(menu, MF_STRING, action as usize, PCWSTR(label.as_ptr()))
+                    let result = AppendMenuW(menu, MF_STRING, action as usize, PCWSTR(label.as_ptr()));
+                    if let Ok(icon) = menu_icon(action, st.paused.get(), size) {
+                        let info = MENUITEMINFOW {
+                            cbSize: size_of::<MENUITEMINFOW>() as u32,
+                            fMask: MIIM_BITMAP,
+                            hbmpItem: icon,
+                            ..Default::default()
+                        };
+                        let _ = SetMenuItemInfoW(menu, action as u32, false, &info);
+                        icons.push(icon);
+                    }
+                    result
                 }
                 None => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
             };
@@ -283,6 +336,9 @@ fn show_menu(hwnd: HWND, st: &State, at: POINT) {
         let id = TrackPopupMenuEx(menu, flags.0, at.x, at.y, hwnd, None).0 as u32;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
+        for icon in icons {
+            let _ = DeleteObject(icon.into());
+        }
         id
     };
     if let Some(action) = TrayAction::from_id(chosen) {
@@ -339,17 +395,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// Monochrome Sirenuse mark: a white island pill with three lyric bars cut out and a
-/// soft dark rim so it reads on light taskbars. Straight-alpha BGRA, top-down rows.
+/// Windows expects premultiplied BGRA pixels for an alpha-blended icon.
 pub fn icon_pixels(size: i32) -> Vec<u32> {
     sirenuse_core::icon_rgba(size as u32)
         .chunks_exact(4)
-        .map(|p| u32::from_le_bytes([p[2], p[1], p[0], p[3]]))
+        .map(|p| {
+            let premul = |c: u8| ((c as u16 * p[3] as u16 + 127) / 255) as u8;
+            u32::from_le_bytes([premul(p[2]), premul(p[1]), premul(p[0]), p[3]])
+        })
         .collect()
 }
 
-fn create_icon(size: i32) -> Result<HICON> {
-    let pixels = icon_pixels(size);
+fn square_bitmap(size: i32) -> Result<(windows::Win32::Graphics::Gdi::HBITMAP, *mut u32)> {
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -362,11 +419,19 @@ fn create_icon(size: i32) -> Result<HICON> {
         },
         ..Default::default()
     };
+    unsafe {
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        Ok((bitmap, bits.cast()))
+    }
+}
+
+fn create_icon(size: i32) -> Result<HICON> {
+    let pixels = icon_pixels(size);
     let mask_bits = vec![0u8; ((size as usize + 15) / 16 * 2) * size as usize];
     // SAFETY: the DIB holds exactly size*size 32-bit pixels; bitmaps are freed after the icon copies them.
     unsafe {
-        let mut bits = std::ptr::null_mut();
-        let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let (color, bits) = square_bitmap(size)?;
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u32>(), pixels.len());
         let mask = CreateBitmap(size, size, 1, 1, Some(mask_bits.as_ptr().cast()));
         let info = ICONINFO {
@@ -415,8 +480,10 @@ mod tests {
         let at = |x: i32, y: i32| px[(y * s + x) as usize];
         assert_eq!(px.len(), 1024);
         assert_eq!(at(0, 0) >> 24, 0, "corner transparent");
-        assert_eq!(at(5, 16), 0xFFFF_FFFF, "pill body opaque white");
-        assert_eq!(at(16, 16) >> 24, 0, "center bar cut out");
+        let [blue, _, red, alpha] = at(16, 16).to_le_bytes();
+        assert_eq!(alpha, 255);
+        assert!(blue > red, "navy body");
+        assert!(at(24, 16) & 255 > 180, "white audio bar");
     }
 
     #[test]
