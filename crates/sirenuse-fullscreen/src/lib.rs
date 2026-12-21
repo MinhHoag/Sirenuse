@@ -3,9 +3,10 @@ mod paint;
 use image::{DynamicImage, RgbaImage, imageops::FilterType};
 use paint::Canvas;
 use sirenuse_core::{
+    hotkeys::parse_binding,
     ipc::{DaemonStatus, IpcEndpoint, IpcRequest, IpcResponse, MediaCommand, send_request},
     model::{Lyrics, PlaybackStatus},
-    settings::Settings,
+    settings::{Hotkeys, Settings},
 };
 use sirenuse_island::lyrics;
 use std::{
@@ -20,7 +21,9 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::*,
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{
+                GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_MENU, VK_SHIFT,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -802,6 +805,21 @@ pub fn run_mini() -> Result<(), Box<dyn std::error::Error>> {
 pub fn switch_to_mini() -> Result<(), Box<dyn std::error::Error>> {
     open(true, true)
 }
+pub fn toggle_mini() -> Result<(), Box<dyn std::error::Error>> {
+    unsafe {
+        if let Ok(existing) = FindWindowW(MINI_CLASS, None) {
+            PostMessageW(Some(existing), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+            return Ok(());
+        }
+    }
+    open(true, true)
+}
+fn matches_window_binding(combo: &str, vk: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
+    let Some(b) = parse_binding(combo) else {
+        return false;
+    };
+    b.vk == Some(vk) && b.ctrl == ctrl && b.alt == alt && b.shift == shift && !b.win
+}
 fn open(mini: bool, explicit_switch: bool) -> Result<(), Box<dyn std::error::Error>> {
     let class = if mini { MINI_CLASS } else { CLASS };
     unsafe {
@@ -967,37 +985,54 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                     WM_KEYDOWN => {
                         last_activity = Instant::now();
                         dirty = true;
-                        match msg.wParam.0 {
-                            27 if mini => return Ok(()),
-                            27 | 122
-                                if !mini
-                                    && (fullscreen || msg.wParam.0 == 122)
-                                    && msg.lParam.0 & (1 << 30) == 0 =>
+                        let vk = msg.wParam.0 as u32;
+                        let repeat = msg.lParam.0 & (1 << 30) != 0;
+                        let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                        let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                        let default_keys = Hotkeys::default();
+                        let hotkeys = content
+                            .as_ref()
+                            .map_or(&default_keys, |c| &c.settings.behavior.hotkeys);
+                        if vk == 27 && mini {
+                            return Ok(());
+                        } else if vk == 27 && !mini && fullscreen && !repeat {
+                            toggle_stage(hwnd, &mut fullscreen, &mut restore)?;
+                        } else if hotkeys.window_enabled {
+                            if !mini
+                                && !repeat
+                                && matches_window_binding(&hotkeys.fullscreen_stage, vk, ctrl, alt, shift)
                             {
-                                toggle_stage(hwnd, &mut fullscreen, &mut restore)?
-                            }
-                            9 if mini => {
+                                toggle_stage(hwnd, &mut fullscreen, &mut restore)?;
+                            } else if mini
+                                && !repeat
+                                && matches_window_binding(&hotkeys.mini_view, vk, ctrl, alt, shift)
+                            {
                                 player.cycle();
                                 waiting = Instant::now();
-                            }
-                            32 if msg.lParam.0 & (1 << 30) == 0 => {
+                            } else if !repeat
+                                && matches_window_binding(&hotkeys.play_pause, vk, ctrl, alt, shift)
+                            {
                                 command = Some(PollCommand::Media(MediaCommand::PlayPause));
-                            }
-                            37 | 39 if duration > 0 => {
+                            } else if duration > 0
+                                && matches_window_binding(&hotkeys.seek_back, vk, ctrl, alt, shift)
+                            {
                                 let pos = sample.as_ref().map_or(0, |s| {
                                     s.status.position_ms.saturating_add(s.elapsed())
                                 });
                                 command = Some(PollCommand::Media(MediaCommand::Seek {
-                                    position_ms: pos
-                                        .saturating_add_signed(if msg.wParam.0 == 37 {
-                                            -5000
-                                        } else {
-                                            5000
-                                        })
-                                        .min(duration),
+                                    position_ms: pos.saturating_sub(5000).min(duration),
+                                }));
+                            } else if duration > 0
+                                && matches_window_binding(&hotkeys.seek_forward, vk, ctrl, alt, shift)
+                            {
+                                let pos = sample.as_ref().map_or(0, |s| {
+                                    s.status.position_ms.saturating_add(s.elapsed())
+                                });
+                                command = Some(PollCommand::Media(MediaCommand::Seek {
+                                    position_ms: pos.saturating_add(5000).min(duration),
                                 }));
                             }
-                            _ => {}
                         }
                     }
                     WM_MOUSEMOVE => {
@@ -1573,6 +1608,16 @@ mod tests {
             hit_test(960., 1076., 1920., 1080., false),
             Some(ControlHit::SeekIdle)
         );
+    }
+
+    #[test]
+    fn window_binding_matcher_respects_modifiers_and_empty() {
+        assert!(matches_window_binding("Space", 0x20, false, false, false));
+        assert!(!matches_window_binding("Space", 0x20, true, false, false));
+        assert!(matches_window_binding("Ctrl+Right", 0x27, true, false, false));
+        assert!(matches_window_binding("F11", 0x7A, false, false, false));
+        assert!(!matches_window_binding("", 0x20, false, false, false));
+        assert!(!matches_window_binding("Ctrl", 0x11, true, false, false));
     }
 
     #[test]

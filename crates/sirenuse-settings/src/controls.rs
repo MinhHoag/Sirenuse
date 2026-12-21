@@ -11,8 +11,9 @@ pub const PAGE_LYRICS: usize = 6;
 pub const PAGE_SOURCES: usize = 7;
 pub const PAGE_GENERAL: usize = 8;
 pub const PAGE_ADVANCED: usize = 9;
+pub const PAGE_SHORTCUTS: usize = 10;
 
-pub const PAGES: [(&str, &str, &str); 10] = [
+pub const PAGES: [(&str, &str, &str); 11] = [
     (
         "Island",
         "Island",
@@ -62,6 +63,11 @@ pub const PAGES: [(&str, &str, &str); 10] = [
         "Advanced",
         "Advanced",
         "Adjust island dimensions, frame rate, pointer timing and browser port.",
+    ),
+    (
+        "Shortcuts",
+        "Shortcuts",
+        "Choose whether Sirenuse uses hotkeys and rebind every shortcut.",
     ),
 ];
 
@@ -143,7 +149,7 @@ fn tile(ui: &mut Ui, width: f32, height: f32, label: &str, selected: bool) -> (R
 
 pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
     let p = palette(ui);
-    let item_h = ((ui.max_rect().height() - 48.) / PAGES.len() as f32).clamp(36., 48.);
+    let item_h = ((ui.max_rect().height() - 56.) / PAGES.len() as f32).clamp(31., 46.);
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), item_h), Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
@@ -245,6 +251,18 @@ pub fn nav(ui: &mut Ui, index: usize, label: &str, selected: bool) -> bool {
             );
             line(0., 4.5, 0., 7.);
             line(-4.5, 7., 4.5, 7.);
+        }
+        PAGE_SHORTCUTS => {
+            painter.rect_stroke(
+                Rect::from_center_size(c, vec2(20., 12.)),
+                2.5,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            for (x, y) in [(-5., -2.5), (0., -2.5), (5., -2.5)] {
+                painter.circle_filled(c + vec2(x, y), 1.1, color);
+            }
+            line(-5., 2.5, 5., 2.5);
         }
         _ => {
             for (x, y) in [(-4., -5.), (4., 0.), (-2., 5.)] {

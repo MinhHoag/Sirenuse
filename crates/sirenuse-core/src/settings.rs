@@ -83,13 +83,34 @@ pub enum FullscreenRule {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
+    pub enabled: bool,
     pub toggle_controls: String,
     pub toggle_fullscreen: String,
+    pub toggle_mini: String,
+    pub move_island: String,
+    pub window_enabled: bool,
+    pub play_pause: String,
+    pub seek_back: String,
+    pub seek_forward: String,
+    pub fullscreen_stage: String,
+    pub mini_view: String,
 }
 
 impl Default for Hotkeys {
     fn default() -> Self {
-        Self { toggle_controls: "Alt+I".into(), toggle_fullscreen: "Alt+L".into() }
+        Self {
+            enabled: false,
+            toggle_controls: String::new(),
+            toggle_fullscreen: String::new(),
+            toggle_mini: String::new(),
+            move_island: String::new(),
+            window_enabled: true,
+            play_pause: "Space".into(),
+            seek_back: "Left".into(),
+            seek_forward: "Right".into(),
+            fullscreen_stage: "F11".into(),
+            mini_view: "Tab".into(),
+        }
     }
 }
 
@@ -398,6 +419,17 @@ impl Settings {
             if b.get("floating").is_none() && b["dodge_zone_px"] == 48 {
                 b["dodge_zone_px"] = BehaviorSettings::default().dodge_zone_px.into();
             }
+            // Clear legacy default Alt bindings from pre-Shortcuts settings files.
+            if let Some(h) = b.get_mut("hotkeys").and_then(|v| v.as_object_mut())
+                && !h.contains_key("enabled")
+            {
+                if h.get("toggle_controls").and_then(|v| v.as_str()) == Some("Alt+I") {
+                    h.insert("toggle_controls".into(), String::new().into());
+                }
+                if h.get("toggle_fullscreen").and_then(|v| v.as_str()) == Some("Alt+L") {
+                    h.insert("toggle_fullscreen".into(), String::new().into());
+                }
+            }
         }
         let mut s: Self = serde_json::from_value(raw).unwrap_or_default();
         s.validate();
@@ -423,13 +455,25 @@ impl Settings {
         if b.monitor_id.as_deref().is_some_and(|m| m.trim().is_empty()) {
             b.monitor_id = None;
         }
-        let defaults = Hotkeys::default();
-        if b.hotkeys.toggle_controls.trim().is_empty() {
-            b.hotkeys.toggle_controls = defaults.toggle_controls;
-        }
-        if b.hotkeys.toggle_fullscreen.trim().is_empty() {
-            b.hotkeys.toggle_fullscreen = defaults.toggle_fullscreen;
-        }
+        let clean = |field: &mut String, valid: fn(&crate::hotkeys::ParsedBinding) -> bool| {
+            let trimmed = field.trim();
+            if trimmed.is_empty() {
+                field.clear();
+            } else if let Some(parsed) = crate::hotkeys::parse_binding(trimmed).filter(valid) {
+                *field = crate::hotkeys::format_binding(parsed);
+            } else {
+                field.clear();
+            }
+        };
+        clean(&mut b.hotkeys.toggle_controls, crate::hotkeys::ParsedBinding::is_valid_global);
+        clean(&mut b.hotkeys.toggle_fullscreen, crate::hotkeys::ParsedBinding::is_valid_global);
+        clean(&mut b.hotkeys.toggle_mini, crate::hotkeys::ParsedBinding::is_valid_global);
+        clean(&mut b.hotkeys.move_island, crate::hotkeys::ParsedBinding::is_valid_hold);
+        clean(&mut b.hotkeys.play_pause, crate::hotkeys::ParsedBinding::is_valid_window);
+        clean(&mut b.hotkeys.seek_back, crate::hotkeys::ParsedBinding::is_valid_window);
+        clean(&mut b.hotkeys.seek_forward, crate::hotkeys::ParsedBinding::is_valid_window);
+        clean(&mut b.hotkeys.fullscreen_stage, crate::hotkeys::ParsedBinding::is_valid_window);
+        clean(&mut b.hotkeys.mini_view, crate::hotkeys::ParsedBinding::is_valid_window);
 
         let a = &mut self.appearance;
         a.stage_layout = a.stage_layout.min(6);
@@ -535,7 +579,17 @@ mod tests {
         assert_eq!((s.behavior.floating_x, s.behavior.floating_y), (0.5, 0.0));
         assert_eq!(s.typography.text_align, TextAlign::Left);
         assert_eq!(s.behavior.pause_retract_sec, 3);
-        assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
+        assert!(!s.behavior.hotkeys.enabled);
+        assert_eq!(s.behavior.hotkeys.toggle_controls, "");
+        assert_eq!(s.behavior.hotkeys.toggle_fullscreen, "");
+        assert_eq!(s.behavior.hotkeys.toggle_mini, "");
+        assert_eq!(s.behavior.hotkeys.move_island, "");
+        assert!(s.behavior.hotkeys.window_enabled);
+        assert_eq!(s.behavior.hotkeys.play_pause, "Space");
+        assert_eq!(s.behavior.hotkeys.seek_back, "Left");
+        assert_eq!(s.behavior.hotkeys.seek_forward, "Right");
+        assert_eq!(s.behavior.hotkeys.fullscreen_stage, "F11");
+        assert_eq!(s.behavior.hotkeys.mini_view, "Tab");
         assert_eq!(s.appearance.backdrop, BackdropMode::LiquidColorWave);
         assert_eq!(s.typography.word_animation, WordAnimation::Fill);
         assert!(s.mini.always_on_top);
@@ -591,7 +645,10 @@ mod tests {
         s.behavior.floating_x = 1.8;
         s.behavior.floating_y = f32::NAN;
         s.behavior.monitor_id = Some("  ".into());
-        s.behavior.hotkeys.toggle_controls = String::new();
+        s.behavior.hotkeys.toggle_controls = "ctrl + shift + i".into();
+        s.behavior.hotkeys.toggle_fullscreen = "invalid".into();
+        s.behavior.hotkeys.move_island = "shift + ctrl".into();
+        s.behavior.hotkeys.play_pause = "  ".into();
         s.appearance.pill_width = 165;
         s.appearance.opacity = 0.05;
         s.appearance.darkening = f32::NAN;
@@ -610,7 +667,10 @@ mod tests {
         assert_eq!(s.behavior.floating_x, 1.0);
         assert_eq!(s.behavior.floating_y, 0.0);
         assert_eq!(s.behavior.monitor_id, None);
-        assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
+        assert_eq!(s.behavior.hotkeys.toggle_controls, "Ctrl+Shift+I");
+        assert_eq!(s.behavior.hotkeys.toggle_fullscreen, "");
+        assert_eq!(s.behavior.hotkeys.move_island, "Ctrl+Shift");
+        assert_eq!(s.behavior.hotkeys.play_pause, "");
         assert_eq!(s.appearance.pill_width, 260);
         assert_eq!(s.appearance.opacity, 0.2);
         assert_eq!(s.appearance.darkening, 0.35);
@@ -637,6 +697,42 @@ mod tests {
         let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["lrclib", "netease", "lyricsplus", "paxsenix", "amll", "unison", "musixmatch"]);
         assert!(!s.lyrics.providers[0].enabled);
+    }
+
+    #[test]
+    fn legacy_alt_hotkeys_are_cleared_on_load_while_custom_combos_stay() {
+        let path = store::test_path("legacy-hotkeys.json");
+        std::fs::write(
+            &path,
+            r#"{"behavior":{"hotkeys":{"toggle_controls":"Alt+I","toggle_fullscreen":"Alt+L"}},"appearance":{"opacity":0.8}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        assert!(!s.behavior.hotkeys.enabled);
+        assert_eq!(s.behavior.hotkeys.toggle_controls, "");
+        assert_eq!(s.behavior.hotkeys.toggle_fullscreen, "");
+        assert_eq!(s.appearance.opacity, 0.8);
+
+        std::fs::write(
+            &path,
+            r#"{"behavior":{"hotkeys":{"toggle_controls":"Ctrl+Shift+K","toggle_fullscreen":"Alt+L"}}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        assert!(!s.behavior.hotkeys.enabled);
+        assert_eq!(s.behavior.hotkeys.toggle_controls, "Ctrl+Shift+K");
+        assert_eq!(s.behavior.hotkeys.toggle_fullscreen, "");
+
+        std::fs::write(
+            &path,
+            r#"{"behavior":{"hotkeys":{"enabled":true,"toggle_controls":"Alt+I","toggle_fullscreen":"Alt+L"}}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        assert!(s.behavior.hotkeys.enabled);
+        assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+I");
+        assert_eq!(s.behavior.hotkeys.toggle_fullscreen, "Alt+L");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

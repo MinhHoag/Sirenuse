@@ -3,6 +3,7 @@
 
 pub mod clock;
 pub mod color_wave;
+pub mod hotkeys;
 pub mod ipc;
 pub mod lrc;
 pub mod formats;

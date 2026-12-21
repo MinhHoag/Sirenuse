@@ -114,6 +114,9 @@ fn test_app() -> SettingsApp {
         preview: false,
         confirm_reset: false,
         confirm_offsets: false,
+        recording: None,
+        held_mods: (false, false, false),
+        hotkey_hint: String::new(),
     }
 }
 
@@ -164,6 +167,7 @@ fn sidebar_and_settings_fit_both_themes() {
             "Lyric sources",
             "General",
             "Advanced",
+            "Shortcuts",
         ]
         .iter()
         .enumerate()
@@ -400,6 +404,19 @@ fn effects_page_uses_multiline_motion_preview_not_island_sample() {
         !labels.iter().any(|l| l.contains("Preview on island")),
         "effects page should not show island preview button"
     );
+}
+
+#[test]
+fn shortcuts_page_reset_and_search() {
+    assert!(pages::search_hits("shortcut").iter().any(|h| h.0 == PAGE_SHORTCUTS));
+    assert!(pages::search_hits("rebind").iter().any(|h| h.0 == PAGE_SHORTCUTS));
+    let mut s = Settings::default();
+    s.behavior.hotkeys.enabled = true;
+    s.behavior.hotkeys.toggle_controls = "Ctrl+Shift+I".into();
+    s.behavior.hotkeys.move_island = "Ctrl+Shift".into();
+    s.behavior.hotkeys.play_pause = "K".into();
+    pages::reset_page(&mut s, PAGE_SHORTCUTS);
+    assert_eq!(s.behavior.hotkeys, Hotkeys::default());
 }
 
 #[test]

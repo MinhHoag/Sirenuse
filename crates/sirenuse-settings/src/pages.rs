@@ -110,7 +110,11 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
         "screen display position floating move detach snap top dock",
     ),
     (PAGE_ISLAND, "Hide near pointer", "dodge distance padding margin"),
-    (PAGE_ISLAND, "Keyboard shortcuts", "hotkeys keys"),
+    (PAGE_SHORTCUTS, "Keyboard shortcuts", "hotkeys keys rebind keybind alt"),
+    (PAGE_SHORTCUTS, "Global hotkeys", "enable disable toggle off default"),
+    (PAGE_SHORTCUTS, "Hold to move island pill", "alt drag reposition shortcut"),
+    (PAGE_SHORTCUTS, "Player window shortcuts", "space arrows f11 tab fullscreen mini"),
+    (PAGE_SHORTCUTS, "Rebind keys", "clear binding customize shortcut"),
     (PAGE_ADVANCED, "Island size", "width height radius pill cover"),
     (PAGE_ADVANCED, "Frame rate", "fps cap"),
     (PAGE_ADVANCED, "Pointer and timing", "edge dwell delay"),
@@ -232,6 +236,9 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             x.return_delay_ms = y.return_delay_ms;
             x.pause_retract_sec = y.pause_retract_sec;
             s.lyrics.bridge_port = d.lyrics.bridge_port;
+        }
+        PAGE_SHORTCUTS => {
+            s.behavior.hotkeys = Hotkeys::default();
         }
         _ => {
             s.system.preferred_players = d.system.preferred_players;
@@ -1004,7 +1011,15 @@ impl SettingsApp {
             if b.floating && !was_floating && b.floating_y == 0. && b.floating_x == 0.5 {
                 b.floating_y = 0.25;
             }
-            ui.weak("Drag the cover to move it. Double-click to open controls. Alt-drag the full pill to move it.");
+            let move_hint = if b.hotkeys.enabled && !b.hotkeys.move_island.is_empty() {
+                format!(
+                    "Drag the cover to move it. Double-click to open controls. Hold {} and drag the full pill to move it.",
+                    b.hotkeys.move_island
+                )
+            } else {
+                "Drag the cover to move it. Double-click to open controls.".into()
+            };
+            ui.weak(move_hint);
         });
         group(ui, "Shape and elements", |ui| {
             if self.settings.behavior.floating {
@@ -1073,13 +1088,26 @@ impl SettingsApp {
                 &mut b.drag_suppression,
                 "Stay closed while dragging files",
             );
-            ui.weak(format!(
-                "{} opens full screen lyrics.",
-                b.hotkeys.toggle_fullscreen
-            ));
-            if let Some(status) = &self.status {
+            let fs_key = b.hotkeys.enabled && !b.hotkeys.toggle_fullscreen.is_empty();
+            ui.horizontal_wrapped(|ui| {
+                if fs_key {
+                    ui.weak(format!(
+                        "{} opens full screen lyrics.",
+                        b.hotkeys.toggle_fullscreen
+                    ));
+                }
+                if ui.button("Configure shortcuts").clicked() {
+                    self.tab = PAGE_SHORTCUTS;
+                }
+            });
+            if b.hotkeys.enabled
+                && let Some(status) = &self.status
+            {
                 let keys = &status.hotkey_status;
-                if !keys.toggle_controls || !keys.toggle_fullscreen {
+                let conflict = (!b.hotkeys.toggle_controls.is_empty() && !keys.toggle_controls)
+                    || (!b.hotkeys.toggle_fullscreen.is_empty() && !keys.toggle_fullscreen)
+                    || (!b.hotkeys.toggle_mini.is_empty() && !keys.toggle_mini);
+                if conflict {
                     ui.label(
                         "A keyboard shortcut is in use by another app. Use the tray menu instead.",
                     );
@@ -1105,6 +1133,168 @@ impl SettingsApp {
         });
     }
 
+    fn binding_row(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        hint: &str,
+        field: HotkeyField,
+    ) {
+        let recording = self.recording == Some(field);
+        let current = self.hotkey_field_mut(field).clone();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width((ui.available_width() - 188.).max(140.));
+                ui.spacing_mut().item_spacing.y = 1.;
+                ui.label(label);
+                ui.weak(hint);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!current.is_empty(), egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    self.hotkey_field_mut(field).clear();
+                    if recording {
+                        self.recording = None;
+                        self.held_mods = (false, false, false);
+                        self.hotkey_hint.clear();
+                    }
+                }
+                let text = if recording {
+                    "Press keys...".into()
+                } else if current.is_empty() {
+                    "Not set".into()
+                } else {
+                    current
+                };
+                if ui
+                    .add_sized([122., 28.], egui::Button::new(text).corner_radius(7.))
+                    .clicked()
+                {
+                    if recording {
+                        self.recording = None;
+                        self.held_mods = (false, false, false);
+                        self.hotkey_hint.clear();
+                    } else {
+                        self.recording = Some(field);
+                        self.held_mods = (false, false, false);
+                        self.hotkey_hint.clear();
+                    }
+                }
+            });
+        });
+    }
+
+    fn shortcuts_page(&mut self, ui: &mut Ui) {
+        group(ui, "Global hotkeys", |ui| {
+            let mut enabled = self.settings.behavior.hotkeys.enabled;
+            if switch(ui, &mut enabled, "Enable global hotkeys") {
+                self.settings.behavior.hotkeys.enabled = enabled;
+                if !enabled && self.recording.is_some_and(HotkeyField::is_global) {
+                    self.recording = None;
+                    self.held_mods = (false, false, false);
+                    self.hotkey_hint.clear();
+                }
+            }
+            ui.weak("Off by default so Sirenuse never intercepts keys while you use other apps.");
+            ui.add_enabled_ui(enabled, |ui| {
+                ui.add_space(4.);
+                self.binding_row(
+                    ui,
+                    "Playback controls",
+                    "Show or hide the island controls drawer.",
+                    HotkeyField::ToggleControls,
+                );
+                self.binding_row(
+                    ui,
+                    "Full screen lyrics",
+                    "Open or close the full screen stage.",
+                    HotkeyField::ToggleFullscreen,
+                );
+                self.binding_row(
+                    ui,
+                    "Mini player",
+                    "Open or close the floating mini player.",
+                    HotkeyField::ToggleMini,
+                );
+                self.binding_row(
+                    ui,
+                    "Hold to move island pill",
+                    "Hold while dragging the island pill to reposition it.",
+                    HotkeyField::MoveIsland,
+                );
+            });
+            if !self.hotkey_hint.is_empty() && self.recording.is_some_and(HotkeyField::is_global) {
+                ui.weak(&self.hotkey_hint);
+            }
+            if enabled
+                && let Some(status) = &self.status
+            {
+                let h = &self.settings.behavior.hotkeys;
+                let keys = &status.hotkey_status;
+                let mut conflicts = Vec::new();
+                if !h.toggle_controls.is_empty() && !keys.toggle_controls {
+                    conflicts.push(h.toggle_controls.as_str());
+                }
+                if !h.toggle_fullscreen.is_empty() && !keys.toggle_fullscreen {
+                    conflicts.push(h.toggle_fullscreen.as_str());
+                }
+                if !h.toggle_mini.is_empty() && !keys.toggle_mini {
+                    conflicts.push(h.toggle_mini.as_str());
+                }
+                if !conflicts.is_empty() {
+                    ui.label(format!(
+                        "In use by another app: {}. Pick a different shortcut or use the tray menu.",
+                        conflicts.join(", ")
+                    ));
+                }
+            }
+        });
+        group(ui, "Player window", |ui| {
+            switch(
+                ui,
+                &mut self.settings.behavior.hotkeys.window_enabled,
+                "Enable player window shortcuts",
+            );
+            ui.weak("Active only while the full screen or mini player window is focused. Esc always exits full screen or closes the mini player.");
+            let window_enabled = self.settings.behavior.hotkeys.window_enabled;
+            ui.add_enabled_ui(window_enabled, |ui| {
+                ui.add_space(4.);
+                self.binding_row(
+                    ui,
+                    "Play / pause",
+                    "Toggle playback in the focused player window.",
+                    HotkeyField::PlayPause,
+                );
+                self.binding_row(
+                    ui,
+                    "Seek back 5 seconds",
+                    "Jump backward in the current track.",
+                    HotkeyField::SeekBack,
+                );
+                self.binding_row(
+                    ui,
+                    "Seek forward 5 seconds",
+                    "Jump forward in the current track.",
+                    HotkeyField::SeekForward,
+                );
+                self.binding_row(
+                    ui,
+                    "Toggle full screen",
+                    "Switch the stage between full screen and windowed.",
+                    HotkeyField::FullscreenStage,
+                );
+                self.binding_row(
+                    ui,
+                    "Switch mini player view",
+                    "Cycle between artwork and lyrics in the mini player.",
+                    HotkeyField::MiniView,
+                );
+            });
+        });
+    }
+
     fn page_body(&mut self, ui: &mut Ui, page: usize) {
         match page {
             PAGE_ISLAND => self.island_page(ui),
@@ -1115,12 +1305,14 @@ impl SettingsApp {
             PAGE_EFFECTS => self.motion_page(ui),
             PAGE_LYRICS => self.lyrics_page(ui),
             PAGE_SOURCES => group(ui, "Lyric sources", |ui| self.sources(ui)),
+            PAGE_SHORTCUTS => self.shortcuts_page(ui),
             PAGE_ADVANCED => self.advanced(ui),
             _ => group(ui, "Windows and playback", |ui| self.system(ui)),
         }
     }
 
     pub(crate) fn show_panels(&mut self, ctx: &egui::Context) {
+        self.handle_hotkey_recording(ctx);
         let p = Palette::new(ctx.style().visuals.dark_mode);
         egui::SidePanel::left("navigation")
             .exact_width(90.)
@@ -1132,7 +1324,7 @@ impl SettingsApp {
                     &[PAGE_ISLAND, PAGE_MINI, PAGE_FULLSCREEN],
                     &[PAGE_STYLES, PAGE_TEXT, PAGE_EFFECTS],
                     &[PAGE_LYRICS, PAGE_SOURCES],
-                    &[PAGE_GENERAL, PAGE_ADVANCED],
+                    &[PAGE_SHORTCUTS, PAGE_GENERAL, PAGE_ADVANCED],
                 ];
                 for (g, items) in groups.iter().enumerate() {
                     if g > 0 {
@@ -1150,6 +1342,9 @@ impl SettingsApp {
                         ) {
                             self.tab = i;
                             self.search.clear();
+                            self.recording = None;
+                            self.held_mods = (false, false, false);
+                            self.hotkey_hint.clear();
                         }
                     }
                 }
@@ -1276,10 +1471,12 @@ impl SettingsApp {
                                         enabled: !self.preview,
                                     });
                                 }
-                                ui.weak(format!(
-                                    "Press {} for playback controls.",
-                                    self.settings.behavior.hotkeys.toggle_controls
-                                ));
+                                let h = &self.settings.behavior.hotkeys;
+                                ui.weak(if h.enabled && !h.toggle_controls.is_empty() {
+                                    format!("Press {} for playback controls.", h.toggle_controls)
+                                } else {
+                                    "Hold the pointer at the top edge for playback controls.".into()
+                                });
                             });
                         } else if self.tab == PAGE_MINI {
                             mini_sample(ui, &self.settings);

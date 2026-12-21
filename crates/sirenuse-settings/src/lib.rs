@@ -2,6 +2,7 @@
 use eframe::egui::{self, Color32, RichText, Stroke};
 use serde_json::Value;
 use sirenuse_core::{
+    hotkeys::{ParsedBinding, format_binding, is_function_key},
     ipc::{DaemonStatus, IpcEndpoint, IpcRequest, IpcResponse, MonitorInfo},
     settings::*,
 };
@@ -289,6 +290,56 @@ fn select_file(image: bool) -> Result<Option<PathBuf>, String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotkeyField {
+    ToggleControls,
+    ToggleFullscreen,
+    ToggleMini,
+    MoveIsland,
+    PlayPause,
+    SeekBack,
+    SeekForward,
+    FullscreenStage,
+    MiniView,
+}
+
+impl HotkeyField {
+    fn is_global(self) -> bool {
+        matches!(
+            self,
+            Self::ToggleControls | Self::ToggleFullscreen | Self::ToggleMini | Self::MoveIsland
+        )
+    }
+}
+
+fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
+    use egui::Key;
+    let vk = match key {
+        Key::A => 0x41, Key::B => 0x42, Key::C => 0x43, Key::D => 0x44, Key::E => 0x45,
+        Key::F => 0x46, Key::G => 0x47, Key::H => 0x48, Key::I => 0x49, Key::J => 0x4A,
+        Key::K => 0x4B, Key::L => 0x4C, Key::M => 0x4D, Key::N => 0x4E, Key::O => 0x4F,
+        Key::P => 0x50, Key::Q => 0x51, Key::R => 0x52, Key::S => 0x53, Key::T => 0x54,
+        Key::U => 0x55, Key::V => 0x56, Key::W => 0x57, Key::X => 0x58, Key::Y => 0x59,
+        Key::Z => 0x5A,
+        Key::Num0 => 0x30, Key::Num1 => 0x31, Key::Num2 => 0x32, Key::Num3 => 0x33,
+        Key::Num4 => 0x34, Key::Num5 => 0x35, Key::Num6 => 0x36, Key::Num7 => 0x37,
+        Key::Num8 => 0x38, Key::Num9 => 0x39,
+        Key::F1 => 0x70, Key::F2 => 0x71, Key::F3 => 0x72, Key::F4 => 0x73, Key::F5 => 0x74,
+        Key::F6 => 0x75, Key::F7 => 0x76, Key::F8 => 0x77, Key::F9 => 0x78, Key::F10 => 0x79,
+        Key::F11 => 0x7A, Key::F12 => 0x7B, Key::F13 => 0x7C, Key::F14 => 0x7D, Key::F15 => 0x7E,
+        Key::F16 => 0x7F, Key::F17 => 0x80, Key::F18 => 0x81, Key::F19 => 0x82, Key::F20 => 0x83,
+        Key::Space => 0x20, Key::Tab => 0x09, Key::Enter => 0x0D, Key::Backspace => 0x08,
+        Key::Delete => 0x2E, Key::Insert => 0x2D, Key::Home => 0x24, Key::End => 0x23,
+        Key::PageUp => 0x21, Key::PageDown => 0x22,
+        Key::ArrowLeft => 0x25, Key::ArrowUp => 0x26, Key::ArrowRight => 0x27, Key::ArrowDown => 0x28,
+        Key::Minus => 0xBD, Key::Equals => 0xBB, Key::OpenBracket => 0xDB, Key::CloseBracket => 0xDD,
+        Key::Semicolon => 0xBA, Key::Quote => 0xDE, Key::Comma => 0xBC, Key::Period => 0xBE,
+        Key::Slash => 0xBF, Key::Backtick => 0xC0, Key::Backslash => 0xDC,
+        _ => return None,
+    };
+    Some(vk)
+}
+
 struct SettingsApp {
     settings: Settings,
     saved: Settings,
@@ -308,6 +359,9 @@ struct SettingsApp {
     preview: bool,
     confirm_reset: bool,
     confirm_offsets: bool,
+    recording: Option<HotkeyField>,
+    held_mods: (bool, bool, bool),
+    hotkey_hint: String,
 }
 impl SettingsApp {
     fn install_fonts(ctx: &egui::Context, fallback: [bool; 3]) {
@@ -384,6 +438,9 @@ impl SettingsApp {
             preview: false,
             confirm_reset: false,
             confirm_offsets: false,
+            recording: None,
+            held_mods: (false, false, false),
+            hotkey_hint: String::new(),
         };
         app.refresh();
         app.settings.system.start_with_windows = sirenuse_win::startup::get().is_some();
@@ -545,6 +602,114 @@ impl SettingsApp {
                 self.note = "Open Sirenuse to use this action".into();
             }
         }
+    }
+    fn hotkey_field_mut(&mut self, field: HotkeyField) -> &mut String {
+        let h = &mut self.settings.behavior.hotkeys;
+        match field {
+            HotkeyField::ToggleControls => &mut h.toggle_controls,
+            HotkeyField::ToggleFullscreen => &mut h.toggle_fullscreen,
+            HotkeyField::ToggleMini => &mut h.toggle_mini,
+            HotkeyField::MoveIsland => &mut h.move_island,
+            HotkeyField::PlayPause => &mut h.play_pause,
+            HotkeyField::SeekBack => &mut h.seek_back,
+            HotkeyField::SeekForward => &mut h.seek_forward,
+            HotkeyField::FullscreenStage => &mut h.fullscreen_stage,
+            HotkeyField::MiniView => &mut h.mini_view,
+        }
+    }
+    fn handle_hotkey_recording(&mut self, ctx: &egui::Context) {
+        let Some(field) = self.recording else {
+            return;
+        };
+        let (escape, key_pressed, mods) = ctx.input_mut(|i| {
+            let mut esc = false;
+            let mut pressed = None;
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if *key == egui::Key::Escape {
+                        esc = true;
+                    } else if let Some(vk) = egui_key_to_vk(*key) {
+                        pressed = Some((vk, modifiers.ctrl, modifiers.alt, modifiers.shift));
+                    }
+                }
+            }
+            for k in [egui::Key::Tab, egui::Key::Space, egui::Key::Enter, egui::Key::Escape] {
+                i.consume_key(egui::Modifiers::NONE, k);
+                i.consume_key(egui::Modifiers::SHIFT, k);
+                i.consume_key(egui::Modifiers::CTRL, k);
+                i.consume_key(egui::Modifiers::ALT, k);
+            }
+            (esc, pressed, (i.modifiers.ctrl, i.modifiers.alt, i.modifiers.shift))
+        });
+        if escape {
+            self.recording = None;
+            self.held_mods = (false, false, false);
+            self.hotkey_hint.clear();
+            return;
+        }
+        if field == HotkeyField::MoveIsland {
+            if let Some((vk, ctrl, alt, shift)) = key_pressed {
+                *self.hotkey_field_mut(field) = format_binding(ParsedBinding {
+                    ctrl,
+                    alt,
+                    shift,
+                    win: false,
+                    vk: Some(vk),
+                });
+                self.recording = None;
+                self.held_mods = (false, false, false);
+                self.hotkey_hint.clear();
+                return;
+            }
+            let any_now = mods.0 || mods.1 || mods.2;
+            let any_held = self.held_mods.0 || self.held_mods.1 || self.held_mods.2;
+            if any_now {
+                self.held_mods = (
+                    self.held_mods.0 || mods.0,
+                    self.held_mods.1 || mods.1,
+                    self.held_mods.2 || mods.2,
+                );
+            } else if any_held {
+                let (ctrl, alt, shift) = self.held_mods;
+                *self.hotkey_field_mut(field) = format_binding(ParsedBinding {
+                    ctrl,
+                    alt,
+                    shift,
+                    win: false,
+                    vk: None,
+                });
+                self.recording = None;
+                self.held_mods = (false, false, false);
+                self.hotkey_hint.clear();
+            }
+            return;
+        }
+        let Some((vk, ctrl, alt, shift)) = key_pressed else {
+            return;
+        };
+        let has_mod = ctrl || alt || shift;
+        if field.is_global() && !has_mod && !is_function_key(vk) {
+            self.hotkey_hint =
+                "Add Ctrl, Shift, or Alt (or use an F-key) for a global shortcut.".into();
+            return;
+        }
+        *self.hotkey_field_mut(field) = format_binding(ParsedBinding {
+            ctrl,
+            alt,
+            shift,
+            win: false,
+            vk: Some(vk),
+        });
+        self.recording = None;
+        self.held_mods = (false, false, false);
+        self.hotkey_hint.clear();
     }
     fn advanced(&mut self, ui: &mut egui::Ui) {
         group(ui, "Island size", |ui| {

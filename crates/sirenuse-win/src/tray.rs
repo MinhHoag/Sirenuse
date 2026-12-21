@@ -3,6 +3,8 @@
 //! Create [`Tray`] on a thread that runs a message loop; actions are delivered on that thread.
 
 use crate::wide;
+use sirenuse_core::hotkeys::parse_binding;
+use sirenuse_core::ipc::HotkeyStatus;
 use sirenuse_core::settings::{BehaviorMode, Hotkeys};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -34,6 +36,7 @@ const TRAY_MSG: u32 = WM_APP + 1;
 const ICON_ID: u32 = 1;
 const HOTKEY_CONTROLS: i32 = 1;
 const HOTKEY_FULLSCREEN: i32 = 2;
+const HOTKEY_MINI: i32 = 3;
 /// `NIN_SELECT | NINF_KEY` (not exported by the `windows` crate).
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 
@@ -50,11 +53,12 @@ pub enum TrayAction {
     Restart,
     Quit,
     ToggleFullscreen,
+    ToggleMini,
     PauseDisplays,
 }
 
 impl TrayAction {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::OpenSettings,
         Self::ToggleControls,
         Self::ToggleMode,
@@ -65,6 +69,7 @@ impl TrayAction {
         Self::Restart,
         Self::Quit,
         Self::ToggleFullscreen,
+        Self::ToggleMini,
         Self::PauseDisplays,
     ];
 
@@ -161,31 +166,53 @@ impl Tray {
         self.state.mode.set(mode);
     }
 
-    /// (Re)registers both global hotkeys. Returns the combos that could not be registered
-    /// (unparseable or already taken by another app).
-    pub fn set_hotkeys(&self, hotkeys: &Hotkeys) -> Vec<String> {
-        self.state
-            .fullscreen_hotkey
-            .replace(hotkeys.toggle_fullscreen.clone());
+    /// (Re)registers global hotkeys when enabled. Returns per-action status and failed combos.
+    pub fn set_hotkeys(&self, hotkeys: &Hotkeys) -> (HotkeyStatus, Vec<String>) {
+        // SAFETY: hotkeys bound to our own window.
+        unsafe {
+            for id in [HOTKEY_CONTROLS, HOTKEY_FULLSCREEN, HOTKEY_MINI] {
+                let _ = UnregisterHotKey(Some(self.hwnd), id);
+            }
+        }
+        if !hotkeys.enabled {
+            self.state.controls_hotkey.replace(String::new());
+            self.state.fullscreen_hotkey.replace(String::new());
+            return (
+                HotkeyStatus {
+                    toggle_controls: true,
+                    toggle_fullscreen: true,
+                    toggle_mini: true,
+                },
+                Vec::new(),
+            );
+        }
         self.state
             .controls_hotkey
-            .replace(hotkeys.toggle_controls.clone());
-        [
-            (HOTKEY_CONTROLS, &hotkeys.toggle_controls),
-            (HOTKEY_FULLSCREEN, &hotkeys.toggle_fullscreen),
-        ]
-        .into_iter()
-        .filter(|(id, combo)| {
-            // SAFETY: hotkeys bound to our own window.
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.hwnd), *id);
-                parse_hotkey(combo).is_none_or(|(mods, vk)| {
-                    RegisterHotKey(Some(self.hwnd), *id, mods | MOD_NOREPEAT, vk).is_err()
-                })
+            .replace(hotkeys.toggle_controls.trim().to_owned());
+        self.state
+            .fullscreen_hotkey
+            .replace(hotkeys.toggle_fullscreen.trim().to_owned());
+        let mut failed = Vec::new();
+        let mut register = |id: i32, combo: &str| {
+            let trimmed = combo.trim();
+            if trimmed.is_empty() {
+                return true;
             }
-        })
-        .map(|(_, combo)| combo.clone())
-        .collect()
+            let ok = parse_hotkey(trimmed).is_some_and(|(mods, vk)| {
+                // SAFETY: hotkeys bound to our own window.
+                unsafe { RegisterHotKey(Some(self.hwnd), id, mods | MOD_NOREPEAT, vk).is_ok() }
+            });
+            if !ok {
+                failed.push(trimmed.to_owned());
+            }
+            ok
+        };
+        let status = HotkeyStatus {
+            toggle_controls: register(HOTKEY_CONTROLS, &hotkeys.toggle_controls),
+            toggle_fullscreen: register(HOTKEY_FULLSCREEN, &hotkeys.toggle_fullscreen),
+            toggle_mini: register(HOTKEY_MINI, &hotkeys.toggle_mini),
+        };
+        (status, failed)
     }
 }
 
@@ -198,31 +225,22 @@ impl Drop for Tray {
 
 /// Parses `Alt+I`, `Ctrl+Shift+F5`, `Win+0` style combos into modifiers and a virtual key.
 pub fn parse_hotkey(combo: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    let b = parse_binding(combo)?;
+    let vk = b.vk?;
     let mut mods = HOT_KEY_MODIFIERS(0);
-    let mut key = None;
-    for part in combo.split('+').map(str::trim) {
-        match part.to_ascii_lowercase().as_str() {
-            "alt" => mods |= MOD_ALT,
-            "ctrl" | "control" => mods |= MOD_CONTROL,
-            "shift" => mods |= MOD_SHIFT,
-            "win" => mods |= MOD_WIN,
-            k if key.is_none() => {
-                let b = k.as_bytes();
-                key = match (
-                    b.len(),
-                    k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()),
-                ) {
-                    (1, _) if b[0].is_ascii_alphanumeric() => {
-                        Some(b[0].to_ascii_uppercase() as u32)
-                    }
-                    (_, Some(n @ 1..=24)) => Some(0x70 + n - 1),
-                    _ => return None,
-                };
-            }
-            _ => return None,
-        }
+    if b.alt {
+        mods |= MOD_ALT;
     }
-    key.map(|vk| (mods, vk))
+    if b.ctrl {
+        mods |= MOD_CONTROL;
+    }
+    if b.shift {
+        mods |= MOD_SHIFT;
+    }
+    if b.win {
+        mods |= MOD_WIN;
+    }
+    Some((mods, vk))
 }
 
 fn notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
@@ -292,8 +310,18 @@ fn menu_icon(action: TrayAction, paused: bool, size: i32) -> Result<windows::Win
 }
 
 fn show_menu(hwnd: HWND, st: &State, at: POINT) {
-    let controls = format!("Hover\t{}", st.controls_hotkey.borrow());
-    let stage = format!("Fullscreen\t{}", st.fullscreen_hotkey.borrow());
+    let controls_key = st.controls_hotkey.borrow();
+    let controls = if controls_key.is_empty() {
+        "Hover".into()
+    } else {
+        format!("Hover\t{controls_key}")
+    };
+    let stage_key = st.fullscreen_hotkey.borrow();
+    let stage = if stage_key.is_empty() {
+        "Fullscreen".into()
+    } else {
+        format!("Fullscreen\t{stage_key}")
+    };
     let items: [Option<(TrayAction, &str)>; 8] = [
         Some((TrayAction::ToggleControls, &controls)),
         Some((TrayAction::ToggleFullscreen, &stage)),
@@ -375,6 +403,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match wp.0 as i32 {
                     HOTKEY_CONTROLS => st.emit(TrayAction::ToggleControls),
                     HOTKEY_FULLSCREEN => st.emit(TrayAction::ToggleFullscreen),
+                    HOTKEY_MINI => st.emit(TrayAction::ToggleMini),
                     _ => {}
                 }
                 return LRESULT(0);
@@ -383,6 +412,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 notify(NIM_DELETE, hwnd, st.icon);
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CONTROLS);
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_FULLSCREEN);
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MINI);
             }
             WM_NCDESTROY => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -484,6 +514,16 @@ mod tests {
         assert_eq!(alpha, 255);
         assert!(blue > red, "navy body");
         assert!(at(24, 16) & 255 > 180, "white audio bar");
+    }
+
+    #[test]
+    fn default_hotkeys_register_nothing_and_report_ok() {
+        let tray = Tray::new(BehaviorMode::default(), |_| {}).unwrap();
+        let (status, failed) = tray.set_hotkeys(&Hotkeys::default());
+        assert!(status.toggle_controls && status.toggle_fullscreen && status.toggle_mini);
+        assert!(failed.is_empty());
+        assert!(tray.state.controls_hotkey.borrow().is_empty());
+        assert!(tray.state.fullscreen_hotkey.borrow().is_empty());
     }
 
     #[test]

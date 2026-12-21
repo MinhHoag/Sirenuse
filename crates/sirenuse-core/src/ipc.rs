@@ -107,6 +107,8 @@ pub struct MonitorInfo {
 pub struct HotkeyStatus {
     pub toggle_controls: bool,
     pub toggle_fullscreen: bool,
+    #[serde(default)]
+    pub toggle_mini: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -6,7 +6,7 @@ use sirenuse_core::{
     clock::{OffsetStore, PlaybackClock},
     ipc::{self, *},
     model::{PlaybackSnapshot, PlaybackStatus},
-    settings::{BehaviorMode, Settings},
+    settings::{BehaviorMode, Hotkeys, Settings},
     smart_policy::*,
 };
 use sirenuse_island::{Action, Island};
@@ -33,7 +33,10 @@ use windows::{
             Threading::CreateMutexW,
         },
         UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MENU},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+                VK_TAB,
+            },
             WindowsAndMessaging::GetCursorPos,
         },
     },
@@ -93,6 +96,28 @@ fn attach_cli_console() -> Vec<MutexHandle> {
         redirected.into_iter().map(|(_, handle)| handle).collect()
     }
 }
+fn is_hold_binding_active(hotkeys: &Hotkeys) -> bool {
+    if !hotkeys.enabled || hotkeys.move_island.trim().is_empty() {
+        return false;
+    }
+    let Some(b) = sirenuse_core::hotkeys::parse_binding(&hotkeys.move_island) else {
+        return false;
+    };
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) < 0 };
+    let ctrl = down(VK_CONTROL.0 as i32);
+    let alt = down(VK_MENU.0 as i32);
+    let shift = down(VK_SHIFT.0 as i32);
+    let win = down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32);
+    if ctrl != b.ctrl || alt != b.alt || shift != b.shift || win != b.win {
+        return false;
+    }
+    // Never treat Alt+Tab task switching as moving the island even if Alt is bound.
+    if b.alt && down(VK_TAB.0 as i32) {
+        return false;
+    }
+    b.vk.is_none_or(|vk| down(vk as i32))
+}
+
 fn resolution_changed(
     previous: &sirenuse_core::model::Track,
     next: &sirenuse_core::model::Track,
@@ -109,7 +134,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let request = match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Sirenuse [--status | --shutdown | --toggle-controls | --settings | --fullscreen | --mini]"
+                    "Sirenuse [--status | --shutdown | --toggle-controls | --settings | --fullscreen | --mini | --toggle-mini]"
                 );
                 return Ok(());
             }
@@ -118,6 +143,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--switch-to-mini" => return sirenuse_fullscreen::switch_to_mini(),
             "--mini" => return sirenuse_fullscreen::run_mini(),
+            "--toggle-mini" => return sirenuse_fullscreen::toggle_mini(),
             "--fullscreen" => {
                 return sirenuse_fullscreen::run();
             }
@@ -271,7 +297,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
     let tray = Tray::new(settings.behavior.mode, move |a| {
         let _ = tray_tx.send(a);
     })?;
-    let mut failed_hotkeys = tray.set_hotkeys(&settings.behavior.hotkeys);
+    let (mut hotkey_status, mut failed_hotkeys) = tray.set_hotkeys(&settings.behavior.hotkeys);
     for combo in &failed_hotkeys {
         eprintln!("Hotkey unavailable: {combo}");
     }
@@ -334,7 +360,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 bridge = bridge::Bridge::new(settings.lyrics.bridge_port);
             }
             worker.set_preferred_players(settings.system.preferred_players.clone());
-            failed_hotkeys = tray.set_hotkeys(&settings.behavior.hotkeys);
+            (hotkey_status, failed_hotkeys) = tray.set_hotkeys(&settings.behavior.hotkeys);
             for combo in &failed_hotkeys {
                 eprintln!("Hotkey unavailable: {combo}");
             }
@@ -354,9 +380,9 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
             .ok_or("No display monitor available")?;
         let mut cursor = POINT::default();
         unsafe { let _ = GetCursorPos(&mut cursor); }
-        let alt = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
-        let moving = island.move_mode(alt);
-        let positioning = moving.is_some() || alt;
+        let move_key = is_hold_binding_active(&settings.behavior.hotkeys);
+        let moving = island.move_mode(move_key);
+        let positioning = moving.is_some() || move_key;
         let scale = mon.dpi as f32 / 96.;
         let drawer = sirenuse_island::target(IslandState::ExpandedDrawer, &settings);
         let pill = island.pill_bounds(&settings);
@@ -445,6 +471,11 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                 TrayAction::ToggleFullscreen => {
                     if !paused {
                         launch("--fullscreen")
+                    }
+                }
+                TrayAction::ToggleMini => {
+                    if !paused {
+                        launch("--toggle-mini")
                     }
                 }
                 TrayAction::ToggleControls => toggle = true,
@@ -570,12 +601,7 @@ fn daemon() -> Result<bool, Box<dyn std::error::Error>> {
                                 ))
                                 .map(|i| l.lines[i].text.clone())
                             }),
-                            hotkey_status: HotkeyStatus {
-                                toggle_controls: !failed_hotkeys
-                                    .contains(&settings.behavior.hotkeys.toggle_controls),
-                                toggle_fullscreen: !failed_hotkeys
-                                    .contains(&settings.behavior.hotkeys.toggle_fullscreen),
-                            },
+                            hotkey_status: hotkey_status.clone(),
                             pid: std::process::id(),
                             version: env!("CARGO_PKG_VERSION").into(),
                             track: if snapshot.track.title.is_empty() {
