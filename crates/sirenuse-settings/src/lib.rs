@@ -968,6 +968,9 @@ impl SettingsApp {
         );
         ui.weak("The waveform follows the sound coming out of your speakers.");
         ui.separator();
+        switch(ui, &mut self.settings.system.ignore_browsers, "Ignore web browsers");
+        ui.weak("Skip media from Chrome, Edge, Firefox, Brave, Opera, and other browsers.");
+        ui.add_space(4.);
         ui.label("Music apps");
         ui.weak("Leave blank to use any player, or separate app names with commas.");
         if ui.text_edit_singleline(&mut self.players).changed() {

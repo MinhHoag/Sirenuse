@@ -420,6 +420,16 @@ fn shortcuts_page_reset_and_search() {
 }
 
 #[test]
+fn ignore_browsers_search_and_reset() {
+    assert!(pages::search_hits("browser").iter().any(|h| h.0 == PAGE_GENERAL));
+    assert!(pages::search_hits("youtube").iter().any(|h| h.0 == PAGE_GENERAL));
+    let mut s = Settings::default();
+    s.system.ignore_browsers = true;
+    pages::reset_page(&mut s, PAGE_GENERAL);
+    assert!(!s.system.ignore_browsers);
+}
+
+#[test]
 fn island_reset_keeps_advanced_timing_and_shortcuts() {
     let mut s = Settings::default();
     s.behavior.dwell_open_ms = 1219;

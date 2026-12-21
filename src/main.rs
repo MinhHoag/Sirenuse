@@ -302,9 +302,13 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let mut island = Island::new()?;
     let (media_tx, media_rx) = mpsc::channel();
     let worker = (!demo_mode).then(|| {
-        SmtcWorker::spawn(settings.system.preferred_players.clone(), move |event| {
-            let _ = media_tx.send(event);
-        })
+        SmtcWorker::spawn(
+            settings.system.preferred_players.clone(),
+            settings.system.ignore_browsers,
+            move |event| {
+                let _ = media_tx.send(event);
+            },
+        )
     });
     let mut demo_player = demo_mode.then(demo::DemoPlayer::new);
     let (tray_tx, tray_rx) = mpsc::channel();
@@ -376,7 +380,10 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
                 bridge = bridge::Bridge::new(settings.lyrics.bridge_port);
             }
             if let Some(w) = worker.as_ref() {
-                w.set_preferred_players(settings.system.preferred_players.clone());
+                w.set_player_filter(
+                    settings.system.preferred_players.clone(),
+                    settings.system.ignore_browsers,
+                );
             }
             (hotkey_status, failed_hotkeys) = tray.set_hotkeys(&settings.behavior.hotkeys);
             for combo in &failed_hotkeys {

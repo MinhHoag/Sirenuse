@@ -23,7 +23,7 @@
 - **Three coordinated native views:** switch seamlessly between the **Island**, a pinnable floating **Mini player** (Poster, Framed, or spinning Vinyl with side-by-side lyrics), and the **Full screen stage** (7 layouts from Split to Captions).
 - **Word-by-word lyrics from 7 sources:** checks `lyricsplus`, `paxsenix`, `amll`, `unison`, `musixmatch`, `netease`, and `lrclib` in your chosen order, supports local `.lrc` / `.ttml` imports, per-song timing offsets, duet colors, backing vocals, and optional translation or romanization.
 - **Built natively for Windows:** written in Rust with Direct2D, DirectComposition, and hardware-accelerated motion (15 style presets, 12 line transitions, 9 word animations, and 9 bundled open-licensed font families).
-- **Works with what you already play:** reads Windows media sessions automatically with zero account login, plus an optional Chrome/Edge bridge (`extensions/sirenuse-bridge`) for tighter browser timing on Spotify Web and YouTube Music.
+- **Works with what you already play:** reads Windows media sessions automatically with zero account login, includes an optional **Ignore web browsers** toggle in **Settings → General** to skip YouTube tabs, and offers an optional Chrome/Edge bridge (`extensions/sirenuse-bridge`) for tighter browser timing on Spotify Web and YouTube Music.
 - **Global shortcuts are off by default:** Sirenuse never steals `Alt`, `Alt+Tab`, or app hotkeys unless you turn them on in **Settings → Shortcuts**, where every key binding is rebindable or clearable.
 
 ## Screenshots

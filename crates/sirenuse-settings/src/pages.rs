@@ -123,6 +123,11 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
         "Browser port",
         "bridge extension spotify web youtube",
     ),
+    (
+        PAGE_GENERAL,
+        "Ignore web browsers",
+        "youtube chrome edge firefox brave opera exclude block browser",
+    ),
     (PAGE_GENERAL, "Media players", "preferred spotify"),
     (PAGE_GENERAL, "Start with Windows", "startup boot login"),
     (PAGE_GENERAL, "Audio sensitivity", "waveform wasapi"),
@@ -242,6 +247,7 @@ pub fn reset_page(s: &mut Settings, page: usize) {
         }
         _ => {
             s.system.preferred_players = d.system.preferred_players;
+            s.system.ignore_browsers = d.system.ignore_browsers;
             s.system.wasapi_sensitivity = d.system.wasapi_sensitivity;
         }
     }

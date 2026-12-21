@@ -383,6 +383,7 @@ impl Default for LyricsSettings {
 pub struct SystemSettings {
     /// Substrings matched against SMTC `SourceAppUserModelId`; empty allows every player.
     pub preferred_players: Vec<String>,
+    pub ignore_browsers: bool,
     /// 0.1..=4.0
     pub wasapi_sensitivity: f32,
     pub start_with_windows: bool,
@@ -394,6 +395,7 @@ impl Default for SystemSettings {
     fn default() -> Self {
         Self {
             preferred_players: Vec::new(),
+            ignore_browsers: false,
             wasapi_sensitivity: 1.0,
             start_with_windows: false,
             show_mic_indicator: true,
@@ -597,6 +599,7 @@ mod tests {
         assert_eq!(s.mini.artwork_style, MiniArtworkStyle::Poster);
         assert!(s.mini.show_surrounding_lines);
         assert!(s.mini.show_progress_bar);
+        assert!(!s.system.ignore_browsers);
         let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, KNOWN_PROVIDERS);
         let mut v = s.clone();
@@ -619,6 +622,7 @@ mod tests {
         s.mini.show_progress_bar = false;
         s.lyrics.providers[0].enabled = false;
         s.system.preferred_players = vec!["Spotify".into()];
+        s.system.ignore_browsers = true;
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s);
         std::fs::remove_file(path).unwrap();

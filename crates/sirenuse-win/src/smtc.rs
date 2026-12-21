@@ -94,7 +94,7 @@ pub enum SmtcEvent {
 enum Msg {
     Refresh,
     Command(MediaCommand),
-    Players(Vec<String>),
+    Players(Vec<String>, bool),
     Shutdown,
 }
 
@@ -107,14 +107,27 @@ pub struct SmtcWorker {
 
 impl SmtcWorker {
     /// Starts the worker. `sink` runs on the worker thread and must not block.
-    pub fn spawn(preferred_players: Vec<String>, sink: impl FnMut(SmtcEvent) + Send + 'static) -> Self {
+    pub fn spawn(
+        preferred_players: Vec<String>,
+        ignore_browsers: bool,
+        sink: impl FnMut(SmtcEvent) + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
         let shutdown = Event::new().expect("create SMTC shutdown event");
         let worker_shutdown = shutdown.clone();
         let thread = std::thread::Builder::new()
             .name("sirenuse-smtc".into())
-            .spawn(move || Worker::new(preferred_players, worker_tx, Box::new(sink), worker_shutdown).run(rx))
+            .spawn(move || {
+                Worker::new(
+                    preferred_players,
+                    ignore_browsers,
+                    worker_tx,
+                    Box::new(sink),
+                    worker_shutdown,
+                )
+                .run(rx)
+            })
             .expect("spawn SMTC thread");
         Self { tx, thread: Some(thread), shutdown }
     }
@@ -123,8 +136,8 @@ impl SmtcWorker {
         let _ = self.tx.send(Msg::Command(cmd));
     }
 
-    pub fn set_preferred_players(&self, players: Vec<String>) {
-        let _ = self.tx.send(Msg::Players(players));
+    pub fn set_player_filter(&self, players: Vec<String>, ignore_browsers: bool) {
+        let _ = self.tx.send(Msg::Players(players, ignore_browsers));
     }
 }
 
@@ -143,7 +156,7 @@ impl Drop for SmtcWorker {
 pub fn snapshot_once(preferred_players: &[String]) -> Result<Option<PlaybackSnapshot>> {
     let shutdown = Event::new()?;
     let manager = wait_async(Manager::RequestAsync()?, &shutdown)?;
-    select_session(&manager, preferred_players)?.map(|s| read_snapshot(&s, &shutdown)).transpose()
+    select_session(&manager, preferred_players, false)?.map(|s| read_snapshot(&s, &shutdown)).transpose()
 }
 
 /// WinRT `DateTime::UniversalTime` to Unix ms. 0 means unknown (zero, pre-epoch, or garbage).
@@ -182,6 +195,7 @@ impl Drop for Subscription {
 
 struct Worker {
     players: Vec<String>,
+    ignore_browsers: bool,
     tx: Sender<Msg>,
     sink: Box<dyn FnMut(SmtcEvent) + Send>,
     manager: Option<(Manager, [i64; 2])>,
@@ -193,8 +207,25 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(players: Vec<String>, tx: Sender<Msg>, sink: Box<dyn FnMut(SmtcEvent) + Send>, shutdown: Arc<Event>) -> Self {
-        Self { players, tx, sink, manager: None, subscription: None, last: None, artwork_track: None, artwork_retry_at: None, shutdown }
+    fn new(
+        players: Vec<String>,
+        ignore_browsers: bool,
+        tx: Sender<Msg>,
+        sink: Box<dyn FnMut(SmtcEvent) + Send>,
+        shutdown: Arc<Event>,
+    ) -> Self {
+        Self {
+            players,
+            ignore_browsers,
+            tx,
+            sink,
+            manager: None,
+            subscription: None,
+            last: None,
+            artwork_track: None,
+            artwork_retry_at: None,
+            shutdown,
+        }
     }
 
     fn run(mut self, rx: Receiver<Msg>) {
@@ -246,7 +277,10 @@ impl Worker {
                     let _ = send_command(&s.session, cmd, &self.shutdown);
                 }
             }
-            Msg::Players(p) => self.players = p,
+            Msg::Players(p, ignore_browsers) => {
+                self.players = p;
+                self.ignore_browsers = ignore_browsers;
+            }
             Msg::Refresh => {}
         }
         true
@@ -270,7 +304,7 @@ impl Worker {
             self.manager = Some((m, tokens));
         }
         let Some((manager, _)) = &self.manager else { return Ok(()) };
-        let session = select_session(manager, &self.players)?;
+        let session = select_session(manager, &self.players, self.ignore_browsers)?;
 
         let identity = session.as_ref().map(|s| s.cast::<IUnknown>().map(|identity| identity.as_raw() as usize)).transpose()?;
         if self.subscription.as_ref().map(|s| s.identity) != identity {
@@ -322,14 +356,75 @@ impl Worker {
     }
 }
 
+pub fn is_browser_app(app_id: &str) -> bool {
+    const EXACT: [&str; 20] = [
+        "chrome",
+        "chrome.exe",
+        "msedge.exe",
+        "msedge",
+        "edge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "opera_gx.exe",
+        "operagx.exe",
+        "opera_air.exe",
+        "vivaldi.exe",
+        "arc.exe",
+        "zen.exe",
+        "waterfox.exe",
+        "librewolf.exe",
+        "floorp.exe",
+        "thorium.exe",
+        "browser.exe",
+        "duckduckgo.exe",
+    ];
+    const SUBSTRINGS: [&str; 19] = [
+        "google.chrome",
+        "chromium",
+        "microsoft.microsoftedge",
+        "mozilla.firefox",
+        "308046b0af4a39cb",
+        "bravesoftware",
+        "operasoftware",
+        "opera_gx",
+        "operagx",
+        "opera_air",
+        "operaair",
+        "vivaldi",
+        "thebrowsercompany.arc",
+        "zenbrowser",
+        "app.zen-browser",
+        "waterfox",
+        "librewolf",
+        "floorp",
+        "yandex.browser",
+    ];
+    let lower = app_id.trim().to_ascii_lowercase();
+    let basename = lower.rsplit(['\\', '/', '!']).next().unwrap_or(&lower);
+    EXACT.contains(&basename)
+        || lower
+            .split(['\\', '/', '!', ' '])
+            .any(|seg| EXACT.contains(&seg))
+        || SUBSTRINGS.iter().any(|pat| lower.contains(pat))
+}
+
+pub fn session_allowed(app_id: &str, preferred_players: &[String], ignore_browsers: bool) -> bool {
+    if ignore_browsers && is_browser_app(app_id) {
+        return false;
+    }
+    if preferred_players.is_empty() {
+        return true;
+    }
+    let lower = app_id.to_lowercase();
+    preferred_players.iter().any(|p| lower.contains(&p.to_lowercase()))
+}
+
 /// Prefers the current session while it plays, else any playing session, else the current one.
-fn select_session(manager: &Manager, players: &[String]) -> Result<Option<Session>> {
+fn select_session(manager: &Manager, players: &[String], ignore_browsers: bool) -> Result<Option<Session>> {
     let allowed = |s: &Session| {
-        players.is_empty()
-            || s.SourceAppUserModelId().is_ok_and(|id| {
-                let id = id.to_string().to_lowercase();
-                players.iter().any(|p| id.contains(&p.to_lowercase()))
-            })
+        s.SourceAppUserModelId()
+            .is_ok_and(|id| session_allowed(&id.to_string(), players, ignore_browsers))
     };
     let playing = |s: &Session| {
         s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == WinStatus::Playing)
@@ -488,6 +583,52 @@ mod tests {
         assert!(is_image(b"RIFF\0\0\0\0WEBPVP8 "));
         assert!(!is_image(b"RIFF\0\0\0\0WAVE"));
         assert!(!is_image(b"<html>"));
+    }
+
+    #[test]
+    fn browser_filter_matches_browsers_without_blocking_music_apps() {
+        for browser in [
+            "chrome.exe",
+            "Chrome",
+            "Google.Chrome.AUMID",
+            "msedge.exe",
+            "MSEdge",
+            "Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge",
+            "firefox.exe",
+            "308046B0AF4A39CB",
+            "Mozilla.Firefox_n80bbvh6b1yt2!App",
+            "BraveSoftware.Brave-Browser",
+            "brave.exe",
+            "OperaSoftware.OperaGXWebBrowser",
+            "opera_air.exe",
+            "Vivaldi.exe",
+            "TheBrowserCompany.Arc_ttt1ap7aakyb4!Arc",
+            "arc.exe",
+            "app.zen-browser.zen",
+            "zen.exe",
+            "waterfox.exe",
+            "librewolf.exe",
+        ] {
+            assert!(is_browser_app(browser), "expected browser match for {browser}");
+            assert!(!session_allowed(browser, &[], true), "expected blocked: {browser}");
+            assert!(session_allowed(browser, &[], false), "expected allowed when off: {browser}");
+        }
+        for player in [
+            "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",
+            "Spotify.exe",
+            "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+            "TIDALMusic.TIDAL",
+            "foobar2000.exe",
+            "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+            "ArcadePlayer.exe",
+        ] {
+            assert!(!is_browser_app(player), "unexpected browser match for {player}");
+            assert!(session_allowed(player, &[], true), "expected allowed: {player}");
+        }
+        let only_spotify = vec!["Spotify".to_string()];
+        assert!(!session_allowed("chrome.exe", &only_spotify, false));
+        assert!(session_allowed("Spotify.exe", &only_spotify, true));
+        assert!(!session_allowed("Spotify!chrome.exe", &only_spotify, true));
     }
 
     #[test]
