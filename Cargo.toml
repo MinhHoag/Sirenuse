@@ -79,6 +79,7 @@ sirenuse-lyrics = { path = "crates/sirenuse-lyrics" }
 sirenuse-fullscreen = { path = "crates/sirenuse-fullscreen" }
 sirenuse-settings = { path = "crates/sirenuse-settings" }
 serde.workspace = true
+image.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 windows.workspace = true
