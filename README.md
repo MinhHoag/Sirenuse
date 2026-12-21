@@ -13,7 +13,7 @@
   <a href="#for-developers"><b>For developers</b></a>
 </p>
 
-<p align="center"><img src="docs/images/sirenuse-demo.gif" width="840" alt="Sirenuse demo showing the Dynamic Island lyrics pill, expanded controls drawer, floating mini player, and full screen lyrics stage"></p>
+<p align="center"><img src="docs/images/sirenuse-demo.webp" width="840" alt="Sirenuse demo showing the Dynamic Island lyrics pill, expanded controls drawer, floating mini player, and full screen lyrics stage"></p>
 
 ---
 
