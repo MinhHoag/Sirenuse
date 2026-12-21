@@ -2,18 +2,36 @@
 
 <h1 align="center">Sirenuse</h1>
 
-<p align="center">Live synced lyrics in a native Windows Dynamic Island, floating mini player, and full screen stage.</p>
+<p align="center"><b>Windows' Dynamic Island, built specifically for your music.</b><br>Written entirely in Rust as a lightweight native background app that serves your music and stays out of your way.</p>
 
 <p align="center">
   <a href="https://github.com/MinhHoag/Sirenuse/releases"><b>Releases</b></a> ·
+  <a href="#lightweight-by-design"><b>Lightweight</b></a> ·
   <a href="#what-stands-out"><b>What stands out</b></a> ·
   <a href="#screenshots"><b>Screenshots</b></a> ·
   <a href="#get-started"><b>Get started</b></a> ·
   <a href="#for-developers"><b>For developers</b></a>
 </p>
 
-<!-- OpenScreen demo recording slot: drop your exported looping GIF at docs/images/sirenuse-demo.gif and swap the src below -->
-<p align="center"><img src="docs/images/fullscreen-stage.png" width="840" alt="Sirenuse full screen lyrics stage with aurora backdrop, duet word-by-word highlight, and translated second line"></p>
+<p align="center"><img src="docs/images/sirenuse-demo.gif" width="840" alt="Sirenuse demo showing the Dynamic Island lyrics pill, expanded controls drawer, floating mini player, and full screen lyrics stage"></p>
+
+---
+
+## Lightweight by design
+
+Pure Rust, Win32, Direct2D, and DirectComposition. No Electron, Chromium, or WebView2 runtime. The **Mini player**, **Full screen stage**, and **Settings** run as separate on-demand processes that exit completely when closed, so your everyday background footprint stays tiny.
+
+| Mode / Artifact | CPU (normalized) | RAM (working set) | When closed |
+| --- | ---: | ---: | ---: |
+| Portable download (`Sirenuse-Windows-x64.zip`) | - | **8.56 MB** | - |
+| Standalone binary (`sirenuse.exe`, 9 bundled fonts) | - | **17.39 MB** | - |
+| Background island (idle / paused, thin lip) | **0.03%** | **64.6 MiB** | - |
+| Background island (active lyrics + waveform, 30 fps) | **0.32%** | **65.4 MiB** | - |
+| Mini player (vinyl + side-by-side lyrics) | **1.05%** | **74.4 MiB** | **0 MB** |
+| Full screen stage (Aurora scene + word-by-word lyrics) | **1.49%** | **74.0 MiB** | **0 MB** |
+| Settings window (native egui / OpenGL) | **0.16%** | **162.5 MiB** | **0 MB** |
+
+<sub>Measured on Sirenuse v0.1.1 (`--demo`, steady-state `psutil` over 4 s per active mode, 2.5 s for Settings) on Windows build 10.0.26300 x64, AMD Ryzen 9 6900HS (8 cores / 16 logical threads). CPU is normalized across all 16 logical threads.</sub>
 
 ---
 
