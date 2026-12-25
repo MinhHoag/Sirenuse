@@ -131,6 +131,11 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
     (PAGE_GENERAL, "Media players", "preferred spotify"),
     (PAGE_GENERAL, "Start with Windows", "startup boot login"),
     (PAGE_GENERAL, "Audio sensitivity", "waveform wasapi"),
+    (
+        PAGE_GENERAL,
+        "Check for updates",
+        "update version release download auto",
+    ),
     (PAGE_GENERAL, "Restart Sirenuse", "daemon"),
     (PAGE_GENERAL, "Restore defaults", "reset everything"),
 ];
@@ -249,6 +254,7 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             s.system.preferred_players = d.system.preferred_players;
             s.system.ignore_browsers = d.system.ignore_browsers;
             s.system.wasapi_sensitivity = d.system.wasapi_sensitivity;
+            s.system.check_for_updates = d.system.check_for_updates;
         }
     }
 }
@@ -1402,6 +1408,9 @@ impl SettingsApp {
                         if !searching {
                             reset = reset_button(ui);
                         }
+                        if self.has_available_update() && update_button(ui) {
+                            self.update_popup_open = !self.update_popup_open;
+                        }
                     });
                 });
                 if reset {
@@ -1493,5 +1502,105 @@ impl SettingsApp {
                         ui.add_space(24.);
                     });
             });
+        self.show_update_popup(ctx, p);
+    }
+
+    fn show_update_popup(&mut self, ctx: &egui::Context, p: Palette) {
+        if !self.update_popup_open || !self.has_available_update() {
+            return;
+        }
+        let Some(update) = self.status.as_ref().map(|s| s.update.clone()) else {
+            return;
+        };
+        let cur = if update.current_version.is_empty() {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            update.current_version.as_str()
+        };
+        let latest = update.latest_version.as_deref().unwrap_or("");
+        let mut close = false;
+        let mut install = false;
+        egui::Window::new("update_card")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-20., 60.))
+            .default_width(340.)
+            .max_width(340.)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(12)
+                    .inner_margin(14),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(312.);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Update available").strong().size(15.));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(4.);
+                egui::CollapsingHeader::new(format!("Version details (v{cur} -> v{latest})"))
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(format!("Current version: v{cur}"));
+                        ui.label(format!("Updated version: v{latest}"));
+                        if let Some(notes) = update
+                            .release_notes
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                        {
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_release_notes")
+                                .max_height(150.)
+                                .show(ui, |ui| {
+                                    ui.label(notes);
+                                });
+                        }
+                    });
+                if let Some(msg) = update.message.as_deref() {
+                    ui.add_space(4.);
+                    ui.weak(msg);
+                }
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui| {
+                    if update.can_install {
+                        let label = match update.phase {
+                            UpdatePhase::Updating => "Updating...",
+                            UpdatePhase::Restarting => "Restarting...",
+                            _ => "Update & restart",
+                        };
+                        let enabled = self.online
+                            && !matches!(
+                                update.phase,
+                                UpdatePhase::Updating | UpdatePhase::Restarting
+                            );
+                        if ui
+                            .add_enabled(enabled, egui::Button::new(label))
+                            .clicked()
+                        {
+                            install = true;
+                        }
+                    }
+                    if let Some(url) = update.release_url.as_deref()
+                        && ui.button("Open on GitHub").clicked()
+                    {
+                        let _ = sirenuse_win::open_url(url);
+                    }
+                });
+            });
+        if close {
+            self.update_popup_open = false;
+        }
+        if install {
+            self.action(IpcRequest::InstallUpdate);
+        }
     }
 }

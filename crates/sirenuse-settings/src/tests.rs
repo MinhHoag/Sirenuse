@@ -117,6 +117,8 @@ fn test_app() -> SettingsApp {
         recording: None,
         held_mods: (false, false, false),
         hotkey_hint: String::new(),
+        update_popup_open: false,
+        saw_updating: false,
     }
 }
 
@@ -130,6 +132,7 @@ fn sidebar_and_settings_fit_both_themes() {
         lyrics_line_count: 55,
         active_line_text: Some("A current lyric line in the status panel".into()),
         hotkey_status: Default::default(),
+        update: Default::default(),
         click_through: true,
         mode: BehaviorMode::default(),
         fps_cap: 30,
@@ -427,6 +430,71 @@ fn ignore_browsers_search_and_reset() {
     s.system.ignore_browsers = true;
     pages::reset_page(&mut s, PAGE_GENERAL);
     assert!(!s.system.ignore_browsers);
+}
+
+#[test]
+fn update_search_finds_general_page() {
+    assert!(
+        pages::search_hits("update")
+            .iter()
+            .any(|&(page, label)| page == PAGE_GENERAL && label == "Check for updates")
+    );
+}
+
+#[test]
+fn reset_general_restores_check_for_updates() {
+    let mut s = Settings::default();
+    s.system.check_for_updates = false;
+    pages::reset_page(&mut s, PAGE_GENERAL);
+    assert!(s.system.check_for_updates);
+}
+
+#[test]
+fn has_available_update_visibility_rules() {
+    let mut app = test_app();
+    let set = |app: &mut SettingsApp, phase: UpdatePhase, latest: Option<&str>| {
+        app.status = Some(DaemonStatus {
+            lyrics_source: None,
+            lyrics_sync: "none".into(),
+            lyrics_line_count: 0,
+            active_line_text: None,
+            hotkey_status: Default::default(),
+            update: sirenuse_core::ipc::UpdateStatus {
+                phase,
+                current_version: "0.1.1".into(),
+                latest_version: latest.map(str::to_owned),
+                ..Default::default()
+            },
+            click_through: true,
+            mode: BehaviorMode::default(),
+            fps_cap: 30,
+            duration_ms: 0,
+            lyrics_status: "idle".into(),
+            pid: 1,
+            version: "0.1.1".into(),
+            track: None,
+            playback: sirenuse_core::model::PlaybackStatus::Stopped,
+            position_ms: 0,
+            island: sirenuse_core::smart_policy::IslandState::Hidden,
+            lyrics_provider: None,
+            offset_ms: 0,
+        });
+    };
+    for phase in [UpdatePhase::Idle, UpdatePhase::Checking, UpdatePhase::UpToDate] {
+        set(&mut app, phase, Some("0.2.0"));
+        assert!(!app.has_available_update());
+    }
+    set(&mut app, UpdatePhase::Error, None);
+    assert!(!app.has_available_update());
+    for phase in [
+        UpdatePhase::Available,
+        UpdatePhase::Updating,
+        UpdatePhase::Restarting,
+        UpdatePhase::Error,
+    ] {
+        set(&mut app, phase, Some("0.2.0"));
+        assert!(app.has_available_update());
+    }
 }
 
 #[test]

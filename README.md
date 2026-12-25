@@ -89,7 +89,7 @@ Open **Settings** to pick a **Style**, tune the **Island**, **Mini player**, or 
 
 - **Local by default:** settings, per-song offsets, local lyric imports, and cache stay in `%LOCALAPPDATA%\Sirenuse`.
 - **No audio recorded:** the waveform reads live speaker output only to animate bars while music plays.
-- **Network calls:** track metadata is sent to your enabled lyrics providers. Enabling **Translation** sends lyric text to Google Translate.
+- **Network calls:** track metadata is sent to your enabled lyrics providers. Enabling **Translation** sends lyric text to Google Translate. Once per day (outside `--demo`), Sirenuse checks GitHub Releases for a newer stable version; you can turn this off in **Settings → General**.
 - **Clean keyboard behavior:** global hotkeys are off out of the box and `Alt` is unbound. Player window shortcuts (`Space`, `Left`/`Right`, `F11`, `Tab`, `Esc`) only fire when a Sirenuse player window is focused, and every binding can be changed or cleared in **Shortcuts**.
 
 ---

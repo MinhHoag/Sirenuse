@@ -81,6 +81,8 @@ sirenuse-settings = { path = "crates/sirenuse-settings" }
 serde.workspace = true
 image.workspace = true
 tokio.workspace = true
+reqwest.workspace = true
+ring = "0.17"
 serde_json.workspace = true
 windows.workspace = true
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

@@ -3,7 +3,7 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use serde_json::Value;
 use sirenuse_core::{
     hotkeys::{ParsedBinding, format_binding, is_function_key},
-    ipc::{DaemonStatus, IpcEndpoint, IpcRequest, IpcResponse, MonitorInfo},
+    ipc::{DaemonStatus, IpcEndpoint, IpcRequest, IpcResponse, MonitorInfo, UpdatePhase},
     settings::*,
 };
 use std::{
@@ -362,6 +362,8 @@ struct SettingsApp {
     recording: Option<HotkeyField>,
     held_mods: (bool, bool, bool),
     hotkey_hint: String,
+    update_popup_open: bool,
+    saw_updating: bool,
 }
 impl SettingsApp {
     fn install_fonts(ctx: &egui::Context, fallback: [bool; 3]) {
@@ -441,6 +443,8 @@ impl SettingsApp {
             recording: None,
             held_mods: (false, false, false),
             hotkey_hint: String::new(),
+            update_popup_open: false,
+            saw_updating: false,
         };
         app.refresh();
         app.settings.system.start_with_windows = sirenuse_win::startup::get().is_some();
@@ -494,6 +498,24 @@ impl SettingsApp {
                 installed_fonts: _,
                 monitors,
             }) => {
+                let phase = status.update.phase;
+                match phase {
+                    UpdatePhase::Updating => self.saw_updating = true,
+                    UpdatePhase::Available
+                    | UpdatePhase::UpToDate
+                    | UpdatePhase::Idle
+                    | UpdatePhase::Error => self.saw_updating = false,
+                    UpdatePhase::Checking | UpdatePhase::Restarting => {}
+                }
+                self.next_poll = Instant::now()
+                    + if matches!(
+                        phase,
+                        UpdatePhase::Checking | UpdatePhase::Updating | UpdatePhase::Restarting
+                    ) {
+                        Duration::from_millis(200)
+                    } else {
+                        POLL
+                    };
                 self.online = true;
                 self.status = Some(status);
                 self.monitors = monitors;
@@ -977,6 +999,61 @@ impl SettingsApp {
             self.settings.system.preferred_players = parse_players(&self.players);
         }
         ui.separator();
+        switch(
+            ui,
+            &mut self.settings.system.check_for_updates,
+            "Check for updates automatically",
+        );
+        let update = self.status.as_ref().map(|s| s.update.clone());
+        let phase = update.as_ref().map_or(UpdatePhase::Idle, |u| u.phase);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.online
+                        && !matches!(
+                            phase,
+                            UpdatePhase::Checking | UpdatePhase::Updating | UpdatePhase::Restarting
+                        ),
+                    egui::Button::new("Check for updates"),
+                )
+                .clicked()
+            {
+                self.action(IpcRequest::CheckForUpdates);
+            }
+            match phase {
+                UpdatePhase::Checking => {
+                    ui.weak("Checking...");
+                }
+                UpdatePhase::UpToDate => {
+                    ui.weak("Up to date");
+                }
+                UpdatePhase::Available => {
+                    let latest = update
+                        .as_ref()
+                        .and_then(|u| u.latest_version.as_deref())
+                        .unwrap_or("");
+                    ui.label(format!("v{latest} available"));
+                    if ui.button("View update").clicked() {
+                        self.update_popup_open = true;
+                    }
+                }
+                UpdatePhase::Updating => {
+                    ui.weak("Updating...");
+                }
+                UpdatePhase::Restarting => {
+                    ui.weak("Restarting...");
+                }
+                UpdatePhase::Error => {
+                    let msg = update
+                        .as_ref()
+                        .and_then(|u| u.message.as_deref())
+                        .unwrap_or("Update check failed");
+                    ui.weak(msg);
+                }
+                UpdatePhase::Idle => {}
+            }
+        });
+        ui.separator();
         if ui
             .add_enabled(self.online, egui::Button::new("Restart Sirenuse"))
             .clicked()
@@ -1019,6 +1096,18 @@ impl SettingsApp {
                 .to_string(),
         );
     }
+    fn has_available_update(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| {
+            s.update.latest_version.is_some()
+                && matches!(
+                    s.update.phase,
+                    UpdatePhase::Available
+                        | UpdatePhase::Updating
+                        | UpdatePhase::Restarting
+                        | UpdatePhase::Error
+                )
+        })
+    }
 }
 fn slider<T: egui::emath::Numeric>(
     ui: &mut egui::Ui,
@@ -1060,6 +1149,15 @@ impl eframe::App for SettingsApp {
         }
         if !minimized && now >= self.next_poll {
             self.refresh();
+            if self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.update.phase == UpdatePhase::Restarting)
+                || (self.saw_updating && !self.online)
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
             // These three Windows font collections total about 45 MiB. Load only
             // scripts the current metadata needs and release them on track change.
             let mut fallback = [false; 3];

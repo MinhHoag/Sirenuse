@@ -389,6 +389,7 @@ pub struct SystemSettings {
     pub start_with_windows: bool,
     pub show_mic_indicator: bool,
     pub show_camera_indicator: bool,
+    pub check_for_updates: bool,
 }
 
 impl Default for SystemSettings {
@@ -400,6 +401,7 @@ impl Default for SystemSettings {
             start_with_windows: false,
             show_mic_indicator: true,
             show_camera_indicator: true,
+            check_for_updates: true,
         }
     }
 }
@@ -743,6 +745,13 @@ mod tests {
     fn enums_serialize_snake_case() {
         assert_eq!(serde_json::to_string(&FullscreenRule::DimClickThrough).unwrap(), r#""dim_click_through""#);
         assert_eq!(serde_json::to_string(&AccentMode::Custom([1, 2, 3])).unwrap(), r#"{"custom":[1,2,3]}"#);
+    }
+
+    #[test]
+    fn check_for_updates_defaults_true_for_legacy_json() {
+        assert!(SystemSettings::default().check_for_updates);
+        let legacy: SystemSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.check_for_updates);
     }
 }
 

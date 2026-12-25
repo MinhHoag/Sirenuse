@@ -2856,6 +2856,8 @@ name = "sirenuse"
 version = "0.1.1"
 dependencies = [
  "image",
+ "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sirenuse-core",

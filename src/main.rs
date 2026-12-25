@@ -3,6 +3,7 @@ mod bridge;
 mod demo;
 mod placement;
 mod lyrics;
+mod update;
 use sirenuse_core::{
     clock::{OffsetStore, PlaybackClock},
     ipc::{self, *},
@@ -194,6 +195,11 @@ fn run_daemon(demo_mode: bool) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Err("Running instance is not responding".into());
     }
+    if !demo_mode
+        && let Ok(exe) = std::env::current_exe()
+    {
+        update::cleanup_old_executable(&exe);
+    }
     let restart = daemon(demo_mode)?;
     drop(_mutex);
     if restart {
@@ -343,6 +349,18 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let mut lyrics_worker = (!demo_mode)
         .then(lyrics::LyricsWorker::new)
         .transpose()?;
+    let mut updater = lyrics_worker
+        .as_ref()
+        .map(|lw| {
+            update::UpdateWorker::new(
+                lw.runtime(),
+                env!("CARGO_PKG_VERSION"),
+                settings.system.check_for_updates,
+            )
+        })
+        .transpose()?;
+    let mut restart_at: Option<Instant> = None;
+    let mut update_restart = false;
     let mut lyric_settings = settings.clone();
     let mut fetch_lyrics = false;
     let mut refresh_lyrics = false;
@@ -378,6 +396,11 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
             }
             if settings.lyrics.bridge_port != applied.lyrics.bridge_port {
                 bridge = bridge::Bridge::new(settings.lyrics.bridge_port);
+            }
+            if settings.system.check_for_updates != applied.system.check_for_updates
+                && let Some(u) = updater.as_mut()
+            {
+                u.set_auto_check(settings.system.check_for_updates);
             }
             if let Some(w) = worker.as_ref() {
                 w.set_player_filter(
@@ -654,6 +677,13 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
                                 .map(|i| l.lines[i].text.clone())
                             }),
                             hotkey_status: hotkey_status.clone(),
+                            update: updater
+                                .as_ref()
+                                .map(|u| u.status().clone())
+                                .unwrap_or_else(|| UpdateStatus {
+                                    current_version: env!("CARGO_PKG_VERSION").into(),
+                                    ..Default::default()
+                                }),
                             pid: std::process::id(),
                             version: env!("CARGO_PKG_VERSION").into(),
                             track: if snapshot.track.title.is_empty() {
@@ -765,6 +795,24 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
                     refresh_lyrics = true;
                     IpcResponse::Ok
                 }
+                IpcRequest::CheckForUpdates => match updater.as_mut() {
+                    Some(u) if !demo_mode => {
+                        u.check_now();
+                        IpcResponse::Ok
+                    }
+                    _ => IpcResponse::Error {
+                        message: "Update checks are unavailable in demo mode".into(),
+                    },
+                },
+                IpcRequest::InstallUpdate => match updater.as_mut() {
+                    Some(u) if !demo_mode => {
+                        u.install_now();
+                        IpcResponse::Ok
+                    }
+                    _ => IpcResponse::Error {
+                        message: "Updates are unavailable in demo mode".into(),
+                    },
+                },
                 IpcRequest::ImportLocalLyrics { path } => {
                     if snapshot.track.title.is_empty() {
                         IpcResponse::Error {
@@ -953,6 +1001,14 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
             revision += 1;
             island.dirty = true;
         }
+        if updater.as_mut().is_some_and(update::UpdateWorker::poll) {
+            restart_at = Some(now + Duration::from_millis(600));
+        }
+        if restart_at.is_some_and(|at| now >= at) {
+            update_restart = true;
+            restart = true;
+            quit = true;
+        }
         if preview.is_some() {
             island.set_lyrics(Some(&sample), "loaded", &settings);
         } else if let Some(d) = demo_player.as_ref() {
@@ -1027,6 +1083,9 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
             33
         };
         sirenuse_island::wait(wait);
+    }
+    if should_close_child_windows(restart, update_restart) {
+        close_child_windows();
     }
     drop(server);
     drop(tray);
@@ -1109,9 +1168,38 @@ fn patch_settings(
     settings.validate();
     Ok(settings)
 }
+fn should_close_child_windows(restart: bool, update_restart: bool) -> bool {
+    !restart || update_restart
+}
+
+fn close_child_windows() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+    use windows::core::PCWSTR;
+    for (class, title) in [
+        (PCWSTR::null(), w!("Sirenuse Settings")),
+        (w!("Sirenuse.Fullscreen.Stage"), PCWSTR::null()),
+        (w!("Sirenuse.Mini"), PCWSTR::null()),
+    ] {
+        // SAFETY: read-only window lookup followed by posting WM_CLOSE to our own child windows.
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(class, title) {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_windows_close_on_quit_and_update_restart_only() {
+        assert!(should_close_child_windows(false, false));
+        assert!(!should_close_child_windows(true, false));
+        assert!(should_close_child_windows(true, true));
+    }
     #[test]
     fn preview_has_timed_words_and_localized_second_lines() {
         let mut s = Settings::default();

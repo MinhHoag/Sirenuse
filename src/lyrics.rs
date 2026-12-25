@@ -52,6 +52,9 @@ impl LyricsWorker {
             status: "idle",
         })
     }
+    pub fn runtime(&self) -> tokio::runtime::Handle {
+        self.runtime.clone()
+    }
     pub fn fetch(
         &mut self,
         track: Track,

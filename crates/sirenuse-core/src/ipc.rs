@@ -57,6 +57,8 @@ pub enum IpcRequest {
     },
     ResetOffset,
     RefetchLyrics,
+    CheckForUpdates,
+    InstallUpdate,
     Quit,
 }
 
@@ -111,6 +113,31 @@ pub struct HotkeyStatus {
     pub toggle_mini: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Updating,
+    Restarting,
+    Error,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateStatus {
+    pub phase: UpdatePhase,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub release_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub can_install: bool,
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     #[serde(default)]
@@ -123,6 +150,8 @@ pub struct DaemonStatus {
     pub active_line_text: Option<String>,
     #[serde(default)]
     pub hotkey_status: HotkeyStatus,
+    #[serde(default)]
+    pub update: UpdateStatus,
     pub click_through: bool,
     pub mode: crate::settings::BehaviorMode,
     pub fps_cap: u32,
@@ -280,6 +309,7 @@ mod tests {
             lyrics_line_count: 0,
             active_line_text: None,
             hotkey_status: HotkeyStatus::default(),
+            update: UpdateStatus::default(),
             click_through: true,
             mode: crate::settings::BehaviorMode::InvertedSmart,
             fps_cap: 30,
@@ -329,15 +359,16 @@ mod tests {
 
     #[test]
     fn state_commands_roundtrip_and_status_accepts_old_fields() {
-        for request in [IpcRequest::GetState, IpcRequest::ClearTrackOffsets, IpcRequest::RefetchLyrics, IpcRequest::ResetSettings, IpcRequest::RestartDaemon, IpcRequest::ImportLocalLyrics { path: PathBuf::from("lyrics.lrc") }, IpcRequest::PatchSettings { patch: serde_json::json!({"typography":{"estimate_words":false}}) }] {
+        for request in [IpcRequest::GetState, IpcRequest::ClearTrackOffsets, IpcRequest::RefetchLyrics, IpcRequest::CheckForUpdates, IpcRequest::InstallUpdate, IpcRequest::ResetSettings, IpcRequest::RestartDaemon, IpcRequest::ImportLocalLyrics { path: PathBuf::from("lyrics.lrc") }, IpcRequest::PatchSettings { patch: serde_json::json!({"typography":{"estimate_words":false}}) }] {
             let json = serde_json::to_string(&request).unwrap();
             assert_eq!(serde_json::from_str::<IpcRequest>(&json).unwrap(), request);
         }
         let mut value = serde_json::to_value(status()).unwrap();
-        for field in ["lyrics_source", "lyrics_sync", "lyrics_line_count", "active_line_text", "hotkey_status"] { value.as_object_mut().unwrap().remove(field); }
+        for field in ["lyrics_source", "lyrics_sync", "lyrics_line_count", "active_line_text", "hotkey_status", "update"] { value.as_object_mut().unwrap().remove(field); }
         let old: DaemonStatus = serde_json::from_value(value).unwrap();
         assert_eq!(old.lyrics_line_count, 0);
         assert_eq!(old.hotkey_status, HotkeyStatus::default());
+        assert_eq!(old.update.phase, UpdatePhase::Idle);
     }
 
     #[test]

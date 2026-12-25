@@ -1562,3 +1562,37 @@ pub fn reset_button(ui: &mut Ui) -> bool {
     ));
     response.clicked()
 }
+
+/// Compact header button shown when a newer stable release is available.
+pub fn update_button(ui: &mut Ui) -> bool {
+    const TIP: &str = "Update available";
+    let p = palette(ui);
+    let (r, response) = ui.allocate_exact_size(vec2(32., 32.), Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(TIP);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, TIP));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(r, 9., p.selection);
+    }
+    let color = if response.hovered() { p.ink } else { p.muted };
+    let stroke = Stroke::new(1.6_f32, color);
+    let c = r.center();
+    let painter = ui.painter();
+    painter.line_segment([c + vec2(0., -7.), c + vec2(0., 2.)], stroke);
+    painter.add(egui::Shape::line(
+        vec![c + vec2(-4., -2.), c + vec2(0., 2.), c + vec2(4., -2.)],
+        stroke,
+    ));
+    painter.add(egui::Shape::line(
+        vec![
+            c + vec2(-6.5, 3.),
+            c + vec2(-6.5, 6.5),
+            c + vec2(6.5, 6.5),
+            c + vec2(6.5, 3.),
+        ],
+        stroke,
+    ));
+    painter.circle_filled(r.right_top() + vec2(-6.5, 6.5), 3.5, selection_blue(ui));
+    response.clicked()
+}
