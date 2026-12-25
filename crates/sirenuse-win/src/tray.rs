@@ -8,19 +8,20 @@ use sirenuse_core::ipc::HotkeyStatus;
 use sirenuse_core::settings::{BehaviorMode, Hotkeys};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NIN_SELECT,
-    NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIN_SELECT, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
@@ -28,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
     SM_CXSMICON, SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_HOTKEY, WM_NCDESTROY, WM_NULL, WNDCLASSEXW, WS_OVERLAPPED,
+    WM_DESTROY, WM_HOTKEY, WM_NCDESTROY, WM_NULL, WM_SETTINGCHANGE, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -84,7 +85,9 @@ struct State {
     paused: Cell<bool>,
     controls_hotkey: RefCell<String>,
     fullscreen_hotkey: RefCell<String>,
-    icon: HICON,
+    icon: Cell<HICON>,
+    icon_size: i32,
+    light_taskbar: Cell<bool>,
     taskbar_created: u32,
 }
 
@@ -100,7 +103,7 @@ impl State {
 impl Drop for State {
     fn drop(&mut self) {
         // SAFETY: the icon was created by this state and is no longer referenced by the shell.
-        let _ = unsafe { DestroyIcon(self.icon) };
+        let _ = unsafe { DestroyIcon(self.icon.get()) };
     }
 }
 
@@ -115,13 +118,16 @@ impl Tray {
         // SAFETY: standard window class and window creation on the calling thread.
         unsafe {
             let size = GetSystemMetrics(SM_CXSMICON).max(16);
+            let light = taskbar_is_light();
             let state = Rc::new(State {
                 on_action: RefCell::new(Box::new(on_action)),
                 mode: Cell::new(mode),
                 paused: Cell::new(false),
                 controls_hotkey: RefCell::new(Hotkeys::default().toggle_controls),
                 fullscreen_hotkey: RefCell::new(Hotkeys::default().toggle_fullscreen),
-                icon: create_icon(size)?,
+                icon: Cell::new(create_icon(size, light)?),
+                icon_size: size,
+                light_taskbar: Cell::new(light),
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -152,7 +158,7 @@ impl Tray {
             )?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::into_raw(state.clone()) as isize);
             // The shell may not be up yet at sign-in; TaskbarCreated re-adds the icon later.
-            add_icon(hwnd, state.icon);
+            add_icon(hwnd, state.icon.get());
             Ok(Self { hwnd, state })
         }
     }
@@ -408,8 +414,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
+            WM_SETTINGCHANGE => {
+                let light = taskbar_is_light();
+                if light != st.light_taskbar.get() {
+                    if let Ok(next) = create_icon(st.icon_size, light) {
+                        let prev = st.icon.replace(next);
+                        st.light_taskbar.set(light);
+                        notify(NIM_MODIFY, hwnd, next);
+                        let _ = DestroyIcon(prev);
+                    }
+                }
+            }
             WM_DESTROY => {
-                notify(NIM_DELETE, hwnd, st.icon);
+                notify(NIM_DELETE, hwnd, st.icon.get());
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_CONTROLS);
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_FULLSCREEN);
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MINI);
@@ -418,16 +435,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 Rc::decrement_strong_count(ptr);
             }
-            m if m == st.taskbar_created => add_icon(hwnd, st.icon),
+            m if m == st.taskbar_created => add_icon(hwnd, st.icon.get()),
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 }
 
+fn light_from_registry_value(value: Option<u32>) -> bool {
+    value == Some(1)
+}
+
+fn taskbar_is_light() -> bool {
+    let mut value = 0u32;
+    let mut bytes = 4u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut bytes),
+        )
+    };
+    light_from_registry_value((result == ERROR_SUCCESS && bytes == 4).then_some(value))
+}
+
 /// Windows expects premultiplied BGRA pixels for an alpha-blended icon.
 pub fn icon_pixels(size: i32) -> Vec<u32> {
-    sirenuse_core::icon_rgba(size as u32)
+    icon_pixels_for_theme(size, taskbar_is_light())
+}
+
+fn icon_pixels_for_theme(size: i32, light_taskbar: bool) -> Vec<u32> {
+    sirenuse_core::icon_tray_rgba(size as u32, light_taskbar)
         .chunks_exact(4)
         .map(|p| {
             let premul = |c: u8| ((c as u16 * p[3] as u16 + 127) / 255) as u8;
@@ -456,8 +498,8 @@ fn square_bitmap(size: i32) -> Result<(windows::Win32::Graphics::Gdi::HBITMAP, *
     }
 }
 
-fn create_icon(size: i32) -> Result<HICON> {
-    let pixels = icon_pixels(size);
+fn create_icon(size: i32, light_taskbar: bool) -> Result<HICON> {
+    let pixels = icon_pixels_for_theme(size, light_taskbar);
     let mask_bits = vec![0u8; ((size as usize + 15) / 16 * 2) * size as usize];
     // SAFETY: the DIB holds exactly size*size 32-bit pixels; bitmaps are freed after the icon copies them.
     unsafe {
@@ -506,14 +548,19 @@ mod tests {
     #[test]
     fn icon_shape() {
         let s = 32;
-        let px = icon_pixels(s);
-        let at = |x: i32, y: i32| px[(y * s + x) as usize];
-        assert_eq!(px.len(), 1024);
-        assert_eq!(at(0, 0) >> 24, 0, "corner transparent");
-        let [blue, _, red, alpha] = at(16, 16).to_le_bytes();
-        assert_eq!(alpha, 255);
-        assert!(blue > red, "navy body");
-        assert!(at(24, 16) & 255 > 180, "white audio bar");
+        let dark = icon_pixels_for_theme(s, false);
+        let light = icon_pixels_for_theme(s, true);
+        let at = |px: &[u32], x: i32, y: i32| px[(y * s + x) as usize];
+        assert_eq!(dark.len(), 1024);
+        assert_eq!(at(&dark, 0, 0) >> 24, 0, "corner transparent");
+        assert_eq!(at(&dark, 26, 16) >> 24, 0, "open channel transparent");
+        let [db, dg, dr, da] = at(&dark, 10, 8).to_le_bytes();
+        assert!(da >= 250 && db == da && dg == da && dr == da, "white on dark taskbar");
+        let [lb, lg, lr, la] = at(&light, 10, 8).to_le_bytes();
+        assert!(la >= 250 && lr < 30 && lg < 30 && lb < 35, "dark on light taskbar");
+        assert!(light_from_registry_value(Some(1)));
+        assert!(!light_from_registry_value(Some(0)));
+        assert!(!light_from_registry_value(None));
     }
 
     #[test]
@@ -528,7 +575,9 @@ mod tests {
 
     #[test]
     fn hicon_builds() {
-        let icon = create_icon(32).unwrap();
-        unsafe { DestroyIcon(icon).unwrap() };
+        for light in [false, true] {
+            let icon = create_icon(32, light).unwrap();
+            unsafe { DestroyIcon(icon).unwrap() };
+        }
     }
 }

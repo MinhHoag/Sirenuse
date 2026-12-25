@@ -5,7 +5,7 @@ use image::codecs::ico::{IcoEncoder, IcoFrame};
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    println!("cargo:rerun-if-changed=crates/sirenuse-core/src/sirenuse.jpg");
+    println!("cargo:rerun-if-changed=crates/sirenuse-core/src/sirenuse.png");
     println!("cargo:rerun-if-changed=crates/sirenuse-core/src/icon.rs");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let frames = [16, 20, 24, 32, 40, 48, 64, 128, 256].map(|size| {

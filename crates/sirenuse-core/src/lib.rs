@@ -14,4 +14,4 @@ pub mod smart_policy;
 pub mod store;
 
 mod icon;
-pub use icon::icon_rgba;
+pub use icon::{icon_rgba, icon_tray_rgba};
