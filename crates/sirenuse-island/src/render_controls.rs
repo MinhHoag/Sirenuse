@@ -220,18 +220,16 @@ impl Renderer {
     ) -> Result<()> {
         unsafe {
             let b = &self.lyric_brushes[0];
-            b.SetColor(&color(0.09, 0.09, 0.1, 0.99));
-            rt.FillRoundedRectangle(
-                &Capsule {
-                    x: c.x + 270.,
-                    y: 52.,
-                    w: 182.,
-                    h: 168.,
-                    radius: 13.,
-                }
-                .rounded(),
-                b,
-            );
+            let menu_rr = Capsule {
+                x: c.x + 270.,
+                y: 52.,
+                w: 182.,
+                h: 104.,
+                radius: 13.,
+            }
+            .rounded();
+            b.SetColor(&color(0.05, 0.06, 0.08, 0.78));
+            rt.FillRoundedRectangle(&menu_rr, b);
             for (i, &(x, y, w, h, label)) in BUTTONS.iter().enumerate().skip(MENU_START) {
                 if hover.0 == Some(i) || hover.1 == Some(i) {
                     b.SetColor(&color(1., 1., 1., 0.12));

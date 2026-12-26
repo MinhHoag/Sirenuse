@@ -85,6 +85,83 @@ enum PollCommand {
     RefetchLyrics,
     Translate(bool),
     SelectMediaSource(Option<String>),
+    SetStageLayout(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Popover {
+    #[default]
+    None,
+    Sources,
+    Audio,
+    Layout,
+    More,
+}
+
+pub(crate) const MORE_ITEMS: [&str; 3] = ["Dynamic Island", "Refresh lyrics", "Settings"];
+
+pub(crate) const STAGE_LAYOUTS: [(u8, &str); 7] = [
+    (0, "Split"),
+    (1, "Mirrored"),
+    (2, "Poster"),
+    (4, "Vinyl"),
+    (5, "Stage"),
+    (6, "Captions"),
+    (3, "Lyrics only"),
+];
+
+pub(crate) fn next_stage_layout(current: u8) -> u8 {
+    let idx = STAGE_LAYOUTS
+        .iter()
+        .position(|(id, _)| *id == current)
+        .unwrap_or(0);
+    STAGE_LAYOUTS[(idx + 1) % STAGE_LAYOUTS.len()].0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SavedMiniRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub(crate) fn mini_window_state_path() -> std::path::PathBuf {
+    sirenuse_core::store::data_dir().join("mini_window.json")
+}
+
+pub(crate) fn restore_mini_rect(
+    saved: SavedMiniRect,
+    work: (i32, i32, i32, i32),
+) -> (i32, i32, i32, i32) {
+    let (wl, wt, wr, wb) = work;
+    let work_w = (wr - wl).max(284);
+    let work_h = (wb - wt).max(284);
+    let width = saved.width.clamp(284, work_w);
+    let height = saved.height.clamp(284, work_h);
+    let left = saved.left.clamp(wl, wr - width);
+    let top = saved.top.clamp(wt, wb - height);
+    (left, top, width, height)
+}
+
+fn load_mini_rect() -> Option<SavedMiniRect> {
+    let v: serde_json::Value = sirenuse_core::store::read_json(&mini_window_state_path())?;
+    Some(SavedMiniRect {
+        left: v.get("left")?.as_i64()? as i32,
+        top: v.get("top")?.as_i64()? as i32,
+        width: v.get("width")?.as_i64()? as i32,
+        height: v.get("height")?.as_i64()? as i32,
+    })
+}
+
+fn save_mini_rect(rect: SavedMiniRect) {
+    let v = serde_json::json!({
+        "left": rect.left,
+        "top": rect.top,
+        "width": rect.width,
+        "height": rect.height,
+    });
+    let _ = sirenuse_core::store::write_json_atomic(&mini_window_state_path(), &v);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +170,13 @@ pub(crate) enum ControlHit {
     Sources,
     SourceAuto,
     SourceRow(usize),
+    AudioMute,
+    AudioSlider,
+    AudioOutput(usize),
+    Layout,
+    LayoutRow(u8),
+    More,
+    MoreItem(usize),
     Island,
     Stage,
     Translate,
@@ -107,9 +191,7 @@ pub(crate) enum ControlHit {
     PlayPause,
     Next,
     Audio,
-    Equalizer,
     Refetch,
-    Settings,
     Exit,
 }
 
@@ -140,9 +222,10 @@ pub(crate) struct ControlMetrics {
     pub prev_x: f32,
     pub play_x: f32,
     pub next_x: f32,
+    pub layout_x: f32,
     pub audio_x: f32,
-    pub refetch_x: f32,
-    pub settings_x: f32,
+    pub mini_x: f32,
+    pub more_x: f32,
     pub exit_x: f32,
     pub idle_bar_h: f32,
 }
@@ -166,9 +249,10 @@ pub(crate) fn control_metrics(w: f32, h: f32) -> ControlMetrics {
         prev_x: center - gap,
         play_x: center,
         next_x: center + gap,
+        layout_x: right_edge - step * 4.,
         audio_x: right_edge - step * 3.,
-        refetch_x: right_edge - step * 2.,
-        settings_x: right_edge - step,
+        mini_x: right_edge - step * 2.,
+        more_x: right_edge - step,
         exit_x: right_edge,
         idle_bar_h: (3. * u).max(2.5),
     }
@@ -189,7 +273,10 @@ pub(crate) fn windowed_chrome_hit(x: f32, y: f32, w: f32) -> Option<ControlHit> 
 
 pub(crate) const FS_SOURCES_VISIBLE: usize = 4;
 pub(crate) const MINI_SOURCES_VISIBLE: usize = 3;
+pub(crate) const FS_AUDIO_VISIBLE: usize = 4;
+pub(crate) const MINI_AUDIO_VISIBLE: usize = 3;
 static MINI_PILL_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(144.0_f32.to_bits());
+static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn source_pill_width_for_text(text_w: f32, min_w: f32, max_w: f32) -> f32 {
     (18. + text_w.ceil() + 20.).clamp(min_w, max_w)
@@ -231,8 +318,173 @@ pub(crate) fn mini_source_pill_rect_w(w: f32, pill_w: f32) -> (f32, f32, f32, f3
     (42., 7., pill_w.clamp(62., max_w), 24.)
 }
 
-pub(crate) fn mini_source_popover_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    (10., 38., (w - 50.).max(140.), (h - 100.).max(110.))
+pub(crate) fn fs_audio_popover_rect(w: f32, h: f32, rows: usize) -> (f32, f32, f32, f32) {
+    let m = control_metrics(w, h);
+    let u = m.u;
+    let pw = (256. * u).clamp(224., 300.);
+    let pad = 9. * u;
+    let row_h = 30. * u;
+    let gap = 4. * u;
+    let shown = rows.max(1).min(FS_AUDIO_VISIBLE);
+    let ph = pad + 20. * u + 32. * u + 8. * u + shown as f32 * row_h + shown.saturating_sub(1) as f32 * gap + pad;
+    let left = (m.audio_x - pw * 0.5).clamp(8., (w - pw - 8.).max(8.));
+    let top = (m.row_y - 26. * u - ph).max(16.);
+    (left, top, pw, ph)
+}
+
+pub(crate) fn fs_layout_popover_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let m = control_metrics(w, h);
+    let u = m.u;
+    let pw = (176. * u).clamp(150., 210.);
+    let pad = 9. * u;
+    let row_h = 26. * u;
+    let gap = 3. * u;
+    let ph = pad + 22. * u + STAGE_LAYOUTS.len() as f32 * row_h + (STAGE_LAYOUTS.len() - 1) as f32 * gap + pad;
+    let left = (m.layout_x - pw * 0.5).clamp(8., (w - pw - 8.).max(8.));
+    let top = (m.row_y - 26. * u - ph).max(16.);
+    (left, top, pw, ph)
+}
+
+pub(crate) fn fs_more_popover_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let m = control_metrics(w, h);
+    let u = m.u;
+    let pw = (176. * u).clamp(150., 210.);
+    let pad = 9. * u;
+    let row_h = 28. * u;
+    let gap = 3. * u;
+    let ph = pad + MORE_ITEMS.len() as f32 * row_h + (MORE_ITEMS.len() - 1) as f32 * gap + pad;
+    let left = (m.more_x - pw * 0.5).clamp(8., (w - pw - 8.).max(8.));
+    let top = (m.row_y - 26. * u - ph).max(16.);
+    (left, top, pw, ph)
+}
+
+pub(crate) fn more_popover_layout(pop: (f32, f32, f32, f32), u: f32) -> (f32, f32, f32, f32) {
+    let pad = 9. * u;
+    let row_h = 28. * u;
+    let gap = 3. * u;
+    (pop.1 + pad, row_h, gap, pad)
+}
+
+pub(crate) fn hit_more_popover(x: f32, y: f32, pop: (f32, f32, f32, f32), u: f32) -> Option<ControlHit> {
+    if !in_rect(x, y, pop) {
+        return None;
+    }
+    let (list_top, row_h, gap, pad) = more_popover_layout(pop, u);
+    let rw = (pop.2 - pad * 2.).max(1.);
+    for i in 0..MORE_ITEMS.len() {
+        let ry = list_top + i as f32 * (row_h + gap);
+        if in_rect(x, y, (pop.0 + pad, ry, rw, row_h)) {
+            return Some(ControlHit::MoreItem(i));
+        }
+    }
+    None
+}
+
+/// Returns `(mute_rect, slider_track, slider_hit, list_top, row_h, gap, pad)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn audio_popover_layout(
+    pop: (f32, f32, f32, f32),
+    u: f32,
+) -> (
+    (f32, f32, f32, f32),
+    (f32, f32, f32, f32),
+    (f32, f32, f32, f32),
+    f32,
+    f32,
+    f32,
+    f32,
+) {
+    let pad = (9. * u).clamp(7., 10.);
+    let mute_side = (26. * u).clamp(24., 28.);
+    let ctrl_top = pop.1 + pad + (18. * u).clamp(16., 20.);
+    let mute = (pop.0 + pad, ctrl_top, mute_side, mute_side);
+    let track_l = mute.0 + mute.2 + 9.;
+    let track_r = pop.0 + pop.2 - pad - 4.;
+    let track_cy = mute.1 + mute.3 * 0.5;
+    let track = (track_l, track_cy - 2., (track_r - track_l).max(1.), 4.);
+    let hit = (track_l - 6., mute.1, (track_r - track_l + 12.).max(1.), mute.3);
+    let row_h = (28. * u).clamp(24., 31.);
+    let gap = (4. * u).clamp(3., 5.);
+    let list_top = mute.1 + mute.3 + (9. * u).clamp(7., 10.);
+    (mute, track, hit, list_top, row_h, gap, pad)
+}
+
+pub(crate) fn audio_slider_value(track: (f32, f32, f32, f32), x: f32) -> f32 {
+    ((x - track.0) / track.2.max(1.)).clamp(0., 1.)
+}
+
+pub(crate) fn hit_audio_popover(
+    x: f32,
+    y: f32,
+    pop: (f32, f32, f32, f32),
+    u: f32,
+    total_rows: usize,
+    visible_rows: usize,
+    scroll: usize,
+) -> Option<ControlHit> {
+    if !in_rect(x, y, pop) {
+        return None;
+    }
+    let (mute, _track, slider_hit, list_top, row_h, gap, pad) = audio_popover_layout(pop, u);
+    if in_rect(x, y, mute) {
+        return Some(ControlHit::AudioMute);
+    }
+    if in_rect(x, y, slider_hit) {
+        return Some(ControlHit::AudioSlider);
+    }
+    let scrollable = total_rows > visible_rows;
+    let rw = (pop.2 - pad * 2. - if scrollable { 7. } else { 0. }).max(1.);
+    for i in 0..visible_rows {
+        let idx = scroll + i;
+        if idx >= total_rows {
+            break;
+        }
+        let ry = list_top + i as f32 * (row_h + gap);
+        if ry + row_h > pop.1 + pop.3 - pad * 0.5 {
+            break;
+        }
+        if in_rect(x, y, (pop.0 + pad, ry, rw, row_h)) {
+            return Some(ControlHit::AudioOutput(idx));
+        }
+    }
+    None
+}
+
+pub(crate) fn layout_popover_layout(pop: (f32, f32, f32, f32), u: f32) -> (f32, f32, f32, f32) {
+    let pad = 9. * u;
+    let list_top = pop.1 + pad + 22. * u;
+    let row_h = 26. * u;
+    let gap = 3. * u;
+    (list_top, row_h, gap, pad)
+}
+
+pub(crate) fn hit_layout_popover(x: f32, y: f32, pop: (f32, f32, f32, f32), u: f32) -> Option<ControlHit> {
+    if !in_rect(x, y, pop) {
+        return None;
+    }
+    let (list_top, row_h, gap, pad) = layout_popover_layout(pop, u);
+    let rw = (pop.2 - pad * 2.).max(1.);
+    for (i, &(id, _)) in STAGE_LAYOUTS.iter().enumerate() {
+        let ry = list_top + i as f32 * (row_h + gap);
+        if in_rect(x, y, (pop.0 + pad, ry, rw, row_h)) {
+            return Some(ControlHit::LayoutRow(id));
+        }
+    }
+    None
+}
+
+pub(crate) fn mini_source_popover_rect_rows(w: f32, h: f32, rows: usize) -> (f32, f32, f32, f32) {
+    let shown = rows.max(1).min(MINI_SOURCES_VISIBLE);
+    let ph = (8. + 20. + 8. + shown as f32 * 38. + shown.saturating_sub(1) as f32 * 4. + 8.)
+        .min((h - 100.).max(82.));
+    (10., 38., (w - 50.).max(140.), ph)
+}
+
+pub(crate) fn mini_audio_popover_rect(w: f32, h: f32, rows: usize) -> (f32, f32, f32, f32) {
+    let shown = rows.max(1).min(MINI_AUDIO_VISIBLE);
+    let ph = (9. + 18. + 26. + 9. + shown as f32 * 28. + shown.saturating_sub(1) as f32 * 4. + 9.)
+        .min((h - 100.).max(99.));
+    (10., 38., (w - 50.).max(140.), ph)
 }
 
 pub(crate) fn source_popover_layout(
@@ -314,9 +566,9 @@ pub(crate) fn hit_test_with_pill(
     if (y - m.row_y).abs() <= 22. * u {
         for (cx, hit) in [
             (56. * u, ControlHit::Translate),
-            (m.audio_x - 156. * u, ControlHit::Equalizer),
-            (m.audio_x - 104. * u, ControlHit::Island),
-            (m.audio_x - 52. * u, ControlHit::Stage),
+            (m.layout_x, ControlHit::Layout),
+            (m.mini_x, ControlHit::Stage),
+            (m.more_x, ControlHit::More),
         ] {
             if (x - cx).abs() <= 22. * u {
                 return Some(hit);
@@ -353,11 +605,8 @@ pub(crate) fn hit_test_with_pill(
     if hit_circle(m.audio_x, m.row_y, 22. * u) {
         return Some(ControlHit::Audio);
     }
-    if hit_circle(m.refetch_x, m.row_y, 22. * u) {
-        return Some(ControlHit::Refetch);
-    }
-    if hit_circle(m.settings_x, m.row_y, 22. * u) {
-        return Some(ControlHit::Settings);
+    if hit_circle(m.more_x, m.row_y, 22. * u) {
+        return Some(ControlHit::More);
     }
     if hit_circle(m.exit_x, m.row_y, 22. * u) {
         return Some(ControlHit::Exit);
@@ -519,6 +768,11 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>, min
             }
             Ok(PollCommand::SelectMediaSource(app_id)) => {
                 let _ = send_request(IpcRequest::SelectMediaSource { app_id });
+            }
+            Ok(PollCommand::SetStageLayout(id)) => {
+                let _ = send_request(IpcRequest::PatchSettings {
+                    patch: serde_json::json!({"appearance":{"stage_layout": id}}),
+                });
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -803,7 +1057,18 @@ impl Mini {
     fn hit(x: f32, y: f32, w: f32, h: f32) -> Option<ControlHit> {
         Self::hit_with_pill(x, y, w, h, (w - 90.).clamp(84., 144.))
     }
+    #[cfg(test)]
     fn hit_with_pill(x: f32, y: f32, w: f32, h: f32, source_pill_w: f32) -> Option<ControlHit> {
+        Self::hit_with_pill_and_controls(x, y, w, h, source_pill_w, false)
+    }
+    fn hit_with_pill_and_controls(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        source_pill_w: f32,
+        controls_visible: bool,
+    ) -> Option<ControlHit> {
         if x < 40. && y < 38. {
             return Some(ControlHit::Pin);
         }
@@ -813,7 +1078,21 @@ impl Mini {
         if x >= w - 38. && (0.0..38. * Self::RAIL.len() as f32).contains(&y) {
             return Self::RAIL.get((y / 38.) as usize).copied();
         }
-        if (y - (h - 70.)).abs() <= 12. {
+        if controls_visible {
+            let cy = h - 90.;
+            if (y - cy).abs() <= 12. {
+                for (dx, hit) in [
+                    (-34., ControlHit::Translate),
+                    (0., ControlHit::Refetch),
+                    (34., ControlHit::Audio),
+                ] {
+                    if (x - (w * 0.5 + dx)).abs() <= 14. {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        if (y - (h - 70.)).abs() <= 9. {
             return Some(ControlHit::SeekActive);
         }
         if (y - (h - 34.) * 0.49).abs() < 26. {
@@ -927,6 +1206,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 };
                 LRESULT(code as isize)
             }
+            WM_SETCURSOR => {
+                if (l.0 as u16) as u32 == HTCLIENT
+                    && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0
+                    && CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    SetCursor(None);
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, w, l)
+                }
+            }
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -989,12 +1279,41 @@ fn open(mini: bool, explicit_switch: bool) -> Result<(), Box<dyn std::error::Err
         };
         GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTOPRIMARY), &mut info).ok()?;
         let r = if mini {
-            let r = info.rcWork;
-            RECT {
-                left: r.right - 374,
-                top: r.bottom - 374,
-                right: r.right - 24,
-                bottom: r.bottom - 24,
+            if let Some(saved) = load_mini_rect() {
+                let probe = RECT {
+                    left: saved.left,
+                    top: saved.top,
+                    right: saved.left + saved.width.max(284),
+                    bottom: saved.top + saved.height.max(284),
+                };
+                let mut m_info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let _ = GetMonitorInfoW(MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST), &mut m_info);
+                let (left, top, width, height) = restore_mini_rect(
+                    saved,
+                    (
+                        m_info.rcWork.left,
+                        m_info.rcWork.top,
+                        m_info.rcWork.right,
+                        m_info.rcWork.bottom,
+                    ),
+                );
+                RECT {
+                    left,
+                    top,
+                    right: left + width,
+                    bottom: top + height,
+                }
+            } else {
+                let r = info.rcWork;
+                RECT {
+                    left: r.right - 374,
+                    top: r.bottom - 374,
+                    right: r.right - 24,
+                    bottom: r.bottom - 24,
+                }
             }
         } else {
             info.rcMonitor
@@ -1049,6 +1368,7 @@ fn open(mini: bool, explicit_switch: bool) -> Result<(), Box<dyn std::error::Err
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let result = stage(hwnd, mini);
+        CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
         if IsWindow(Some(hwnd)).as_bool() {
             let _ = DestroyWindow(hwnd);
         }
@@ -1066,11 +1386,13 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
     let mut content: Option<Content> = None;
     let mut drag: Option<DragMode> = None;
     let mut hover: Option<ControlHit> = None;
-    let mut sources_open = false;
+    let mut popover = Popover::None;
     let mut sources_scroll = 0usize;
-    let mut equalizer = false;
-    let mut analyzer = sirenuse_win::audio::Analyzer::new();
-    let mut audio_menu: Option<std::thread::JoinHandle<()>> = None;
+    let mut audio_ctrl = sirenuse_win::audio::AudioController::new();
+    let mut audio_scroll = 0usize;
+    let mut audio_dragging = false;
+    let mut volume_osd_until: Option<Instant> = None;
+    let mut last_saved_mini: Option<SavedMiniRect> = None;
     let mut dirty = true;
     let started = Instant::now();
     let mut last_tick = started;
@@ -1152,28 +1474,36 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                         let hotkeys = content
                             .as_ref()
                             .map_or(&default_keys, |c| &c.settings.behavior.hotkeys);
-                        if vk == 27 && sources_open && !repeat {
-                            sources_open = false;
+                        if vk == 27 && popover != Popover::None && !repeat {
+                            popover = Popover::None;
+                            audio_dragging = false;
                         } else if vk == 27 && mini {
+                            if let Some(rect) = last_saved_mini {
+                                save_mini_rect(rect);
+                            }
                             return Ok(());
                         } else if vk == 27 && !mini && fullscreen && !repeat {
                             toggle_stage(hwnd, &mut fullscreen, &mut restore)?;
                         } else if hotkeys.window_enabled {
+                            let mut handled = false;
                             if !mini
                                 && !repeat
                                 && matches_window_binding(&hotkeys.fullscreen_stage, vk, ctrl, alt, shift)
                             {
                                 toggle_stage(hwnd, &mut fullscreen, &mut restore)?;
+                                handled = true;
                             } else if mini
                                 && !repeat
                                 && matches_window_binding(&hotkeys.mini_view, vk, ctrl, alt, shift)
                             {
                                 player.cycle();
                                 waiting = Instant::now();
+                                handled = true;
                             } else if !repeat
                                 && matches_window_binding(&hotkeys.play_pause, vk, ctrl, alt, shift)
                             {
                                 command = Some(PollCommand::Media(MediaCommand::PlayPause));
+                                handled = true;
                             } else if duration > 0
                                 && matches_window_binding(&hotkeys.seek_back, vk, ctrl, alt, shift)
                             {
@@ -1183,6 +1513,7 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 command = Some(PollCommand::Media(MediaCommand::Seek {
                                     position_ms: pos.saturating_sub(5000).min(duration),
                                 }));
+                                handled = true;
                             } else if duration > 0
                                 && matches_window_binding(&hotkeys.seek_forward, vk, ctrl, alt, shift)
                             {
@@ -1192,7 +1523,64 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 command = Some(PollCommand::Media(MediaCommand::Seek {
                                     position_ms: pos.saturating_add(5000).min(duration),
                                 }));
+                                handled = true;
                             }
+                            if !handled && !ctrl && !alt && !shift {
+                                match vk {
+                                    0x26 => {
+                                        if !audio_ctrl.state().volume_available {
+                                            audio_ctrl.refresh();
+                                        }
+                                        let next_vol = (audio_ctrl.state().level + 0.05).clamp(0., 1.);
+                                        audio_ctrl.set_volume(next_vol);
+                                        volume_osd_until = Some(Instant::now() + Duration::from_millis(1200));
+                                    }
+                                    0x28 => {
+                                        if !audio_ctrl.state().volume_available {
+                                            audio_ctrl.refresh();
+                                        }
+                                        let next_vol = (audio_ctrl.state().level - 0.05).clamp(0., 1.);
+                                        audio_ctrl.set_volume(next_vol);
+                                        volume_osd_until = Some(Instant::now() + Duration::from_millis(1200));
+                                    }
+                                    0x4D if !repeat => {
+                                        if !audio_ctrl.state().volume_available {
+                                            audio_ctrl.refresh();
+                                        }
+                                        audio_ctrl.toggle_mute();
+                                        volume_osd_until = Some(Instant::now() + Duration::from_millis(1200));
+                                    }
+                                    0x54 if !mini && !repeat => {
+                                        command = Some(PollCommand::Translate(content.as_ref().is_none_or(|c| {
+                                            c.settings.typography.second_line != sirenuse_core::settings::SecondLineMode::Translation
+                                        })));
+                                    }
+                                    0x4C if !mini && !repeat => {
+                                        let current_layout = content
+                                            .as_ref()
+                                            .map_or(2, |c| c.settings.appearance.stage_layout);
+                                        let next_layout = next_stage_layout(current_layout);
+                                        if let Some(c) = content.as_mut() {
+                                            c.settings.appearance.stage_layout = next_layout;
+                                        }
+                                        command = Some(PollCommand::SetStageLayout(next_layout));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    WM_EXITSIZEMOVE if mini => {
+                        let mut wr = RECT::default();
+                        if GetWindowRect(hwnd, &mut wr).is_ok() && !IsIconic(hwnd).as_bool() {
+                            let saved = SavedMiniRect {
+                                left: wr.left,
+                                top: wr.top,
+                                width: wr.right - wr.left,
+                                height: wr.bottom - wr.top,
+                            };
+                            last_saved_mini = Some(saved);
+                            save_mini_rect(saved);
                         }
                     }
                     WM_MOUSEMOVE => {
@@ -1201,7 +1589,19 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                             last_activity = Instant::now();
                             dirty = true;
                         }
-                        if let Some(mode) = drag {
+                        if audio_dragging {
+                            let pop = if mini {
+                                mini_audio_popover_rect(w, h, audio_ctrl.state().outputs.len())
+                            } else {
+                                fs_audio_popover_rect(w, h, audio_ctrl.state().outputs.len())
+                            };
+                            let (_, track, _, _, _, _, _) =
+                                audio_popover_layout(pop, if mini { 1. } else { u_now });
+                            let val = audio_slider_value(track, x);
+                            if audio_ctrl.set_volume(val) {
+                                dirty = true;
+                            }
+                        } else if let Some(mode) = drag {
                             let next = if mode.is_idle() {
                                 seek_idle(x, w, duration).map(DragMode::Idle)
                             } else {
@@ -1212,53 +1612,85 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 dirty = true;
                             }
                         } else {
-                            let next_hover = if sources_open {
-                                let source_count =
-                                    sample.as_ref().map_or(0, |s| s.status.media_sources.len());
-                                let u = control_metrics(w, h).u;
-                                let (pop, rh, gap, pad, vis) = if mini {
-                                    (
-                                        mini_source_popover_rect(w, h),
-                                        38.,
-                                        4.,
-                                        8.,
-                                        MINI_SOURCES_VISIBLE,
-                                    )
-                                } else {
-                                    (
-                                        fs_source_popover_rect(w, h, source_count),
-                                        40. * u,
-                                        4. * u,
-                                        9. * u,
-                                        FS_SOURCES_VISIBLE,
-                                    )
-                                };
-                                hit_source_popover(
-                                    x,
-                                    y,
-                                    pop,
-                                    rh,
-                                    gap,
-                                    pad,
-                                    source_count,
-                                    vis,
-                                    sources_scroll,
-                                )
-                                .or_else(|| {
-                                    let pill = if mini {
-                                        mini_source_pill_rect_w(w, source_pill_w)
+                            let next_hover = match popover {
+                                Popover::Sources => {
+                                    let source_count =
+                                        sample.as_ref().map_or(0, |s| s.status.media_sources.len());
+                                    let (pop, rh, gap, pad, vis) = if mini {
+                                        (
+                                            mini_source_popover_rect_rows(w, h, source_count),
+                                            38.,
+                                            4.,
+                                            8.,
+                                            MINI_SOURCES_VISIBLE,
+                                        )
                                     } else {
-                                        fs_source_pill_rect_w(w, h, source_pill_w)
+                                        (
+                                            fs_source_popover_rect(w, h, source_count),
+                                            40. * u_now,
+                                            4. * u_now,
+                                            9. * u_now,
+                                            FS_SOURCES_VISIBLE,
+                                        )
                                     };
-                                    in_rect(x, y, pill).then_some(ControlHit::Sources)
-                                })
-                            } else if mini {
-                                Mini::hit_with_pill(x, y, w, h, source_pill_w)
-                            } else {
-                                (!fullscreen)
+                                    hit_source_popover(
+                                        x,
+                                        y,
+                                        pop,
+                                        rh,
+                                        gap,
+                                        pad,
+                                        source_count,
+                                        vis,
+                                        sources_scroll,
+                                    )
+                                    .or_else(|| {
+                                        let pill = if mini {
+                                            mini_source_pill_rect_w(w, source_pill_w)
+                                        } else {
+                                            fs_source_pill_rect_w(w, h, source_pill_w)
+                                        };
+                                        in_rect(x, y, pill).then_some(ControlHit::Sources)
+                                    })
+                                }
+                                Popover::Audio => {
+                                    let count = audio_ctrl.state().outputs.len();
+                                    let (pop, pu, vis) = if mini {
+                                        (mini_audio_popover_rect(w, h, count), 1., MINI_AUDIO_VISIBLE)
+                                    } else {
+                                        (fs_audio_popover_rect(w, h, count), u_now, FS_AUDIO_VISIBLE)
+                                    };
+                                    hit_audio_popover(x, y, pop, pu, count, vis, audio_scroll)
+                                }
+                                Popover::Layout if !mini => {
+                                    hit_layout_popover(x, y, fs_layout_popover_rect(w, h), u_now)
+                                }
+                                Popover::More if !mini => {
+                                    hit_more_popover(x, y, fs_more_popover_rect(w, h), u_now)
+                                }
+                                _ if mini => {
+                                    Mini::hit_with_pill_and_controls(
+                                        x,
+                                        y,
+                                        w,
+                                        h,
+                                        source_pill_w,
+                                        controls_alpha > 0.15,
+                                    )
+                                }
+                                _ => (!fullscreen)
                                     .then(|| windowed_chrome_hit(x, y, w))
                                     .flatten()
-                                    .or_else(|| hit_test_with_pill(x, y, w, h, controls_alpha > 0.15, source_pill_w))
+                                    .or_else(|| {
+                                        hit_test_with_pill(
+                                            x,
+                                            y,
+                                            w,
+                                            h,
+                                            controls_alpha > 0.15,
+                                            source_pill_w,
+                                        )
+                                    }),
                             };
                             if next_hover != hover {
                                 hover = next_hover;
@@ -1273,62 +1705,141 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                             .as_ref()
                             .map(|s| s.status.media_sources.as_slice())
                             .unwrap_or(&[]);
-                        if sources_open {
-                            let u = control_metrics(w, h).u;
-                            let (pop, rh, gap, pad, vis) = if mini {
-                                (
-                                    mini_source_popover_rect(w, h),
-                                    38.,
-                                    4.,
-                                    8.,
-                                    MINI_SOURCES_VISIBLE,
-                                )
-                            } else {
-                                (
-                                    fs_source_popover_rect(w, h, source_list.len()),
-                                    40. * u,
-                                    4. * u,
-                                    9. * u,
-                                    FS_SOURCES_VISIBLE,
-                                )
-                            };
-                            match hit_source_popover(
-                                x,
-                                y,
-                                pop,
-                                rh,
-                                gap,
-                                pad,
-                                source_list.len(),
-                                vis,
-                                sources_scroll,
-                            ) {
-                                Some(ControlHit::SourceAuto) => {
-                                    command = Some(PollCommand::SelectMediaSource(None));
-                                    sources_open = false;
-                                }
-                                Some(ControlHit::SourceRow(idx)) => {
-                                    if let Some(src) = source_list.get(idx) {
-                                        command = Some(PollCommand::SelectMediaSource(Some(
-                                            src.app_id.clone(),
-                                        )));
+                        match popover {
+                            Popover::Sources => {
+                                let (pop, rh, gap, pad, vis) = if mini {
+                                    (
+                                        mini_source_popover_rect_rows(w, h, source_list.len()),
+                                        38.,
+                                        4.,
+                                        8.,
+                                        MINI_SOURCES_VISIBLE,
+                                    )
+                                } else {
+                                    (
+                                        fs_source_popover_rect(w, h, source_list.len()),
+                                        40. * u_now,
+                                        4. * u_now,
+                                        9. * u_now,
+                                        FS_SOURCES_VISIBLE,
+                                    )
+                                };
+                                match hit_source_popover(
+                                    x,
+                                    y,
+                                    pop,
+                                    rh,
+                                    gap,
+                                    pad,
+                                    source_list.len(),
+                                    vis,
+                                    sources_scroll,
+                                ) {
+                                    Some(ControlHit::SourceAuto) => {
+                                        command = Some(PollCommand::SelectMediaSource(None));
+                                        popover = Popover::None;
                                     }
-                                    sources_open = false;
-                                }
-                                _ => {
-                                    if !in_rect(x, y, pop) {
-                                        sources_open = false;
+                                    Some(ControlHit::SourceRow(idx)) => {
+                                        if let Some(src) = source_list.get(idx) {
+                                            command = Some(PollCommand::SelectMediaSource(Some(
+                                                src.app_id.clone(),
+                                            )));
+                                        }
+                                        popover = Popover::None;
+                                    }
+                                    _ => {
+                                        if !in_rect(x, y, pop) {
+                                            popover = Popover::None;
+                                        }
                                     }
                                 }
+                                if let Some(c) = command.take() {
+                                    let _ = send.send(c);
+                                }
+                                dirty = true;
+                                continue;
                             }
-                            if let Some(c) = command.take() {
-                                let _ = send.send(c);
+                            Popover::Audio => {
+                                let count = audio_ctrl.state().outputs.len();
+                                let (pop, pu, vis) = if mini {
+                                    (mini_audio_popover_rect(w, h, count), 1., MINI_AUDIO_VISIBLE)
+                                } else {
+                                    (fs_audio_popover_rect(w, h, count), u_now, FS_AUDIO_VISIBLE)
+                                };
+                                match hit_audio_popover(x, y, pop, pu, count, vis, audio_scroll) {
+                                    Some(ControlHit::AudioMute) => {
+                                        audio_ctrl.toggle_mute();
+                                    }
+                                    Some(ControlHit::AudioSlider) => {
+                                        let (_, track, _, _, _, _, _) =
+                                            audio_popover_layout(pop, pu);
+                                        audio_ctrl.set_volume(audio_slider_value(track, x));
+                                        audio_dragging = true;
+                                        let _ = SetCapture(hwnd);
+                                    }
+                                    Some(ControlHit::AudioOutput(idx)) => {
+                                        audio_ctrl.select_output(idx);
+                                    }
+                                    _ => {
+                                        if !in_rect(x, y, pop) {
+                                            popover = Popover::None;
+                                        }
+                                    }
+                                }
+                                dirty = true;
+                                continue;
                             }
-                            dirty = true;
-                            continue;
+                            Popover::Layout if !mini => {
+                                let pop = fs_layout_popover_rect(w, h);
+                                match hit_layout_popover(x, y, pop, u_now) {
+                                    Some(ControlHit::LayoutRow(id)) => {
+                                        if let Some(c) = content.as_mut() {
+                                            c.settings.appearance.stage_layout = id;
+                                        }
+                                        let _ = send.send(PollCommand::SetStageLayout(id));
+                                        popover = Popover::None;
+                                    }
+                                    _ => {
+                                        if !in_rect(x, y, pop) {
+                                            popover = Popover::None;
+                                        }
+                                    }
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                            Popover::More if !mini => {
+                                let pop = fs_more_popover_rect(w, h);
+                                match hit_more_popover(x, y, pop, u_now) {
+                                    Some(ControlHit::MoreItem(0)) => return Ok(()),
+                                    Some(ControlHit::MoreItem(1)) => {
+                                        let _ = send.send(PollCommand::RefetchLyrics);
+                                        popover = Popover::None;
+                                    }
+                                    Some(ControlHit::MoreItem(2)) => {
+                                        launch_settings();
+                                        popover = Popover::None;
+                                    }
+                                    _ => {
+                                        if !in_rect(x, y, pop) {
+                                            popover = Popover::None;
+                                        }
+                                    }
+                                }
+                                dirty = true;
+                                continue;
+                            }
+                            _ => {}
                         }
                         match if mini {
-                            Mini::hit_with_pill(x, y, w, h, source_pill_w)
+                            Mini::hit_with_pill_and_controls(
+                                x,
+                                y,
+                                w,
+                                h,
+                                source_pill_w,
+                                was_visible,
+                            )
                         } else {
                             (!fullscreen)
                                 .then(|| windowed_chrome_hit(x, y, w))
@@ -1352,20 +1863,58 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 )?;
                             }
                             Some(ControlHit::Sources) => {
-                                sources_open = !sources_open;
-                                sources_scroll = 0;
+                                popover = if popover == Popover::Sources {
+                                    Popover::None
+                                } else {
+                                    sources_scroll = 0;
+                                    Popover::Sources
+                                };
                                 last_activity = Instant::now();
                             }
-                            Some(ControlHit::SourceAuto | ControlHit::SourceRow(_)) => {}
+                            Some(ControlHit::Layout) if !mini => {
+                                popover = if popover == Popover::Layout {
+                                    Popover::None
+                                } else {
+                                    Popover::Layout
+                                };
+                                last_activity = Instant::now();
+                            }
+                            Some(ControlHit::More) if !mini => {
+                                popover = if popover == Popover::More {
+                                    Popover::None
+                                } else {
+                                    Popover::More
+                                };
+                                last_activity = Instant::now();
+                            }
+                            Some(
+                                ControlHit::Layout
+                                | ControlHit::More
+                                | ControlHit::MoreItem(_)
+                                | ControlHit::SourceAuto
+                                | ControlHit::SourceRow(_)
+                                | ControlHit::AudioMute
+                                | ControlHit::AudioSlider
+                                | ControlHit::AudioOutput(_)
+                                | ControlHit::LayoutRow(_),
+                            ) => {}
                             Some(ControlHit::Words) => {
                                 player.cycle();
                                 waiting = Instant::now();
                             }
-                            Some(ControlHit::Island | ControlHit::Close) => return Ok(()),
+                            Some(ControlHit::Island | ControlHit::Close) => {
+                                if mini && let Some(rect) = last_saved_mini {
+                                    save_mini_rect(rect);
+                                }
+                                return Ok(());
+                            }
                             Some(ControlHit::Minimize) => {
                                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
                             }
                             Some(ControlHit::Stage) => {
+                                if mini && let Some(rect) = last_saved_mini {
+                                    save_mini_rect(rect);
+                                }
                                 if let Ok(exe) = std::env::current_exe() {
                                     let _ = std::process::Command::new(exe)
                                         .arg(if mini {
@@ -1416,26 +1965,26 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 last_activity = Instant::now();
                                 command = Some(PollCommand::Media(MediaCommand::Next));
                             }
-                            Some(ControlHit::Equalizer) => {
-                                equalizer = !equalizer;
-                                last_activity = Instant::now();
-                            }
                             Some(ControlHit::Audio) => {
                                 last_activity = Instant::now();
-                                if audio_menu.as_ref().is_none_or(|h| h.is_finished()) {
-                                    audio_menu =
-                                        Some(std::thread::spawn(sirenuse_win::audio::show_menu));
+                                if popover == Popover::Audio {
+                                    popover = Popover::None;
+                                } else {
+                                    audio_ctrl.refresh();
+                                    audio_scroll = 0;
+                                    popover = Popover::Audio;
                                 }
                             }
                             Some(ControlHit::Refetch) => {
                                 last_activity = Instant::now();
                                 command = Some(PollCommand::RefetchLyrics);
                             }
-                            Some(ControlHit::Settings) => {
-                                last_activity = Instant::now();
-                                launch_settings();
+                            Some(ControlHit::Exit) => {
+                                if mini && let Some(rect) = last_saved_mini {
+                                    save_mini_rect(rect);
+                                }
+                                return Ok(());
                             }
-                            Some(ControlHit::Exit) => return Ok(()),
                             None => {
                                 last_activity = Instant::now();
                             }
@@ -1443,7 +1992,11 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                         dirty = true;
                     }
                     WM_LBUTTONUP => {
-                        if let Some(mode) = drag.take() {
+                        if audio_dragging {
+                            audio_dragging = false;
+                            let _ = ReleaseCapture();
+                            dirty = true;
+                        } else if let Some(mode) = drag.take() {
                             let _ = ReleaseCapture();
                             let pos = if mode.is_idle() {
                                 seek_idle(x, w, duration)
@@ -1458,26 +2011,61 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                         }
                     }
                     WM_RBUTTONDOWN | WM_MOUSEWHEEL => {
-                        if msg.message == WM_MOUSEWHEEL && sources_open {
+                        if msg.message == WM_MOUSEWHEEL {
                             let delta = (msg.wParam.0 >> 16) as i16;
-                            let count =
-                                sample.as_ref().map_or(0, |s| s.status.media_sources.len());
-                            let vis = if mini {
-                                MINI_SOURCES_VISIBLE
-                            } else {
-                                FS_SOURCES_VISIBLE
-                            };
-                            let max_scroll = count.saturating_sub(vis);
-                            if max_scroll > 0 {
-                                sources_scroll = if delta > 0 {
-                                    sources_scroll.saturating_sub(1)
-                                } else {
-                                    (sources_scroll + 1).min(max_scroll)
-                                };
+                            match popover {
+                                Popover::Sources => {
+                                    let count =
+                                        sample.as_ref().map_or(0, |s| s.status.media_sources.len());
+                                    let vis = if mini {
+                                        MINI_SOURCES_VISIBLE
+                                    } else {
+                                        FS_SOURCES_VISIBLE
+                                    };
+                                    let max_scroll = count.saturating_sub(vis);
+                                    if max_scroll > 0 {
+                                        sources_scroll = if delta > 0 {
+                                            sources_scroll.saturating_sub(1)
+                                        } else {
+                                            (sources_scroll + 1).min(max_scroll)
+                                        };
+                                    }
+                                }
+                                Popover::Audio => {
+                                    let count = audio_ctrl.state().outputs.len();
+                                    let (pop, pu, vis) = if mini {
+                                        (mini_audio_popover_rect(w, h, count), 1., MINI_AUDIO_VISIBLE)
+                                    } else {
+                                        (fs_audio_popover_rect(w, h, count), u_now, FS_AUDIO_VISIBLE)
+                                    };
+                                    let (_, _, _, list_top, _, _, _) = audio_popover_layout(pop, pu);
+                                    let max_scroll = count.saturating_sub(vis);
+                                    let mut pt = POINT {
+                                        x: ix as i32,
+                                        y: iy as i32,
+                                    };
+                                    let _ = ScreenToClient(hwnd, &mut pt);
+                                    if max_scroll > 0
+                                        && (pt.x as f32) >= pop.0
+                                        && (pt.x as f32) <= pop.0 + pop.2
+                                        && (pt.y as f32) >= list_top
+                                    {
+                                        audio_scroll = if delta > 0 {
+                                            audio_scroll.saturating_sub(1)
+                                        } else {
+                                            (audio_scroll + 1).min(max_scroll)
+                                        };
+                                    } else {
+                                        let step = if delta > 0 { 0.05 } else { -0.05 };
+                                        audio_ctrl.set_volume((audio_ctrl.state().level + step).clamp(0., 1.));
+                                    }
+                                }
+                                _ if mini => {
+                                    player.cycle();
+                                    waiting = Instant::now();
+                                }
+                                _ => {}
                             }
-                        } else if mini && msg.message == WM_MOUSEWHEEL {
-                            player.cycle();
-                            waiting = Instant::now();
                         }
                         last_activity = Instant::now();
                         dirty = true;
@@ -1562,8 +2150,31 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
         last_tick = now;
 
-        let menu_open = audio_menu.as_ref().is_some_and(|h| !h.is_finished());
-        let active_drag = drag.is_some_and(|d| !d.is_idle());
+        if popover == Popover::Audio && audio_ctrl.poll() {
+            let max_scroll = audio_ctrl
+                .state()
+                .outputs
+                .len()
+                .saturating_sub(if mini { MINI_AUDIO_VISIBLE } else { FS_AUDIO_VISIBLE });
+            audio_scroll = audio_scroll.min(max_scroll);
+            dirty = true;
+        }
+        if volume_osd_until.is_some_and(|t| now >= t) {
+            volume_osd_until = None;
+            dirty = true;
+        }
+        if mini {
+            let mut wr = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut wr).is_ok() && !IsIconic(hwnd).as_bool() } {
+                last_saved_mini = Some(SavedMiniRect {
+                    left: wr.left,
+                    top: wr.top,
+                    width: wr.right - wr.left,
+                    height: wr.bottom - wr.top,
+                });
+            }
+        }
+        let active_drag = drag.is_some_and(|d| !d.is_idle()) || audio_dragging;
         let idle_delay = Duration::from_millis(if mini { 650 } else { IDLE_HIDE_MS });
         let inside = unsafe {
             let mut pt = POINT::default();
@@ -1577,9 +2188,8 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         }
         let over_controls =
             !mini && inside && last_cursor.is_some_and(|(_, y)| y as f32 >= h * 0.85);
-        let want_controls = sources_open
+        let want_controls = popover != Popover::None
             || over_controls
-            || menu_open
             || active_drag
             || ((!mini || near_banner) && now.duration_since(last_activity) < idle_delay);
         let target_alpha = if want_controls { 1.0 } else { 0.0 };
@@ -1606,6 +2216,19 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         } else if controls_alpha != target_alpha {
             controls_alpha = target_alpha;
             dirty = true;
+        }
+        let want_hide_cursor =
+            !mini && fullscreen && controls_alpha <= 0.02 && popover == Popover::None && drag.is_none() && !audio_dragging;
+        if CURSOR_HIDDEN.swap(want_hide_cursor, std::sync::atomic::Ordering::Relaxed) != want_hide_cursor
+            && inside
+        {
+            unsafe {
+                SetCursor(if want_hide_cursor {
+                    None
+                } else {
+                    LoadCursorW(None, IDC_ARROW).ok()
+                });
+            }
         }
 
         let playing = sample.as_ref().is_some_and(Sample::playing);
@@ -1636,15 +2259,16 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         }
         let continuous = playing || transitioning;
         if dirty || (continuous && now >= frame) {
-            let levels = analyzer.update(equalizer && playing && !reduce,
-                content.as_ref().map_or(1., |c| c.settings.system.wasapi_sensitivity));
             let view = paint::ViewState {
-                equalizer: equalizer.then_some(levels),
                 drag: drag.map(DragMode::pos),
                 controls_alpha,
                 hover,
-                sources_open,
+                popover,
                 sources_scroll,
+                audio_state: (popover == Popover::Audio || volume_osd_until.is_some())
+                    .then(|| audio_ctrl.state().clone()),
+                audio_scroll,
+                volume_osd_until,
                 source_pill_w,
                 mini: mini.then_some(player),
                 windowed: !mini && !fullscreen,
@@ -1864,14 +2488,6 @@ mod tests {
             Some(ControlHit::Audio)
         );
         assert_eq!(
-            hit_test(m.refetch_x, m.row_y, 1920., 1080., true),
-            Some(ControlHit::Refetch)
-        );
-        assert_eq!(
-            hit_test(m.settings_x, m.row_y, 1920., 1080., true),
-            Some(ControlHit::Settings)
-        );
-        assert_eq!(
             hit_test(m.exit_x, m.row_y, 1920., 1080., true),
             Some(ControlHit::Exit)
         );
@@ -1880,12 +2496,16 @@ mod tests {
             let m = control_metrics(width, height);
             for visible in [false, true] {
                 assert_eq!(
-                    hit_test(m.audio_x - 52. * m.u, m.row_y, width, height, visible),
+                    hit_test(m.layout_x, m.row_y, width, height, visible),
+                    Some(ControlHit::Layout)
+                );
+                assert_eq!(
+                    hit_test(m.mini_x, m.row_y, width, height, visible),
                     Some(ControlHit::Stage)
                 );
                 assert_eq!(
-                    hit_test(m.audio_x - 104. * m.u, m.row_y, width, height, visible),
-                    Some(ControlHit::Island)
+                    hit_test(m.more_x, m.row_y, width, height, visible),
+                    Some(ControlHit::More)
                 );
             }
         }
@@ -1972,5 +2592,89 @@ mod tests {
         let fs_pill = fs_source_pill_rect_w(1920., 1080., short_w);
         assert_eq!(fs_pill.2, short_w);
         assert_eq!(hit_test_with_pill(fs_pill.0 + short_w + 6., fs_pill.1 + 10., 1920., 1080., true, short_w), None);
+    }
+
+    #[test]
+    fn stage_layout_cycle_visits_all_seven_layouts() {
+        let mut cur = STAGE_LAYOUTS[0].0;
+        let mut seen = vec![cur];
+        for _ in 0..6 {
+            cur = next_stage_layout(cur);
+            assert!(!seen.contains(&cur));
+            seen.push(cur);
+        }
+        assert_eq!(seen.len(), 7);
+        assert_eq!(next_stage_layout(cur), STAGE_LAYOUTS[0].0);
+    }
+
+    #[test]
+    fn restore_mini_rect_clamps_size_and_keeps_on_screen() {
+        let work = (0, 0, 1920, 1040);
+        assert_eq!(
+            restore_mini_rect(
+                SavedMiniRect { left: 100, top: 200, width: 400, height: 320 },
+                work
+            ),
+            (100, 200, 400, 320)
+        );
+        assert_eq!(
+            restore_mini_rect(
+                SavedMiniRect { left: -50, top: 2000, width: 120, height: 100 },
+                work
+            ),
+            (0, 1040 - 284, 284, 284)
+        );
+    }
+
+    #[test]
+    fn fullscreen_popovers_and_mini_hover_buttons_hit_test() {
+        let lp = fs_layout_popover_rect(1920., 1080.);
+        let (list_top, row_h, gap, pad) = layout_popover_layout(lp, 1.0);
+        assert_eq!(
+            hit_layout_popover(lp.0 + pad + 10., list_top + row_h + gap + 4., lp, 1.0),
+            Some(ControlHit::LayoutRow(STAGE_LAYOUTS[1].0))
+        );
+
+        let mp = fs_more_popover_rect(1920., 1080.);
+        let (m_top, m_rh, m_gap, m_pad) = more_popover_layout(mp, 1.0);
+        assert_eq!(
+            hit_more_popover(mp.0 + m_pad + 10., m_top + 4., mp, 1.0),
+            Some(ControlHit::MoreItem(0))
+        );
+        assert_eq!(
+            hit_more_popover(mp.0 + m_pad + 10., m_top + m_rh + m_gap + 4., mp, 1.0),
+            Some(ControlHit::MoreItem(1))
+        );
+        assert_eq!(
+            hit_more_popover(mp.0 + m_pad + 10., m_top + (m_rh + m_gap) * 2. + 4., mp, 1.0),
+            Some(ControlHit::MoreItem(2))
+        );
+
+        let ap = fs_audio_popover_rect(1920., 1080., 3);
+        let (mute, track, _hit, a_top, a_rh, _a_gap, _a_pad) = audio_popover_layout(ap, 1.0);
+        assert_eq!(
+            hit_audio_popover(mute.0 + mute.2 * 0.5, mute.1 + mute.3 * 0.5, ap, 1.0, 3, FS_AUDIO_VISIBLE, 0),
+            Some(ControlHit::AudioMute)
+        );
+        assert_eq!(
+            hit_audio_popover(track.0 + 10., track.1 + 2., ap, 1.0, 3, FS_AUDIO_VISIBLE, 0),
+            Some(ControlHit::AudioSlider)
+        );
+        assert_eq!(
+            hit_audio_popover(ap.0 + 20., a_top + a_rh * 0.5, ap, 1.0, 3, FS_AUDIO_VISIBLE, 0),
+            Some(ControlHit::AudioOutput(0))
+        );
+        assert_eq!(audio_slider_value(track, track.0 - 20.), 0.);
+        assert_eq!(audio_slider_value(track, track.0 + track.2 + 20.), 1.);
+
+        assert_eq!(Mini::hit_with_pill_and_controls(175., 350. - 90., 350., 350., 80., false), None);
+        assert_eq!(Mini::hit_with_pill_and_controls(175. - 34., 350. - 90., 350., 350., 80., true), Some(ControlHit::Translate));
+        assert_eq!(Mini::hit_with_pill_and_controls(175., 350. - 90., 350., 350., 80., true), Some(ControlHit::Refetch));
+        assert_eq!(Mini::hit_with_pill_and_controls(175. + 34., 350. - 90., 350., 350., 80., true), Some(ControlHit::Audio));
+
+        assert_eq!(mini_source_popover_rect_rows(350., 350., 1).3, 82.);
+        assert!(mini_source_popover_rect_rows(350., 350., 3).3 > 82.);
+        assert_eq!(mini_audio_popover_rect(350., 350., 1).3, 99.);
+        assert!(mini_audio_popover_rect(350., 350., 3).3 > 99.);
     }
 }

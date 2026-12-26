@@ -1289,6 +1289,8 @@ impl SettingsApp {
                 if ui.button("Use curated defaults").clicked() {
                     self.settings.system.player_filter_mode = PlayerFilterMode::Curated;
                     self.settings.system.ignore_browsers = true;
+                    self.settings.system.disabled_curated_players =
+                        sirenuse_core::players::default_disabled_curated_players();
                 }
             });
         }
@@ -1470,6 +1472,9 @@ impl SettingsApp {
                 if ui.button("Reset settings").clicked() {
                     match sirenuse_win::startup::disable() {
                         Ok(()) => {
+                            let _ = std::fs::remove_file(
+                                sirenuse_core::store::data_dir().join("mini_window.json"),
+                            );
                             self.settings = Settings::default();
                             self.custom_player_input.clear();
                             self.pending.edit(Instant::now());

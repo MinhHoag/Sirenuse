@@ -1,6 +1,12 @@
 <p align="center"><img src="docs/images/sirenuse-icon.png" width="96" alt="Sirenuse icon"></p>
 
-<h1 align="center">Sirenuse</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/sirenuse-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/sirenuse-wordmark-light.svg">
+    <img src="docs/images/sirenuse-wordmark-light.svg" height="28" alt="Sirenuse">
+  </picture>
+</p>
 
 <p align="center"><b>Windows' Dynamic Island, built specifically for your music.</b><br>Written entirely in Rust as a lightweight native background app that serves your music and stays out of your way.</p>
 
@@ -41,7 +47,7 @@ Pure Rust, Win32, Direct2D, and DirectComposition. No Electron, Chromium, or Web
 - **Three coordinated native views:** switch seamlessly between the **Island**, a pinnable floating **Mini player** (Poster, Framed, or spinning Vinyl with side-by-side lyrics), and the **Full screen stage** (7 layouts from Split to Captions).
 - **Word-by-word lyrics from 7 sources:** checks `lyricsplus`, `paxsenix`, `amll`, `unison`, `musixmatch`, `netease`, and `lrclib` in your chosen order, supports local `.lrc` / `.ttml` imports, per-song timing offsets, duet colors, backing vocals, and optional translation or romanization.
 - **Built natively for Windows:** written in Rust with Direct2D, DirectComposition, and hardware-accelerated motion (15 style presets, 12 line transitions, 9 word animations, and 9 bundled open-licensed font families).
-- **Works with what you already play:** reads Windows media sessions automatically with zero account login, includes an optional **Ignore web browsers** toggle in **Settings → General** to skip YouTube tabs, and offers an optional Chrome/Edge bridge (`extensions/sirenuse-bridge`) for tighter browser timing on Spotify Web and YouTube Music.
+- **Works with what you already play:** reads Windows media sessions with zero account login, enables curated desktop music apps by default (with web browsers and hybrid video players off until opted in), lets you switch or pin active media sources across the Island, Full screen stage, Mini player, and **Settings → General**, and offers an optional Chrome/Edge bridge (`extensions/sirenuse-bridge`) for tighter browser timing on Spotify Web and YouTube Music.
 - **Global shortcuts are off by default:** Sirenuse never steals `Alt`, `Alt+Tab`, or app hotkeys unless you turn them on in **Settings → Shortcuts**, where every key binding is rebindable or clearable.
 
 ## Screenshots

@@ -117,8 +117,8 @@ impl Canvas {
             .drag
             .unwrap_or_else(|| s.map_or(0, |v| v.status.position_ms.saturating_add(v.elapsed())));
         let f = (pos as f32 / duration.max(1) as f32).min(1.);
-        if alpha > 0.01 {
-            fill(rect(0., 0., w, h - 61.), rgba(0., 0., 0., 0.56 * alpha));
+        if alpha > 0.01 && view.popover == Popover::None {
+            fill(rect(0., 0., w, h), rgba(0., 0., 0., 0.44 * alpha));
             let cy = (h - 34.) * 0.49;
             for (x, key, glyph) in [
                 (w / 2. - 60., ControlHit::Previous, "|◀"),
@@ -165,7 +165,37 @@ impl Canvas {
                 (14., pos, TextAlign::Left),
                 (w - 84., duration, TextAlign::Right),
             ] {
-                self.text_aligned(&stamp(ms), pt(x, h - 94.), 12., 70., alpha, 500, align)?;
+                self.text_aligned(&stamp(ms), pt(x, h - 97.), 12., 70., alpha, 500, align)?;
+            }
+            // Subtle hover controls centered between timestamps: Translate, Refresh, Audio.
+            let mid_y = h - 90.;
+            let muted = view.audio_state.as_ref().is_some_and(|a| a.muted);
+            for (dx, key, code) in [
+                (-34., ControlHit::Translate, 0xE775u16),
+                (0., ControlHit::Refetch, 0xE72Cu16),
+                (34., ControlHit::Audio, if muted { 0xE74Fu16 } else { 0xE767u16 }),
+            ] {
+                let cx = w * 0.5 + dx;
+                let active_btn = (key == ControlHit::Translate && view.translating)
+                    || (key == ControlHit::Audio && view.popover == Popover::Audio);
+                if view.hover == Some(key) || active_btn {
+                    unsafe {
+                        self.brush.SetColor(&white(if active_btn {
+                            0.16 * alpha
+                        } else {
+                            0.10 * alpha
+                        }));
+                        self.rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: rect(cx - 12., mid_y - 11., cx + 12., mid_y + 11.),
+                                radiusX: 6.,
+                                radiusY: 6.,
+                            },
+                            &self.brush,
+                        );
+                    }
+                }
+                self.draw_mdl2_icon(code, cx, mid_y, 13.5, white(0.92 * alpha))?;
             }
             fill(rect(14., h - 72., w - 14., h - 68.), white(0.28 * alpha));
             fill(
@@ -259,7 +289,9 @@ impl Canvas {
                 }
             }
         }
-        if let Some(key) = view.hover {
+        if view.popover == Popover::None
+            && let Some(key) = view.hover
+        {
             let hint = match key {
                 ControlHit::Pin => if mini.pinned { "Unpin" } else { "Pin on top" },
                 ControlHit::Island => "Dynamic Island",
@@ -273,6 +305,24 @@ impl Canvas {
                 self.hint(hint, w - 56. - hint.len() as f32 * 3.75, 6. + row as f32 * 38.)?;
             } else if key == ControlHit::Pin {
                 self.hint(hint, 44., 38.)?;
+            } else if matches!(
+                key,
+                ControlHit::Translate | ControlHit::Refetch | ControlHit::Audio
+            ) && alpha > 0.15
+            {
+                let (label, dx) = match key {
+                    ControlHit::Translate => (
+                        if view.translating {
+                            "Hide translation"
+                        } else {
+                            "Translate lyrics"
+                        },
+                        -34.,
+                    ),
+                    ControlHit::Refetch => ("Refresh lyrics", 0.),
+                    _ => ("Volume and output", 34.),
+                };
+                self.hint(label, w * 0.5 + dx, h - 134.)?;
             }
         }
         if let Some(sample) = s {
@@ -280,26 +330,50 @@ impl Canvas {
             self.draw_source_pill(
                 pill,
                 &sample.status.media_sources,
-                view.sources_open,
+                view.popover == Popover::Sources,
                 view.hover == Some(ControlHit::Sources),
                 0.96,
                 1.0,
             )?;
-            if view.sources_open {
-                let pop = mini_source_popover_rect(w, h);
-                self.draw_source_popover(
-                    pop,
-                    "Sources",
-                    &sample.status.media_sources,
-                    sample.status.pinned_source.as_deref(),
-                    view.sources_scroll,
-                    MINI_SOURCES_VISIBLE,
-                    38.,
-                    4.,
-                    8.,
-                    view.hover,
-                )?;
+            match view.popover {
+                Popover::Sources => {
+                    let pop = mini_source_popover_rect_rows(w, h, sample.status.media_sources.len());
+                    self.draw_source_popover(
+                        pop,
+                        "Sources",
+                        &sample.status.media_sources,
+                        sample.status.pinned_source.as_deref(),
+                        view.sources_scroll,
+                        MINI_SOURCES_VISIBLE,
+                        38.,
+                        4.,
+                        8.,
+                        view.hover,
+                        false,
+                    )?;
+                }
+                Popover::Audio => {
+                    if let Some(audio) = view.audio_state.as_ref() {
+                        let pop = mini_audio_popover_rect(w, h, audio.outputs.len());
+                        self.draw_audio_popover(
+                            pop,
+                            audio,
+                            view.audio_scroll,
+                            MINI_AUDIO_VISIBLE,
+                            1.0,
+                            view.hover,
+                            false,
+                        )?;
+                    }
+                }
+                _ => {}
             }
+        }
+        if view.popover != Popover::Audio
+            && view.volume_osd_until.is_some()
+            && let Some(audio) = view.audio_state.as_ref()
+        {
+            self.draw_volume_osd(audio, w, 40.)?;
         }
         if alpha < 1. && settings.mini.show_progress_bar {
             fill(rect(0., h - 2., w * f, h), white(0.85 * (1. - alpha)));

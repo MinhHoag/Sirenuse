@@ -449,8 +449,7 @@ const MORE: usize = 3;
 const SPEAKER: usize = 6;
 const SOURCES_TRIGGER: usize = 7;
 const MENU_START: usize = 8;
-const MENU_SOURCES: usize = 9;
-const BUTTONS: [(f32, f32, f32, f32, &str); 13] = [
+const BUTTONS: [(f32, f32, f32, f32, &str); 11] = [
     (150., 204., 44., 40., "Previous"),
     (212., 204., 44., 40., "Play"),
     (274., 204., 44., 40., "Next"),
@@ -459,11 +458,9 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 13] = [
     (326., 14., 40., 40., "Mini player"),
     (284., 14., 40., 40., "Audio"),
     (150., 22., 126., 24., "Sources"),
-    (274., 56., 174., 32., "Audio devices & volume"),
-    (274., 88., 174., 32., "Media sources"),
-    (274., 120., 174., 32., "Detach pill"),
-    (274., 152., 174., 32., "Refresh lyrics"),
-    (274., 184., 174., 32., "Settings"),
+    (274., 56., 174., 32., "Detach pill"),
+    (274., 88., 174., 32., "Refresh lyrics"),
+    (274., 120., 174., 32., "Settings"),
 ];
 const SOURCE_PILL_MAX_W: f32 = 126.;
 const SOURCE_PILL_MIN_W: f32 = 62.;
@@ -830,13 +827,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if st.pressed == button_with_cover_and_pill(st.capsule, x, y, st.menu, st.show_cover_art, st.source_pill_w) {
                     let selected = st.pressed;
                     st.menu = selected == Some(MORE) && !st.menu;
-                    if matches!(selected, Some(SPEAKER) | Some(MENU_START)) {
+                    if selected == Some(SPEAKER) {
                         st.side_panel = if st.side_panel == SidePanel::Audio {
                             SidePanel::None
                         } else {
                             SidePanel::Audio
                         };
-                    } else if matches!(selected, Some(SOURCES_TRIGGER) | Some(MENU_SOURCES)) {
+                    } else if selected == Some(SOURCES_TRIGGER) {
                         st.side_panel = if st.side_panel == SidePanel::Sources {
                             SidePanel::None
                         } else {
@@ -849,11 +846,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         Some(2) => Some(Action::Next),
                         Some(4) => Some(Action::Fullscreen),
                         Some(5) => Some(Action::MiniPlayer),
-                        Some(SPEAKER) | Some(MENU_START) => Some(Action::Audio),
-                        Some(SOURCES_TRIGGER) | Some(MENU_SOURCES) => Some(Action::Sources),
-                        Some(10) => Some(Action::ToggleDock),
-                        Some(11) => Some(Action::RefetchLyrics),
-                        Some(12) => Some(Action::Settings),
+                        Some(SPEAKER) => Some(Action::Audio),
+                        Some(SOURCES_TRIGGER) => Some(Action::Sources),
+                        Some(8) => Some(Action::ToggleDock),
+                        Some(9) => Some(Action::RefetchLyrics),
+                        Some(10) => Some(Action::Settings),
                         _ => None,
                     } {
                         st.actions.push_back(action);
@@ -3072,8 +3069,6 @@ mod tests {
             Action::Next,
             Action::Fullscreen,
             Action::MiniPlayer,
-            Action::Audio,
-            Action::Sources,
             Action::Audio,
             Action::Sources,
             Action::ToggleDock,

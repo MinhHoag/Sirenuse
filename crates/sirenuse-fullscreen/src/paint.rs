@@ -19,10 +19,12 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub(crate) struct ViewState {
     pub drag: Option<u64>,
     pub controls_alpha: f32,
-    pub equalizer: Option<[f32; 4]>,
     pub hover: Option<ControlHit>,
-    pub sources_open: bool,
+    pub popover: Popover,
     pub sources_scroll: usize,
+    pub audio_state: Option<sirenuse_win::audio::AudioState>,
+    pub audio_scroll: usize,
+    pub volume_osd_until: Option<Instant>,
     pub source_pill_w: f32,
     pub mini: Option<Mini>,
     pub windowed: bool,
@@ -187,10 +189,10 @@ fn white(a: f32) -> D2D1_COLOR_F {
     rgba(1., 1., 1., a)
 }
 
-fn poster_title_y(h: f32, u: f32, alpha: f32, equalizer: bool) -> f32 {
+fn poster_title_y(h: f32, u: f32, alpha: f32) -> f32 {
     let active = (h * 0.755).min(h * 0.892 - 132. * u);
     let idle = h - 158. * u;
-    active + (idle - active).max(0.) * if equalizer { 0. } else { 1. - alpha }
+    active + (idle - active).max(0.) * (1. - alpha)
 }
 
 fn text_shadow_passes(size: f32, alpha: f32) -> [(f32, f32, f32); 2] {
@@ -636,6 +638,98 @@ impl Canvas {
         Ok(())
     }
 
+    pub(super) fn draw_mdl2_icon(
+        &self,
+        code: u16,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let format = {
+            let mut formats = self.icon_formats.borrow_mut();
+            if let Some((_, format)) = formats.iter().find(|(s, _)| *s == size) {
+                format.clone()
+            } else {
+                let format = unsafe {
+                    self.write.CreateTextFormat(
+                        w!("Segoe MDL2 Assets"),
+                        None,
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!("en-us"),
+                    )?
+                };
+                unsafe {
+                    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                }
+                if formats.len() >= 12 {
+                    formats.clear();
+                }
+                formats.push((size, format.clone()));
+                format
+            }
+        };
+        unsafe {
+            self.brush.SetColor(&color);
+            self.rt.DrawText(
+                &[code],
+                &format,
+                &rect(cx - size, cy - size, cx + size, cy + size),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
+    fn draw_glass_panel(
+        &self,
+        pop: (f32, f32, f32, f32),
+        radius: f32,
+        show_rim: bool,
+    ) -> Result<()> {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect(pop.0, pop.1, pop.0 + pop.2, pop.1 + pop.3),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let shadow_peak = if show_rim { 0.016 } else { 0.010 };
+        unsafe {
+            for step in 0..10 {
+                let t = step as f32 / 10.;
+                let spread = t * 10.;
+                let dy = 2. + t * 4.;
+                self.brush.SetColor(&rgba(0., 0., 0., shadow_peak * (1. - t)));
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(
+                            pop.0 - spread * 0.5,
+                            pop.1 + dy - spread * 0.35,
+                            pop.0 + pop.2 + spread * 0.5,
+                            pop.1 + pop.3 + dy + spread * 0.55,
+                        ),
+                        radiusX: radius + spread * 0.45,
+                        radiusY: radius + spread * 0.45,
+                    },
+                    &self.brush,
+                );
+            }
+            self.brush
+                .SetColor(&rgba(0.05, 0.06, 0.08, if show_rim { 0.70 } else { 0.74 }));
+            self.rt.FillRoundedRectangle(&rr, &self.brush);
+            if show_rim {
+                self.brush.SetColor(&white(0.09));
+                self.rt.DrawRoundedRectangle(&rr, &self.brush, 0.65, None);
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_source_popover(
         &self,
@@ -649,18 +743,9 @@ impl Canvas {
         gap: f32,
         pad: f32,
         hover: Option<ControlHit>,
+        show_rim: bool,
     ) -> Result<()> {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: rect(pop.0, pop.1, pop.0 + pop.2, pop.1 + pop.3),
-            radiusX: 11.,
-            radiusY: 11.,
-        };
-        unsafe {
-            self.brush.SetColor(&rgba(0.06, 0.06, 0.08, 0.94));
-            self.rt.FillRoundedRectangle(&rr, &self.brush);
-            self.brush.SetColor(&white(0.16));
-            self.rt.DrawRoundedRectangle(&rr, &self.brush, 1., None);
-        }
+        self.draw_glass_panel(pop, 11., show_rim)?;
         let (auto_rect, list_top, rh, rg) = source_popover_layout(pop, row_h, gap, pad);
         self.text_tinted(
             title,
@@ -817,6 +902,312 @@ impl Canvas {
                 TextAlign::Left,
             )?;
         }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_audio_popover(
+        &self,
+        pop: (f32, f32, f32, f32),
+        audio: &sirenuse_win::audio::AudioState,
+        scroll: usize,
+        visible_rows: usize,
+        u: f32,
+        hover: Option<ControlHit>,
+        show_rim: bool,
+    ) -> Result<()> {
+        self.draw_glass_panel(pop, 11., show_rim)?;
+        let (mute, track, _hit, list_top, row_h, gap, pad) = audio_popover_layout(pop, u);
+        self.text_tinted(
+            "Audio output",
+            pt(pop.0 + pad, pop.1 + pad - 1.),
+            (11. * u).clamp(10.5, 12.),
+            (pop.2 - pad * 2. - 54.).max(1.),
+            white(0.62),
+            650,
+            TextAlign::Left,
+        )?;
+        let pct_text = if audio.muted {
+            "Muted".to_owned()
+        } else if audio.volume_available {
+            format!("{}%", (audio.level * 100.).round() as i32)
+        } else {
+            "-".to_owned()
+        };
+        self.text_tinted(
+            &pct_text,
+            pt(pop.0 + pop.2 - pad - 52., pop.1 + pad - 1.),
+            (11. * u).clamp(10.5, 12.),
+            52.,
+            white(0.76),
+            600,
+            TextAlign::Right,
+        )?;
+        let mute_rr = D2D1_ROUNDED_RECT {
+            rect: rect(mute.0, mute.1, mute.0 + mute.2, mute.1 + mute.3),
+            radiusX: 6.,
+            radiusY: 6.,
+        };
+        let mute_hover = hover == Some(ControlHit::AudioMute);
+        unsafe {
+            self.brush.SetColor(&white(if audio.muted {
+                0.22
+            } else if mute_hover {
+                0.15
+            } else {
+                0.09
+            }));
+            self.rt.FillRoundedRectangle(&mute_rr, &self.brush);
+            self.brush.SetColor(&white(if audio.muted { 0.34 } else { 0.16 }));
+            self.rt.DrawRoundedRectangle(&mute_rr, &self.brush, 1., None);
+            let cx = mute.0 + mute.2 * 0.5;
+            let cy = mute.1 + mute.3 * 0.5;
+            self.brush.SetColor(&white(0.92));
+            self.rt.FillRectangle(&rect(cx - 5.5, cy - 2.5, cx - 2.5, cy + 2.5), &self.brush);
+            self.rt.DrawLine(pt(cx - 2.5, cy - 2.5), pt(cx + 1.5, cy - 5.5), &self.brush, 1.5, None);
+            self.rt.DrawLine(pt(cx + 1.5, cy - 5.5), pt(cx + 1.5, cy + 5.5), &self.brush, 1.5, None);
+            self.rt.DrawLine(pt(cx + 1.5, cy + 5.5), pt(cx - 2.5, cy + 2.5), &self.brush, 1.5, None);
+            if audio.muted {
+                self.rt.DrawLine(pt(cx + 3.5, cy - 3.), pt(cx + 7., cy + 3.), &self.brush, 1.5, None);
+                self.rt.DrawLine(pt(cx + 7., cy - 3.), pt(cx + 3.5, cy + 3.), &self.brush, 1.5, None);
+            } else {
+                self.rt.DrawLine(pt(cx + 4.5, cy - 3.), pt(cx + 4.5, cy + 3.), &self.brush, 1.4, None);
+            }
+            let frac = if audio.muted { 0. } else { audio.level.clamp(0., 1.) };
+            self.brush.SetColor(&white(0.20));
+            self.rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(track.0, track.1, track.0 + track.2, track.1 + track.3),
+                    radiusX: 2.,
+                    radiusY: 2.,
+                },
+                &self.brush,
+            );
+            if frac > 0.001 {
+                self.brush.SetColor(&white(0.94));
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(track.0, track.1, track.0 + track.2 * frac, track.1 + track.3),
+                        radiusX: 2.,
+                        radiusY: 2.,
+                    },
+                    &self.brush,
+                );
+            }
+            self.brush.SetColor(&white(0.98));
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(track.0 + track.2 * frac, track.1 + track.3 * 0.5),
+                    radiusX: 5.5,
+                    radiusY: 5.5,
+                },
+                &self.brush,
+            );
+        }
+        if audio.outputs.is_empty() {
+            self.text_tinted(
+                "No output devices",
+                pt(pop.0 + pad, list_top + 4.),
+                11.,
+                (pop.2 - pad * 2.).max(1.),
+                white(0.54),
+                500,
+                TextAlign::Left,
+            )?;
+            return Ok(());
+        }
+        let scrollable = audio.outputs.len() > visible_rows;
+        let rw = (pop.2 - pad * 2. - if scrollable { 7. } else { 0. }).max(1.);
+        for i in 0..visible_rows {
+            let idx = scroll + i;
+            let Some(dev) = audio.outputs.get(idx) else {
+                break;
+            };
+            let ry = list_top + i as f32 * (row_h + gap);
+            if ry + row_h > pop.1 + pop.3 - pad * 0.5 {
+                break;
+            }
+            let selected = audio.selected_id.as_deref() == Some(dev.id.as_str());
+            let hovered = hover == Some(ControlHit::AudioOutput(idx));
+            let row_rr = D2D1_ROUNDED_RECT {
+                rect: rect(pop.0 + pad, ry, pop.0 + pad + rw, ry + row_h),
+                radiusX: 7.,
+                radiusY: 7.,
+            };
+            unsafe {
+                if selected {
+                    self.brush.SetColor(&white(0.12));
+                    self.rt.FillRoundedRectangle(&row_rr, &self.brush);
+                    self.brush.SetColor(&white(0.24));
+                    self.rt.DrawRoundedRectangle(&row_rr, &self.brush, 1., None);
+                    let cx = pop.0 + pad + 10.;
+                    let cy = ry + row_h * 0.5;
+                    self.brush.SetColor(&rgba(0.53, 0.94, 0.67, 1.));
+                    self.rt.DrawLine(pt(cx - 3.2, cy + 0.2), pt(cx - 0.7, cy + 2.8), &self.brush, 1.6, None);
+                    self.rt.DrawLine(pt(cx - 0.7, cy + 2.8), pt(cx + 3.8, cy - 2.8), &self.brush, 1.6, None);
+                } else if hovered {
+                    self.brush.SetColor(&white(0.08));
+                    self.rt.FillRoundedRectangle(&row_rr, &self.brush);
+                }
+            }
+            self.text_tinted(
+                &dev.name,
+                pt(pop.0 + pad + 21., ry + (row_h - 15.) * 0.5),
+                (11. * u).clamp(10.5, 11.8),
+                (rw - 26.).max(1.),
+                white(if selected { 0.96 } else { 0.80 }),
+                if selected { 650 } else { 500 },
+                TextAlign::Left,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw_layout_popover(
+        &self,
+        pop: (f32, f32, f32, f32),
+        current_layout: u8,
+        u: f32,
+        hover: Option<ControlHit>,
+    ) -> Result<()> {
+        self.draw_glass_panel(pop, 11., true)?;
+        let (list_top, row_h, gap, pad) = layout_popover_layout(pop, u);
+        self.text_tinted(
+            "Stage layout",
+            pt(pop.0 + pad, pop.1 + pad),
+            (11. * u).clamp(10.5, 12.),
+            (pop.2 - pad * 2.).max(1.),
+            white(0.62),
+            650,
+            TextAlign::Left,
+        )?;
+        let rw = (pop.2 - pad * 2.).max(1.);
+        for (i, &(id, name)) in STAGE_LAYOUTS.iter().enumerate() {
+            let ry = list_top + i as f32 * (row_h + gap);
+            let selected = id == current_layout;
+            let hovered = hover == Some(ControlHit::LayoutRow(id));
+            let row_rr = D2D1_ROUNDED_RECT {
+                rect: rect(pop.0 + pad, ry, pop.0 + pad + rw, ry + row_h),
+                radiusX: 7.,
+                radiusY: 7.,
+            };
+            unsafe {
+                if selected {
+                    self.brush.SetColor(&white(0.12));
+                    self.rt.FillRoundedRectangle(&row_rr, &self.brush);
+                    self.brush.SetColor(&white(0.24));
+                    self.rt.DrawRoundedRectangle(&row_rr, &self.brush, 1., None);
+                    let cx = pop.0 + pad + 10.;
+                    let cy = ry + row_h * 0.5;
+                    self.brush.SetColor(&rgba(0.53, 0.94, 0.67, 1.));
+                    self.rt.DrawLine(pt(cx - 3.2, cy + 0.2), pt(cx - 0.7, cy + 2.8), &self.brush, 1.6, None);
+                    self.rt.DrawLine(pt(cx - 0.7, cy + 2.8), pt(cx + 3.8, cy - 2.8), &self.brush, 1.6, None);
+                } else if hovered {
+                    self.brush.SetColor(&white(0.08));
+                    self.rt.FillRoundedRectangle(&row_rr, &self.brush);
+                }
+            }
+            self.text_tinted(
+                name,
+                pt(pop.0 + pad + 21., ry + (row_h - 15.) * 0.5),
+                (11. * u).clamp(10.5, 11.8),
+                (rw - 26.).max(1.),
+                white(if selected { 0.96 } else { 0.80 }),
+                if selected { 650 } else { 500 },
+                TextAlign::Left,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw_more_popover(
+        &self,
+        pop: (f32, f32, f32, f32),
+        u: f32,
+        hover: Option<ControlHit>,
+    ) -> Result<()> {
+        self.draw_glass_panel(pop, 11., true)?;
+        let (list_top, row_h, gap, pad) = more_popover_layout(pop, u);
+        let rw = (pop.2 - pad * 2.).max(1.);
+        for (i, label) in MORE_ITEMS.iter().enumerate() {
+            let ry = list_top + i as f32 * (row_h + gap);
+            let hovered = hover == Some(ControlHit::MoreItem(i));
+            if hovered {
+                unsafe {
+                    self.brush.SetColor(&white(0.10));
+                    self.rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(pop.0 + pad, ry, pop.0 + pad + rw, ry + row_h),
+                            radiusX: 7.,
+                            radiusY: 7.,
+                        },
+                        &self.brush,
+                    );
+                }
+            }
+            self.text_tinted(
+                label,
+                pt(pop.0 + pad + 10., ry + (row_h - 15.) * 0.5),
+                (11.5 * u).clamp(10.5, 12.2),
+                (rw - 16.).max(1.),
+                white(0.92),
+                550,
+                TextAlign::Left,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw_volume_osd(
+        &self,
+        audio: &sirenuse_win::audio::AudioState,
+        w: f32,
+        top: f32,
+    ) -> Result<()> {
+        let pw = 164.;
+        let ph = 30.;
+        let left = (w - pw) * 0.5;
+        self.draw_glass_panel((left, top, pw, ph), 15., true)?;
+        unsafe {
+            let frac = if audio.muted { 0. } else { audio.level.clamp(0., 1.) };
+            let bar_l = left + 14.;
+            let bar_w = 88.;
+            let bar_y = top + ph * 0.5 - 2.;
+            self.brush.SetColor(&white(0.22));
+            self.rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect(bar_l, bar_y, bar_l + bar_w, bar_y + 4.),
+                    radiusX: 2.,
+                    radiusY: 2.,
+                },
+                &self.brush,
+            );
+            if frac > 0.001 {
+                self.brush.SetColor(&white(0.95));
+                self.rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect(bar_l, bar_y, bar_l + bar_w * frac, bar_y + 4.),
+                        radiusX: 2.,
+                        radiusY: 2.,
+                    },
+                    &self.brush,
+                );
+            }
+        }
+        let label = if audio.muted {
+            "Muted".to_owned()
+        } else {
+            format!("{}%", (audio.level * 100.).round() as i32)
+        };
+        self.text_tinted(
+            &label,
+            pt(left + 108., top + 7.),
+            11.,
+            44.,
+            white(0.92),
+            650,
+            TextAlign::Right,
+        )?;
         Ok(())
     }
 
@@ -1078,7 +1469,7 @@ impl Canvas {
                     }
                 }
                 if let Some(t) = track {
-                    let title_y = poster_title_y(h, u, view.controls_alpha, view.equalizer.is_some());
+                    let title_y = poster_title_y(h, u, view.controls_alpha);
                     self.text_aligned(
                         &t.title,
                         pt(w * 0.06, title_y),
@@ -1372,7 +1763,7 @@ impl Canvas {
                     TextAlign::Center,
                 )?;
             }
-            return self.controls(s, view, u);
+            return self.controls(s, view, u, settings.appearance.stage_layout);
         }
         self.draw_stage_art_and_meta(stage_layout, s, view, w, h, u)?;
 
@@ -1418,7 +1809,7 @@ impl Canvas {
             )?;
         }
 
-        self.controls(s, view, u)
+        self.controls(s, view, u, settings.appearance.stage_layout)
     }
 
     fn active_color(&self, settings: &Settings, line: &Line) -> D2D1_COLOR_F {
@@ -2032,7 +2423,7 @@ impl Canvas {
         )
     }
 
-    fn controls(&self, s: &Sample, view: &ViewState, u: f32) -> Result<()> {
+    fn controls(&self, s: &Sample, view: &ViewState, u: f32, current_layout: u8) -> Result<()> {
         let (w, h) = self.size();
         if view.windowed {
             unsafe {
@@ -2088,23 +2479,6 @@ impl Canvas {
         };
         let alpha = view.controls_alpha;
 
-        if let Some(levels) = view.equalizer {
-            let visibility = 1. - alpha;
-            if visibility > 0.01 {
-                let bottom = h - 36. * u;
-                unsafe {
-                    self.brush.SetColor(&white(0.86 * visibility));
-                    for (i, level) in levels.iter().enumerate() {
-                        let x = w * 0.06 + i as f32 * 11. * u;
-                        let height = (6. + 48. * level) * u;
-                        self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT {
-                            rect: rect(x, bottom - height, x + 6. * u, bottom),
-                            radiusX: 3. * u, radiusY: 3. * u,
-                        }, &self.brush);
-                    }
-                }
-            }
-        }
         // Idle bottom-edge full-width seekable progress bar (visible when controls hide).
         let idle_alpha = (1.0 - alpha).clamp(0., 1.);
         if idle_alpha > 0.01 {
@@ -2217,22 +2591,7 @@ impl Canvas {
             );
 
             let buttons = [
-                (m.audio_x - 156. * u, 0xE9D9, ControlHit::Equalizer, 18. * u, false),
                 (56. * u, 0xE775, ControlHit::Translate, 22. * u, false),
-                (
-                    m.audio_x - 104. * u,
-                    0xE738,
-                    ControlHit::Island,
-                    18. * u,
-                    false,
-                ),
-                (
-                    m.audio_x - 52. * u,
-                    0xEE49,
-                    ControlHit::Stage,
-                    18. * u,
-                    false,
-                ),
                 (m.prev_x, 0xE892u16, ControlHit::Previous, 18. * u, false),
                 (
                     m.play_x,
@@ -2242,25 +2601,24 @@ impl Canvas {
                     true,
                 ),
                 (m.next_x, 0xE893, ControlHit::Next, 18. * u, false),
+                (m.layout_x, 0x0000, ControlHit::Layout, 18. * u, false),
                 (m.audio_x, 0xE767, ControlHit::Audio, 17. * u, false),
-                (m.refetch_x, 0xE72C, ControlHit::Refetch, 17. * u, false),
-                (m.settings_x, 0xE713, ControlHit::Settings, 17. * u, false),
+                (m.mini_x, 0xEE49, ControlHit::Stage, 18. * u, false),
+                (m.more_x, 0x0000, ControlHit::More, 18. * u, false),
                 (m.exit_x, 0xE73F, ControlHit::Exit, 17. * u, false),
             ];
             for (cx, code, hit, size, dark_glyph) in buttons {
                 if view.hover == Some(hit) && alpha > 0.85 {
                     let name = match hit {
-                        ControlHit::Island => Some("Dynamic Island"),
                         ControlHit::Stage => Some("Mini player"),
                         ControlHit::Translate => Some(if view.translating {
                             "Hide translation"
                         } else {
                             "Translate lyrics"
                         }),
-                        ControlHit::Refetch => Some("Refresh lyrics"),
-                        ControlHit::Equalizer => Some(if view.equalizer.is_some() { "Hide equalizer" } else { "Show equalizer" }),
+                        ControlHit::Layout => Some("Stage layout"),
                         ControlHit::Audio => Some("Volume and output"),
-                        ControlHit::Settings => Some("Settings"),
+                        ControlHit::More => Some("More"),
                         ControlHit::Exit => Some(if view.windowed {
                             "Fullscreen"
                         } else {
@@ -2274,7 +2632,9 @@ impl Canvas {
                 }
                 if !dark_glyph
                     && (view.hover == Some(hit)
-                        || (hit == ControlHit::Equalizer && view.equalizer.is_some())
+                        || (hit == ControlHit::Layout && view.popover == Popover::Layout)
+                        || (hit == ControlHit::Audio && view.popover == Popover::Audio)
+                        || (hit == ControlHit::More && view.popover == Popover::More)
                         || (hit == ControlHit::Translate && view.translating))
                 {
                     self.brush.SetColor(&white(0.16 * alpha));
@@ -2286,6 +2646,44 @@ impl Canvas {
                         },
                         &self.brush,
                     );
+                }
+                if hit == ControlHit::Layout {
+                    let y = m.row_y;
+                    self.brush.SetColor(&white(0.94 * alpha));
+                    self.rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: rect(cx - 9. * u, y - 7. * u, cx + 9. * u, y + 7. * u),
+                            radiusX: 2. * u,
+                            radiusY: 2. * u,
+                        },
+                        &self.brush,
+                        (1.6 * u).max(1.2),
+                        None,
+                    );
+                    self.rt.DrawLine(
+                        pt(cx - 2. * u, y - 7. * u),
+                        pt(cx - 2. * u, y + 7. * u),
+                        &self.brush,
+                        (1.4 * u).max(1.0),
+                        None,
+                    );
+                    continue;
+                }
+                if hit == ControlHit::More {
+                    let y = m.row_y;
+                    let r = (1.8 * u).max(1.4);
+                    self.brush.SetColor(&white(0.94 * alpha));
+                    for dx in [-6. * u, 0., 6. * u] {
+                        self.rt.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: pt(cx + dx, y),
+                                radiusX: r,
+                                radiusY: r,
+                            },
+                            &self.brush,
+                        );
+                    }
+                    continue;
                 }
                 if matches!(hit, ControlHit::Island | ControlHit::Stage) {
                     let y = m.row_y;
@@ -2309,46 +2707,18 @@ impl Canvas {
                     }
                     continue;
                 }
-                let mut formats = self.icon_formats.borrow_mut();
-                let format = if let Some((_, format)) = formats.iter().find(|(s, _)| *s == size) {
-                    format.clone()
-                } else {
-                    let format = self.write.CreateTextFormat(
-                        w!("Segoe MDL2 Assets"),
-                        None,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size,
-                        w!("en-us"),
-                    )?;
-                    format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                    format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                    if formats.len() >= 12 {
-                        formats.clear();
-                    }
-                    formats.push((size, format.clone()));
-                    format
-                };
-                self.brush.SetColor(&if dark_glyph {
+                let icon_color = if dark_glyph {
                     rgba(0.06, 0.06, 0.08, alpha)
                 } else {
                     white(0.94 * alpha)
-                });
-                self.rt.DrawText(
-                    &[code],
-                    &format,
-                    &rect(cx - size, m.row_y - size, cx + size, m.row_y + size),
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
+                };
+                self.draw_mdl2_icon(code, cx, m.row_y, size, icon_color)?;
             }
             let pill = fs_source_pill_rect_w(w, h, view.source_pill_w);
             self.draw_source_pill(
                 pill,
                 &s.status.media_sources,
-                view.sources_open,
+                view.popover == Popover::Sources,
                 view.hover == Some(ControlHit::Sources),
                 alpha,
                 u,
@@ -2373,20 +2743,50 @@ impl Canvas {
                     )?;
                 }
             }
-            if view.sources_open {
-                let pop = fs_source_popover_rect(w, h, s.status.media_sources.len());
-                self.draw_source_popover(
-                    pop,
-                    "Media sources",
-                    &s.status.media_sources,
-                    s.status.pinned_source.as_deref(),
-                    view.sources_scroll,
-                    FS_SOURCES_VISIBLE,
-                    40. * u,
-                    4. * u,
-                    9. * u,
-                    view.hover,
-                )?;
+            match view.popover {
+                Popover::Sources => {
+                    let pop = fs_source_popover_rect(w, h, s.status.media_sources.len());
+                    self.draw_source_popover(
+                        pop,
+                        "Media sources",
+                        &s.status.media_sources,
+                        s.status.pinned_source.as_deref(),
+                        view.sources_scroll,
+                        FS_SOURCES_VISIBLE,
+                        40. * u,
+                        4. * u,
+                        9. * u,
+                        view.hover,
+                        true,
+                    )?;
+                }
+                Popover::Audio => {
+                    if let Some(audio) = view.audio_state.as_ref() {
+                        let pop = fs_audio_popover_rect(w, h, audio.outputs.len());
+                        self.draw_audio_popover(
+                            pop,
+                            audio,
+                            view.audio_scroll,
+                            FS_AUDIO_VISIBLE,
+                            u,
+                            view.hover,
+                            true,
+                        )?;
+                    }
+                }
+                Popover::Layout => {
+                    self.draw_layout_popover(fs_layout_popover_rect(w, h), current_layout, u, view.hover)?;
+                }
+                Popover::More => {
+                    self.draw_more_popover(fs_more_popover_rect(w, h), u, view.hover)?;
+                }
+                Popover::None => {}
+            }
+            if view.popover != Popover::Audio
+                && view.volume_osd_until.is_some()
+                && let Some(audio) = view.audio_state.as_ref()
+            {
+                self.draw_volume_osd(audio, w, (h * 0.045).max(18.))?;
             }
         }
         Ok(())
@@ -2424,14 +2824,13 @@ mod tests {
     fn poster_and_controls_fit_desktop_and_ultrawide_displays() {
         for (w,h) in [(1920.,1080.), (3840.,2160.), (3440.,1440.), (5120.,1440.), (2560.,1600.), (620.,410.)] {
             let m = control_metrics(w,h);
-            let active = poster_title_y(h, m.u, 1., false);
-            let idle = poster_title_y(h, m.u, 0., false);
-            assert_eq!(poster_title_y(h, m.u, 0., true), active);
+            let active = poster_title_y(h, m.u, 1.);
+            let idle = poster_title_y(h, m.u, 0.);
             assert!(idle > active && idle + 116. * m.u < h - m.idle_bar_h);
             assert!(active + 116. * m.u < m.seek_y);
-            let eq = m.audio_x - 156. * m.u;
-            assert!(eq - m.next_x > 44. * m.u);
-            assert_eq!(hit_test(eq, m.row_y, w,h,true), Some(ControlHit::Equalizer));
+            assert!(m.layout_x - m.next_x > 44. * m.u);
+            assert_eq!(hit_test(m.layout_x, m.row_y, w, h, true), Some(ControlHit::Layout));
+            assert_eq!(hit_test(m.more_x, m.row_y, w, h, true), Some(ControlHit::More));
         }
     }
 

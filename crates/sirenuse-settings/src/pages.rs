@@ -113,7 +113,7 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
     (PAGE_SHORTCUTS, "Keyboard shortcuts", "hotkeys keys rebind keybind alt"),
     (PAGE_SHORTCUTS, "Global hotkeys", "enable disable toggle off default"),
     (PAGE_SHORTCUTS, "Hold to move island pill", "alt drag reposition shortcut"),
-    (PAGE_SHORTCUTS, "Player window shortcuts", "space arrows f11 tab fullscreen mini"),
+    (PAGE_SHORTCUTS, "Player window shortcuts", "space arrows f11 tab fullscreen mini volume mute translate layout"),
     (PAGE_SHORTCUTS, "Rebind keys", "clear binding customize shortcut"),
     (PAGE_ADVANCED, "Island size", "width height radius pill cover"),
     (PAGE_ADVANCED, "Frame rate", "fps cap"),
@@ -1280,7 +1280,7 @@ impl SettingsApp {
                 &mut self.settings.behavior.hotkeys.window_enabled,
                 "Enable player window shortcuts",
             );
-            ui.weak("Active only while the full screen or mini player window is focused. Esc always exits full screen or closes the mini player.");
+            ui.weak("Active only while the full screen or mini player window is focused. Esc closes popovers or exits. Built-in keys: Up/Down volume, M mute; in full screen, T translate, L cycle layout.");
             let window_enabled = self.settings.behavior.hotkeys.window_enabled;
             ui.add_enabled_ui(window_enabled, |ui| {
                 ui.add_space(4.);
@@ -1426,6 +1426,11 @@ impl SettingsApp {
                 });
                 if reset {
                     reset_page(&mut self.settings, self.tab);
+                    if self.tab == PAGE_MINI {
+                        let _ = std::fs::remove_file(
+                            sirenuse_core::store::data_dir().join("mini_window.json"),
+                        );
+                    }
                     if self.tab == PAGE_GENERAL {
                         self.custom_player_input.clear();
                     }
