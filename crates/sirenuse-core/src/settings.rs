@@ -378,10 +378,21 @@ impl Default for LyricsSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerFilterMode {
+    #[default]
+    Curated,
+    All,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SystemSettings {
-    /// Substrings matched against SMTC `SourceAppUserModelId`; empty allows every player.
+    pub player_filter_mode: PlayerFilterMode,
+    /// Curated player slugs disabled by the user when `player_filter_mode` is `Curated`.
+    pub disabled_curated_players: Vec<String>,
+    /// Custom substrings matched against SMTC `SourceAppUserModelId`.
     pub preferred_players: Vec<String>,
     pub ignore_browsers: bool,
     /// 0.1..=4.0
@@ -395,8 +406,10 @@ pub struct SystemSettings {
 impl Default for SystemSettings {
     fn default() -> Self {
         Self {
+            player_filter_mode: PlayerFilterMode::Curated,
+            disabled_curated_players: Vec::new(),
             preferred_players: Vec::new(),
-            ignore_browsers: false,
+            ignore_browsers: true,
             wasapi_sensitivity: 1.0,
             start_with_windows: false,
             show_mic_indicator: true,
@@ -433,6 +446,23 @@ impl Settings {
                 if h.get("toggle_fullscreen").and_then(|v| v.as_str()) == Some("Alt+L") {
                     h.insert("toggle_fullscreen".into(), String::new().into());
                 }
+            }
+        }
+        if let Some(sys) = raw.get_mut("system").and_then(|v| v.as_object_mut())
+            && !sys.contains_key("player_filter_mode")
+        {
+            let has_custom = sys
+                .get("preferred_players")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|item| item.as_str().is_some_and(|s| !s.trim().is_empty()))
+                });
+            if has_custom {
+                sys.insert("player_filter_mode".into(), "all".into());
+            } else {
+                sys.insert("player_filter_mode".into(), "curated".into());
+                sys.insert("ignore_browsers".into(), true.into());
             }
         }
         let mut s: Self = serde_json::from_value(raw).unwrap_or_default();
@@ -531,6 +561,15 @@ impl Settings {
         }
 
         let s = &mut self.system;
+        let mut disabled: Vec<String> = Vec::new();
+        for id in &s.disabled_curated_players {
+            if let Some(curated) = crate::players::curated_player_by_id(id)
+                && !disabled.iter().any(|existing| existing == curated.id)
+            {
+                disabled.push(curated.id.to_owned());
+            }
+        }
+        s.disabled_curated_players = disabled;
         let mut players: Vec<String> = Vec::new();
         for p in s.preferred_players.iter().map(|p| p.trim()) {
             if !p.is_empty() && !players.iter().any(|q| q.eq_ignore_ascii_case(p)) {
@@ -601,7 +640,9 @@ mod tests {
         assert_eq!(s.mini.artwork_style, MiniArtworkStyle::Poster);
         assert!(s.mini.show_surrounding_lines);
         assert!(s.mini.show_progress_bar);
-        assert!(!s.system.ignore_browsers);
+        assert!(s.system.ignore_browsers);
+        assert_eq!(s.system.player_filter_mode, PlayerFilterMode::Curated);
+        assert!(s.system.disabled_curated_players.is_empty());
         let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, KNOWN_PROVIDERS);
         let mut v = s.clone();
@@ -752,6 +793,52 @@ mod tests {
         assert!(SystemSettings::default().check_for_updates);
         let legacy: SystemSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.check_for_updates);
+    }
+
+    #[test]
+    fn legacy_player_filter_migration_preserves_custom_and_upgrades_untouched() {
+        let path = store::test_path("legacy-players.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Untouched legacy config migrates to curated defaults with browsers off.
+        std::fs::write(&path, r#"{"system":{"preferred_players":[],"ignore_browsers":false}}"#)
+            .unwrap();
+        let migrated = Settings::load(&path);
+        assert_eq!(migrated.system.player_filter_mode, PlayerFilterMode::Curated);
+        assert!(migrated.system.ignore_browsers);
+
+        // Legacy config with custom preferred_players stays in legacy All mode verbatim.
+        std::fs::write(
+            &path,
+            r#"{"system":{"preferred_players":["Spotify"],"ignore_browsers":false}}"#,
+        )
+        .unwrap();
+        let custom = Settings::load(&path);
+        assert_eq!(custom.system.player_filter_mode, PlayerFilterMode::All);
+        assert!(!custom.system.ignore_browsers);
+        assert_eq!(custom.system.preferred_players, vec!["Spotify".to_string()]);
+
+        // Explicit new-format Curated mode with browsers enabled is respected.
+        std::fs::write(
+            &path,
+            r#"{"system":{"player_filter_mode":"curated","ignore_browsers":false}}"#,
+        )
+        .unwrap();
+        let opted_in = Settings::load(&path);
+        assert_eq!(opted_in.system.player_filter_mode, PlayerFilterMode::Curated);
+        assert!(!opted_in.system.ignore_browsers);
+
+        // Validate strips bogus and duplicate disabled_curated_players entries.
+        let mut s = Settings::default();
+        s.system.disabled_curated_players =
+            vec!["SPOTIFY".into(), "spotify".into(), "not_real".into(), "vlc".into()];
+        s.validate();
+        assert_eq!(
+            s.system.disabled_curated_players,
+            vec!["spotify".to_string(), "vlc".to_string()]
+        );
+
+        std::fs::remove_file(path).unwrap();
     }
 }
 

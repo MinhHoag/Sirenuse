@@ -107,7 +107,9 @@ fn test_app() -> SettingsApp {
         note: String::new(),
         tab: PAGE_ISLAND,
         search: String::new(),
-        players: String::new(),
+        custom_player_input: String::new(),
+        open_apps: Vec::new(),
+        open_apps_loaded: false,
         system_dark: true,
         applied_dark: None,
         next_poll: now,
@@ -126,7 +128,33 @@ fn test_app() -> SettingsApp {
 fn sidebar_and_settings_fit_both_themes() {
     let ctx = egui::Context::default();
     let mut app = test_app();
+    app.online = true;
     app.status = Some(DaemonStatus {
+        media_sources: vec![
+            sirenuse_core::ipc::MediaSourceInfo {
+                app_id: "Spotify.exe".into(),
+                display_name: "Spotify".into(),
+                title: "Tim Em".into(),
+                artist: "Hngle".into(),
+                status: sirenuse_core::model::PlaybackStatus::Playing,
+                is_browser: false,
+                allowed: true,
+                active: true,
+                pinned: false,
+            },
+            sirenuse_core::ipc::MediaSourceInfo {
+                app_id: "chrome.exe".into(),
+                display_name: "Chrome".into(),
+                title: "Long live stream title that truncates cleanly".into(),
+                artist: "Channel".into(),
+                status: sirenuse_core::model::PlaybackStatus::Playing,
+                is_browser: true,
+                allowed: false,
+                active: false,
+                pinned: false,
+            },
+        ],
+        pinned_source: None,
         lyrics_source: Some("paxsenix".into()),
         lyrics_sync: "word".into(),
         lyrics_line_count: 55,
@@ -426,10 +454,50 @@ fn shortcuts_page_reset_and_search() {
 fn ignore_browsers_search_and_reset() {
     assert!(pages::search_hits("browser").iter().any(|h| h.0 == PAGE_GENERAL));
     assert!(pages::search_hits("youtube").iter().any(|h| h.0 == PAGE_GENERAL));
+    assert!(pages::search_hits("active").iter().any(|h| h.0 == PAGE_GENERAL));
+    assert!(pages::search_hits("curated").iter().any(|h| h.0 == PAGE_GENERAL));
+    assert!(pages::search_hits("windows").iter().any(|h| h.0 == PAGE_GENERAL));
     let mut s = Settings::default();
-    s.system.ignore_browsers = true;
+    s.system.ignore_browsers = false;
+    s.system.player_filter_mode = PlayerFilterMode::All;
+    s.system.disabled_curated_players = vec!["spotify".into()];
+    s.system.preferred_players = vec!["Custom.exe".into()];
     pages::reset_page(&mut s, PAGE_GENERAL);
-    assert!(!s.system.ignore_browsers);
+    assert!(s.system.ignore_browsers);
+    assert_eq!(s.system.player_filter_mode, PlayerFilterMode::Curated);
+    assert!(s.system.disabled_curated_players.is_empty());
+    assert!(s.system.preferred_players.is_empty());
+}
+
+#[test]
+fn allow_app_handles_curated_single_browser_and_legacy_all_mode() {
+    use sirenuse_core::players::PlayerFilter;
+
+    // (a) Re-enables a disabled curated app in Curated mode.
+    let mut sys = SystemSettings::default();
+    sys.disabled_curated_players = vec!["spotify".into()];
+    allow_app_in_settings(&mut sys, "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify");
+    assert!(sys.disabled_curated_players.is_empty());
+    assert!(PlayerFilter::from_system(&sys).allows("Spotify.exe"));
+
+    // (b) Allows a single browser in Curated mode without turning on all browsers.
+    let mut sys = SystemSettings::default();
+    allow_app_in_settings(&mut sys, "chrome.exe");
+    assert!(sys.ignore_browsers);
+    let filter = PlayerFilter::from_system(&sys);
+    assert!(filter.allows("chrome.exe"));
+    assert!(!filter.allows("firefox.exe"));
+
+    // (c) Adds a curated app to preferred_players in legacy All mode instead of no-op.
+    let mut sys = SystemSettings {
+        player_filter_mode: PlayerFilterMode::All,
+        preferred_players: vec!["Spotify".into()],
+        ignore_browsers: true,
+        ..Default::default()
+    };
+    allow_app_in_settings(&mut sys, "MusicBee.exe");
+    assert!(sys.preferred_players.iter().any(|p| p == "MusicBee.exe"));
+    assert!(PlayerFilter::from_system(&sys).allows("MusicBee.exe"));
 }
 
 #[test]
@@ -454,6 +522,8 @@ fn has_available_update_visibility_rules() {
     let mut app = test_app();
     let set = |app: &mut SettingsApp, phase: UpdatePhase, latest: Option<&str>| {
         app.status = Some(DaemonStatus {
+            media_sources: Vec::new(),
+            pinned_source: None,
             lyrics_source: None,
             lyrics_sync: "none".into(),
             lyrics_line_count: 0,

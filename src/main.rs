@@ -309,13 +309,55 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let (media_tx, media_rx) = mpsc::channel();
     let worker = (!demo_mode).then(|| {
         SmtcWorker::spawn(
-            settings.system.preferred_players.clone(),
-            settings.system.ignore_browsers,
+            sirenuse_core::players::PlayerFilter::from_system(&settings.system),
             move |event| {
                 let _ = media_tx.send(event);
             },
         )
     });
+    let mut media_sources: Vec<MediaSourceInfo> = if demo_mode {
+        vec![
+            MediaSourceInfo {
+                app_id: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
+                display_name: "Spotify".into(),
+                title: "Blinding Lights".into(),
+                artist: "The Weeknd".into(),
+                status: PlaybackStatus::Playing,
+                is_browser: false,
+                allowed: true,
+                active: true,
+                pinned: false,
+            },
+            MediaSourceInfo {
+                app_id: "chrome.exe".into(),
+                display_name: "Chrome".into(),
+                title: "lofi hip hop radio".into(),
+                artist: "Lofi Girl".into(),
+                status: PlaybackStatus::Playing,
+                is_browser: true,
+                allowed: false,
+                active: false,
+                pinned: false,
+            },
+            MediaSourceInfo {
+                app_id: "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App".into(),
+                display_name: "Apple Music".into(),
+                title: "Midnight City".into(),
+                artist: "M83".into(),
+                status: PlaybackStatus::Paused,
+                is_browser: false,
+                allowed: true,
+                active: false,
+                pinned: false,
+            },
+        ]
+    } else {
+        Vec::new()
+    };
+    let mut pinned_source: Option<String> = None;
+    if demo_mode {
+        island.set_media_sources(media_sources.clone(), pinned_source.clone());
+    }
     let mut demo_player = demo_mode.then(demo::DemoPlayer::new);
     let (tray_tx, tray_rx) = mpsc::channel();
     let tray = Tray::new(settings.behavior.mode, move |a| {
@@ -402,11 +444,16 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
             {
                 u.set_auto_check(settings.system.check_for_updates);
             }
-            if let Some(w) = worker.as_ref() {
-                w.set_player_filter(
-                    settings.system.preferred_players.clone(),
-                    settings.system.ignore_browsers,
-                );
+            if let Some(w) = worker.as_ref()
+                && (settings.system.player_filter_mode != applied.system.player_filter_mode
+                    || settings.system.disabled_curated_players
+                        != applied.system.disabled_curated_players
+                    || settings.system.preferred_players != applied.system.preferred_players
+                    || settings.system.ignore_browsers != applied.system.ignore_browsers)
+            {
+                w.set_player_filter(sirenuse_core::players::PlayerFilter::from_system(
+                    &settings.system,
+                ));
             }
             (hotkey_status, failed_hotkeys) = tray.set_hotkeys(&settings.behavior.hotkeys);
             for combo in &failed_hotkeys {
@@ -513,6 +560,13 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
                             island.dirty = true;
                         }
                     }
+                    SmtcEvent::Sources { sources, pinned } => {
+                        media_sources = sources;
+                        pinned_source = pinned;
+                        island.set_media_sources(media_sources.clone(), pinned_source.clone());
+                        revision += 1;
+                        island.dirty = true;
+                    }
                 }
             }
         }
@@ -616,6 +670,17 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
                     audio_ctrl.select_output(index);
                     island.set_audio_state(audio_ctrl.state().clone());
                 }
+                Action::Sources => {}
+                Action::SelectMediaSource(index) => {
+                    if let Some(src) = media_sources.get(index) {
+                        requests.push(IpcRequest::SelectMediaSource {
+                            app_id: Some(src.app_id.clone()),
+                        });
+                    }
+                }
+                Action::ClearPinnedSource => {
+                    requests.push(IpcRequest::SelectMediaSource { app_id: None });
+                }
                 Action::RefetchLyrics => requests.push(IpcRequest::RefetchLyrics),
             }
         }
@@ -655,6 +720,8 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
                     };
                     IpcResponse::Status {
                         status: DaemonStatus {
+                            media_sources: media_sources.clone(),
+                            pinned_source: pinned_source.clone(),
                             click_through: output.click_through,
                             mode: settings.behavior.mode,
                             fps_cap: settings.appearance.fps_cap,
@@ -793,6 +860,35 @@ fn daemon(demo_mode: bool) -> Result<bool, Box<dyn std::error::Error>> {
                 IpcRequest::RefetchLyrics => {
                     fetch_lyrics = true;
                     refresh_lyrics = true;
+                    IpcResponse::Ok
+                }
+                IpcRequest::SelectMediaSource { app_id } => {
+                    let pin = app_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                    pinned_source = pin.clone();
+                    if demo_mode {
+                        let chosen = pin
+                            .as_deref()
+                            .and_then(|p| {
+                                media_sources
+                                    .iter()
+                                    .position(|s| s.app_id.eq_ignore_ascii_case(p))
+                            })
+                            .or_else(|| {
+                                media_sources
+                                    .iter()
+                                    .position(|s| s.allowed && s.status == PlaybackStatus::Playing)
+                            })
+                            .or_else(|| media_sources.iter().position(|s| s.allowed));
+                        for (idx, src) in media_sources.iter_mut().enumerate() {
+                            src.active = chosen == Some(idx);
+                            src.pinned = src.active && pin.is_some();
+                        }
+                        island.set_media_sources(media_sources.clone(), pinned_source.clone());
+                    } else if let Some(w) = worker.as_ref() {
+                        w.set_pinned_source(pin);
+                    }
+                    revision += 1;
+                    island.dirty = true;
                     IpcResponse::Ok
                 }
                 IpcRequest::CheckForUpdates => match updater.as_mut() {

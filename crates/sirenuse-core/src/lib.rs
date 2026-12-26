@@ -9,6 +9,7 @@ pub mod lrc;
 pub mod formats;
 pub mod match_track;
 pub mod model;
+pub mod players;
 pub mod settings;
 pub mod smart_policy;
 pub mod store;

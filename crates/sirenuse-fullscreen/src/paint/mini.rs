@@ -275,6 +275,32 @@ impl Canvas {
                 self.hint(hint, 90., 6.)?;
             }
         }
+        if let Some(sample) = s {
+            let pill = mini_source_pill_rect(w);
+            self.draw_source_pill(
+                pill,
+                &sample.status.media_sources,
+                view.sources_open,
+                view.hover == Some(ControlHit::Sources),
+                0.96,
+                1.0,
+            )?;
+            if view.sources_open {
+                let pop = mini_source_popover_rect(w, h);
+                self.draw_source_popover(
+                    pop,
+                    "Sources",
+                    &sample.status.media_sources,
+                    sample.status.pinned_source.as_deref(),
+                    view.sources_scroll,
+                    MINI_SOURCES_VISIBLE,
+                    38.,
+                    4.,
+                    8.,
+                    view.hover,
+                )?;
+            }
+        }
         if alpha < 1. && settings.mini.show_progress_bar {
             fill(rect(0., h - 2., w * f, h), white(0.85 * (1. - alpha)));
         }

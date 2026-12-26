@@ -57,6 +57,9 @@ pub enum IpcRequest {
     },
     ResetOffset,
     RefetchLyrics,
+    SelectMediaSource {
+        app_id: Option<String>,
+    },
     CheckForUpdates,
     InstallUpdate,
     Quit,
@@ -138,8 +141,26 @@ pub struct UpdateStatus {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaSourceInfo {
+    pub app_id: String,
+    pub display_name: String,
+    pub title: String,
+    pub artist: String,
+    pub status: PlaybackStatus,
+    pub is_browser: bool,
+    pub allowed: bool,
+    pub active: bool,
+    pub pinned: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    #[serde(default)]
+    pub media_sources: Vec<MediaSourceInfo>,
+    #[serde(default)]
+    pub pinned_source: Option<String>,
     #[serde(default)]
     pub lyrics_source: Option<String>,
     #[serde(default)]
@@ -304,6 +325,8 @@ mod tests {
 
     fn status() -> DaemonStatus {
         DaemonStatus {
+            media_sources: Vec::new(),
+            pinned_source: None,
             lyrics_source: None,
             lyrics_sync: "none".into(),
             lyrics_line_count: 0,
@@ -359,13 +382,15 @@ mod tests {
 
     #[test]
     fn state_commands_roundtrip_and_status_accepts_old_fields() {
-        for request in [IpcRequest::GetState, IpcRequest::ClearTrackOffsets, IpcRequest::RefetchLyrics, IpcRequest::CheckForUpdates, IpcRequest::InstallUpdate, IpcRequest::ResetSettings, IpcRequest::RestartDaemon, IpcRequest::ImportLocalLyrics { path: PathBuf::from("lyrics.lrc") }, IpcRequest::PatchSettings { patch: serde_json::json!({"typography":{"estimate_words":false}}) }] {
+        for request in [IpcRequest::GetState, IpcRequest::ClearTrackOffsets, IpcRequest::RefetchLyrics, IpcRequest::SelectMediaSource { app_id: Some("Spotify.exe".into()) }, IpcRequest::SelectMediaSource { app_id: None }, IpcRequest::CheckForUpdates, IpcRequest::InstallUpdate, IpcRequest::ResetSettings, IpcRequest::RestartDaemon, IpcRequest::ImportLocalLyrics { path: PathBuf::from("lyrics.lrc") }, IpcRequest::PatchSettings { patch: serde_json::json!({"typography":{"estimate_words":false}}) }] {
             let json = serde_json::to_string(&request).unwrap();
             assert_eq!(serde_json::from_str::<IpcRequest>(&json).unwrap(), request);
         }
         let mut value = serde_json::to_value(status()).unwrap();
-        for field in ["lyrics_source", "lyrics_sync", "lyrics_line_count", "active_line_text", "hotkey_status", "update"] { value.as_object_mut().unwrap().remove(field); }
+        for field in ["media_sources", "pinned_source", "lyrics_source", "lyrics_sync", "lyrics_line_count", "active_line_text", "hotkey_status", "update"] { value.as_object_mut().unwrap().remove(field); }
         let old: DaemonStatus = serde_json::from_value(value).unwrap();
+        assert!(old.media_sources.is_empty());
+        assert_eq!(old.pinned_source, None);
         assert_eq!(old.lyrics_line_count, 0);
         assert_eq!(old.hotkey_status, HotkeyStatus::default());
         assert_eq!(old.update.phase, UpdatePhase::Idle);

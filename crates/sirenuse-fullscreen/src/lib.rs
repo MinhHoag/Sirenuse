@@ -4,7 +4,10 @@ use image::{DynamicImage, RgbaImage, imageops::FilterType};
 use paint::Canvas;
 use sirenuse_core::{
     hotkeys::parse_binding,
-    ipc::{DaemonStatus, IpcEndpoint, IpcRequest, IpcResponse, MediaCommand, send_request},
+    ipc::{
+        DaemonStatus, IpcEndpoint, IpcRequest, IpcResponse, MediaCommand, MediaSourceInfo,
+        send_request,
+    },
     model::{Lyrics, PlaybackStatus},
     settings::{Hotkeys, Settings},
 };
@@ -81,11 +84,15 @@ enum PollCommand {
     Media(MediaCommand),
     RefetchLyrics,
     Translate(bool),
+    SelectMediaSource(Option<String>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControlHit {
     Pin,
+    Sources,
+    SourceAuto,
+    SourceRow(usize),
     Island,
     Stage,
     Translate,
@@ -180,6 +187,94 @@ pub(crate) fn windowed_chrome_hit(x: f32, y: f32, w: f32) -> Option<ControlHit> 
     })
 }
 
+pub(crate) const FS_SOURCES_VISIBLE: usize = 4;
+pub(crate) const MINI_SOURCES_VISIBLE: usize = 3;
+
+pub(crate) fn fs_source_pill_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let m = control_metrics(w, h);
+    let u = m.u;
+    (
+        94. * u,
+        m.row_y - 13. * u,
+        (132. * u).clamp(96., 170.),
+        26. * u,
+    )
+}
+
+pub(crate) fn fs_source_popover_rect(w: f32, h: f32, rows: usize) -> (f32, f32, f32, f32) {
+    let m = control_metrics(w, h);
+    let u = m.u;
+    let pw = (256. * u).clamp(220., 300.);
+    let shown = rows.max(1).min(FS_SOURCES_VISIBLE);
+    let row_h = 40. * u;
+    let gap = 4. * u;
+    let ph = 38. * u + shown as f32 * row_h + shown.saturating_sub(1) as f32 * gap + 12. * u;
+    let left = (44. * u).min((w - pw - 12.).max(8.));
+    let top = (m.row_y - 26. * u - ph).max(16.);
+    (left, top, pw, ph)
+}
+
+pub(crate) fn mini_source_pill_rect(w: f32) -> (f32, f32, f32, f32) {
+    (42., 7., (w - 90.).clamp(84., 144.), 24.)
+}
+
+pub(crate) fn mini_source_popover_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    (10., 38., (w - 50.).max(140.), (h - 100.).max(110.))
+}
+
+pub(crate) fn source_popover_layout(
+    r: (f32, f32, f32, f32),
+    row_h: f32,
+    gap: f32,
+    pad: f32,
+) -> ((f32, f32, f32, f32), f32, f32, f32) {
+    let auto_w = 44.;
+    let auto_h = 20.;
+    let auto_rect = (r.0 + r.2 - pad - auto_w, r.1 + pad, auto_w, auto_h);
+    let list_top = r.1 + pad + auto_h + 8.;
+    (auto_rect, list_top, row_h, gap)
+}
+
+fn in_rect(x: f32, y: f32, r: (f32, f32, f32, f32)) -> bool {
+    x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3
+}
+
+pub(crate) fn hit_source_popover(
+    x: f32,
+    y: f32,
+    pop: (f32, f32, f32, f32),
+    row_h: f32,
+    gap: f32,
+    pad: f32,
+    total_rows: usize,
+    visible_rows: usize,
+    scroll: usize,
+) -> Option<ControlHit> {
+    if !in_rect(x, y, pop) {
+        return None;
+    }
+    let (auto_rect, list_top, rh, rg) = source_popover_layout(pop, row_h, gap, pad);
+    if in_rect(x, y, auto_rect) {
+        return Some(ControlHit::SourceAuto);
+    }
+    let scrollable = total_rows > visible_rows;
+    let rw = (pop.2 - pad * 2. - if scrollable { 7. } else { 0. }).max(1.);
+    for i in 0..visible_rows {
+        let idx = scroll + i;
+        if idx >= total_rows {
+            break;
+        }
+        let ry = list_top + i as f32 * (rh + rg);
+        if ry + rh > pop.1 + pop.3 - pad * 0.5 {
+            break;
+        }
+        if in_rect(x, y, (pop.0 + pad, ry, rw, rh)) {
+            return Some(ControlHit::SourceRow(idx));
+        }
+    }
+    None
+}
+
 pub(crate) fn hit_test(
     x: f32,
     y: f32,
@@ -207,6 +302,9 @@ pub(crate) fn hit_test(
             return Some(ControlHit::SeekIdle);
         }
         return None;
+    }
+    if in_rect(x, y, fs_source_pill_rect(w, h)) {
+        return Some(ControlHit::Sources);
     }
     if (y - m.seek_y).abs() <= 16. * u && x >= m.seek_left - 10. * u && x <= m.seek_right + 10. * u
     {
@@ -392,6 +490,9 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>, min
             }
             Ok(PollCommand::RefetchLyrics) => {
                 let _ = send_request(IpcRequest::RefetchLyrics);
+            }
+            Ok(PollCommand::SelectMediaSource(app_id)) => {
+                let _ = send_request(IpcRequest::SelectMediaSource { app_id });
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -676,6 +777,9 @@ impl Mini {
         if x < 40. && y < 38. {
             return Some(ControlHit::Pin);
         }
+        if in_rect(x, y, mini_source_pill_rect(w)) {
+            return Some(ControlHit::Sources);
+        }
         if x >= w - 38. && (0.0..38. * Self::RAIL.len() as f32).contains(&y) {
             return Self::RAIL.get((y / 38.) as usize).copied();
         }
@@ -781,7 +885,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     {
                         HTCAPTION
                     }
-                    _ if y < 38 && x >= 40 && x < width - 190 => HTCAPTION,
+                    _ if y < 38 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 && {
+                        let (px, _, pw, _) = mini_source_pill_rect(width as f32);
+                        x >= (px + pw).ceil() as i32 && x < width - 42
+                    } =>
+                    {
+                        HTCAPTION
+                    }
                     _ => HTCLIENT,
                 };
                 LRESULT(code as isize)
@@ -925,6 +1035,8 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
     let mut content: Option<Content> = None;
     let mut drag: Option<DragMode> = None;
     let mut hover: Option<ControlHit> = None;
+    let mut sources_open = false;
+    let mut sources_scroll = 0usize;
     let mut equalizer = false;
     let mut analyzer = sirenuse_win::audio::Analyzer::new();
     let mut audio_menu: Option<std::thread::JoinHandle<()>> = None;
@@ -994,7 +1106,9 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                         let hotkeys = content
                             .as_ref()
                             .map_or(&default_keys, |c| &c.settings.behavior.hotkeys);
-                        if vk == 27 && mini {
+                        if vk == 27 && sources_open && !repeat {
+                            sources_open = false;
+                        } else if vk == 27 && mini {
                             return Ok(());
                         } else if vk == 27 && !mini && fullscreen && !repeat {
                             toggle_stage(hwnd, &mut fullscreen, &mut restore)?;
@@ -1052,7 +1166,47 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 dirty = true;
                             }
                         } else {
-                            let next_hover = if mini {
+                            let next_hover = if sources_open {
+                                let source_count =
+                                    sample.as_ref().map_or(0, |s| s.status.media_sources.len());
+                                let u = control_metrics(w, h).u;
+                                let (pop, rh, gap, pad, vis) = if mini {
+                                    (
+                                        mini_source_popover_rect(w, h),
+                                        38.,
+                                        4.,
+                                        8.,
+                                        MINI_SOURCES_VISIBLE,
+                                    )
+                                } else {
+                                    (
+                                        fs_source_popover_rect(w, h, source_count),
+                                        40. * u,
+                                        4. * u,
+                                        9. * u,
+                                        FS_SOURCES_VISIBLE,
+                                    )
+                                };
+                                hit_source_popover(
+                                    x,
+                                    y,
+                                    pop,
+                                    rh,
+                                    gap,
+                                    pad,
+                                    source_count,
+                                    vis,
+                                    sources_scroll,
+                                )
+                                .or_else(|| {
+                                    let pill = if mini {
+                                        mini_source_pill_rect(w)
+                                    } else {
+                                        fs_source_pill_rect(w, h)
+                                    };
+                                    in_rect(x, y, pill).then_some(ControlHit::Sources)
+                                })
+                            } else if mini {
                                 Mini::hit(x, y, w, h)
                             } else {
                                 (!fullscreen)
@@ -1069,6 +1223,64 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                     WM_LBUTTONDOWN => {
                         let was_visible = controls_alpha > 0.15;
                         last_activity = Instant::now();
+                        let source_list = sample
+                            .as_ref()
+                            .map(|s| s.status.media_sources.as_slice())
+                            .unwrap_or(&[]);
+                        if sources_open {
+                            let u = control_metrics(w, h).u;
+                            let (pop, rh, gap, pad, vis) = if mini {
+                                (
+                                    mini_source_popover_rect(w, h),
+                                    38.,
+                                    4.,
+                                    8.,
+                                    MINI_SOURCES_VISIBLE,
+                                )
+                            } else {
+                                (
+                                    fs_source_popover_rect(w, h, source_list.len()),
+                                    40. * u,
+                                    4. * u,
+                                    9. * u,
+                                    FS_SOURCES_VISIBLE,
+                                )
+                            };
+                            match hit_source_popover(
+                                x,
+                                y,
+                                pop,
+                                rh,
+                                gap,
+                                pad,
+                                source_list.len(),
+                                vis,
+                                sources_scroll,
+                            ) {
+                                Some(ControlHit::SourceAuto) => {
+                                    command = Some(PollCommand::SelectMediaSource(None));
+                                    sources_open = false;
+                                }
+                                Some(ControlHit::SourceRow(idx)) => {
+                                    if let Some(src) = source_list.get(idx) {
+                                        command = Some(PollCommand::SelectMediaSource(Some(
+                                            src.app_id.clone(),
+                                        )));
+                                    }
+                                    sources_open = false;
+                                }
+                                _ => {
+                                    if !in_rect(x, y, pop) {
+                                        sources_open = false;
+                                    }
+                                }
+                            }
+                            if let Some(c) = command.take() {
+                                let _ = send.send(c);
+                            }
+                            dirty = true;
+                            continue;
+                        }
                         match if mini {
                             Mini::hit(x, y, w, h)
                         } else {
@@ -1093,6 +1305,12 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                                 )?;
                             }
+                            Some(ControlHit::Sources) => {
+                                sources_open = !sources_open;
+                                sources_scroll = 0;
+                                last_activity = Instant::now();
+                            }
+                            Some(ControlHit::SourceAuto | ControlHit::SourceRow(_)) => {}
                             Some(ControlHit::Words) => {
                                 player.cycle();
                                 waiting = Instant::now();
@@ -1194,7 +1412,24 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                         }
                     }
                     WM_RBUTTONDOWN | WM_MOUSEWHEEL => {
-                        if mini && msg.message == WM_MOUSEWHEEL {
+                        if msg.message == WM_MOUSEWHEEL && sources_open {
+                            let delta = (msg.wParam.0 >> 16) as i16;
+                            let count =
+                                sample.as_ref().map_or(0, |s| s.status.media_sources.len());
+                            let vis = if mini {
+                                MINI_SOURCES_VISIBLE
+                            } else {
+                                FS_SOURCES_VISIBLE
+                            };
+                            let max_scroll = count.saturating_sub(vis);
+                            if max_scroll > 0 {
+                                sources_scroll = if delta > 0 {
+                                    sources_scroll.saturating_sub(1)
+                                } else {
+                                    (sources_scroll + 1).min(max_scroll)
+                                };
+                            }
+                        } else if mini && msg.message == WM_MOUSEWHEEL {
                             player.cycle();
                             waiting = Instant::now();
                         }
@@ -1296,7 +1531,8 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
         }
         let over_controls =
             !mini && inside && last_cursor.is_some_and(|(_, y)| y as f32 >= h * 0.85);
-        let want_controls = over_controls
+        let want_controls = sources_open
+            || over_controls
             || menu_open
             || active_drag
             || ((!mini || near_banner) && now.duration_since(last_activity) < idle_delay);
@@ -1361,6 +1597,8 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                 drag: drag.map(DragMode::pos),
                 controls_alpha,
                 hover,
+                sources_open,
+                sources_scroll,
                 mini: mini.then_some(player),
                 windowed: !mini && !fullscreen,
                 translating: content.as_ref().is_some_and(|c| {
@@ -1631,5 +1869,52 @@ mod tests {
         assert_eq!(windowed_chrome_hit(w - 44., 0., w), Some(ControlHit::Close));
         assert_eq!(windowed_chrome_hit(w, 37., w), Some(ControlHit::Close));
         assert_eq!(windowed_chrome_hit(w - 20., 38., w), None);
+    }
+
+    #[test]
+    fn source_pills_and_popovers_hit_test_cleanly() {
+        assert_eq!(Mini::hit(70., 18., 350., 350.), Some(ControlHit::Sources));
+        assert_eq!(Mini::hit(217., 20., 350., 350.), None);
+
+        let (px, py, pw, ph) = fs_source_pill_rect(1920., 1080.);
+        assert_eq!(
+            hit_test(px + pw * 0.5, py + ph * 0.5, 1920., 1080., true),
+            Some(ControlHit::Sources)
+        );
+        assert_eq!(
+            hit_test(px + pw * 0.5, py + ph * 0.5, 1920., 1080., false),
+            None
+        );
+
+        let pop = fs_source_popover_rect(1920., 1080., 3);
+        let (auto, list_top, rh, rg) = source_popover_layout(pop, 40., 4., 9.);
+        assert_eq!(
+            hit_source_popover(
+                auto.0 + auto.2 * 0.5,
+                auto.1 + auto.3 * 0.5,
+                pop,
+                40.,
+                4.,
+                9.,
+                5,
+                FS_SOURCES_VISIBLE,
+                0
+            ),
+            Some(ControlHit::SourceAuto)
+        );
+        assert_eq!(
+            hit_source_popover(
+                pop.0 + 30.,
+                list_top + rh + rg + rh * 0.5,
+                pop,
+                40.,
+                4.,
+                9.,
+                5,
+                FS_SOURCES_VISIBLE,
+                1
+            ),
+            Some(ControlHit::SourceRow(2))
+        );
     }
 }

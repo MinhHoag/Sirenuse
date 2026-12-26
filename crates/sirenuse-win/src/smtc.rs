@@ -1,6 +1,10 @@
 //! SMTC media session on a dedicated WinRT MTA worker thread.
 
+use sirenuse_core::ipc::MediaSourceInfo;
 use sirenuse_core::model::{PlaybackSnapshot, PlaybackStatus, Track};
+pub use sirenuse_core::players::is_browser_app;
+use sirenuse_core::players::{PlayerFilter, friendly_app_name};
+use sirenuse_core::settings::PlayerFilterMode;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,10 +45,18 @@ fn wait_signal(complete: &Event, shutdown: &Event, timeout_ms: u32, cancel: impl
 }
 
 fn wait_async<T: windows::core::RuntimeType + 'static>(op: IAsyncOperation<T>, shutdown: &Event) -> Result<T> {
+    wait_async_timeout(op, shutdown, 2000)
+}
+
+fn wait_async_timeout<T: windows::core::RuntimeType + 'static>(
+    op: IAsyncOperation<T>,
+    shutdown: &Event,
+    timeout_ms: u32,
+) -> Result<T> {
     let complete = Event::new()?;
     let signal = complete.clone();
     op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| { signal.signal(); Ok(()) }))?;
-    wait_signal(&complete, shutdown, 2000, || {
+    wait_signal(&complete, shutdown, timeout_ms, || {
         if let Ok(info) = op.cast::<IAsyncInfo>() { let _ = info.Cancel(); }
     })?;
     op.GetResults()
@@ -89,12 +101,18 @@ pub enum SmtcEvent {
     Playback(Option<PlaybackSnapshot>),
     /// Encoded album art (JPEG, PNG, GIF, BMP or WebP) for `track`, or `None` when it has none.
     Artwork { track: Track, bytes: Option<Vec<u8>> },
+    /// Currently discoverable Windows SMTC sessions plus active pin (if still alive).
+    Sources {
+        sources: Vec<MediaSourceInfo>,
+        pinned: Option<String>,
+    },
 }
 
 enum Msg {
     Refresh,
     Command(MediaCommand),
-    Players(Vec<String>, bool),
+    Filter(PlayerFilter),
+    Pin(Option<String>),
     Shutdown,
 }
 
@@ -108,8 +126,7 @@ pub struct SmtcWorker {
 impl SmtcWorker {
     /// Starts the worker. `sink` runs on the worker thread and must not block.
     pub fn spawn(
-        preferred_players: Vec<String>,
-        ignore_browsers: bool,
+        filter: PlayerFilter,
         sink: impl FnMut(SmtcEvent) + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
@@ -119,14 +136,7 @@ impl SmtcWorker {
         let thread = std::thread::Builder::new()
             .name("sirenuse-smtc".into())
             .spawn(move || {
-                Worker::new(
-                    preferred_players,
-                    ignore_browsers,
-                    worker_tx,
-                    Box::new(sink),
-                    worker_shutdown,
-                )
-                .run(rx)
+                Worker::new(filter, worker_tx, Box::new(sink), worker_shutdown).run(rx)
             })
             .expect("spawn SMTC thread");
         Self { tx, thread: Some(thread), shutdown }
@@ -136,8 +146,12 @@ impl SmtcWorker {
         let _ = self.tx.send(Msg::Command(cmd));
     }
 
-    pub fn set_player_filter(&self, players: Vec<String>, ignore_browsers: bool) {
-        let _ = self.tx.send(Msg::Players(players, ignore_browsers));
+    pub fn set_player_filter(&self, filter: PlayerFilter) {
+        let _ = self.tx.send(Msg::Filter(filter));
+    }
+
+    pub fn set_pinned_source(&self, app_id: Option<String>) {
+        let _ = self.tx.send(Msg::Pin(app_id));
     }
 }
 
@@ -194,13 +208,14 @@ impl Drop for Subscription {
 }
 
 struct Worker {
-    players: Vec<String>,
-    ignore_browsers: bool,
+    filter: PlayerFilter,
+    pinned: Option<String>,
     tx: Sender<Msg>,
     sink: Box<dyn FnMut(SmtcEvent) + Send>,
     manager: Option<(Manager, [i64; 2])>,
     subscription: Option<Subscription>,
     last: Option<Option<PlaybackSnapshot>>,
+    last_sources: Option<(Vec<MediaSourceInfo>, Option<String>)>,
     artwork_track: Option<Track>,
     artwork_retry_at: Option<Instant>,
     shutdown: Arc<Event>,
@@ -208,20 +223,20 @@ struct Worker {
 
 impl Worker {
     fn new(
-        players: Vec<String>,
-        ignore_browsers: bool,
+        filter: PlayerFilter,
         tx: Sender<Msg>,
         sink: Box<dyn FnMut(SmtcEvent) + Send>,
         shutdown: Arc<Event>,
     ) -> Self {
         Self {
-            players,
-            ignore_browsers,
+            filter,
+            pinned: None,
             tx,
             sink,
             manager: None,
             subscription: None,
             last: None,
+            last_sources: None,
             artwork_track: None,
             artwork_retry_at: None,
             shutdown,
@@ -277,9 +292,11 @@ impl Worker {
                     let _ = send_command(&s.session, cmd, &self.shutdown);
                 }
             }
-            Msg::Players(p, ignore_browsers) => {
-                self.players = p;
-                self.ignore_browsers = ignore_browsers;
+            Msg::Filter(filter) => {
+                self.filter = filter;
+            }
+            Msg::Pin(app_id) => {
+                self.pinned = app_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
             }
             Msg::Refresh => {}
         }
@@ -303,8 +320,18 @@ impl Worker {
             ];
             self.manager = Some((m, tokens));
         }
-        let Some((manager, _)) = &self.manager else { return Ok(()) };
-        let session = select_session(manager, &self.players, self.ignore_browsers)?;
+        let Some(manager) = self.manager.as_ref().map(|(m, _)| m.clone()) else {
+            return Ok(());
+        };
+        let (session, sources) = self.inspect_sessions(&manager)?;
+        let source_state = (sources, self.pinned.clone());
+        if self.last_sources.as_ref() != Some(&source_state) {
+            (self.sink)(SmtcEvent::Sources {
+                sources: source_state.0.clone(),
+                pinned: source_state.1.clone(),
+            });
+            self.last_sources = Some(source_state);
+        }
 
         let identity = session.as_ref().map(|s| s.cast::<IUnknown>().map(|identity| identity.as_raw() as usize)).transpose()?;
         if self.subscription.as_ref().map(|s| s.identity) != identity {
@@ -328,6 +355,92 @@ impl Worker {
             self.update_artwork(session, &snap.track);
         }
         Ok(())
+    }
+
+    fn inspect_sessions(
+        &mut self,
+        manager: &Manager,
+    ) -> Result<(Option<Session>, Vec<MediaSourceInfo>)> {
+        let current_id = manager
+            .GetCurrentSession()
+            .ok()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|id| id.to_string());
+        let sessions = manager.GetSessions()?;
+        let count = sessions.Size()?;
+        let mut entries: Vec<(Session, SessionCandidate, String, String)> =
+            Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(s) = sessions.GetAt(i) else { continue };
+            let Ok(app_id) = s.SourceAppUserModelId().map(|id| id.to_string()) else {
+                continue;
+            };
+            let status = session_status(&s);
+            let allowed = self.filter.allows(&app_id);
+            let is_current = current_id
+                .as_deref()
+                .is_some_and(|cid| cid.eq_ignore_ascii_case(&app_id));
+            let (title, artist) = s
+                .TryGetMediaPropertiesAsync()
+                .ok()
+                .and_then(|op| wait_async_timeout(op, &self.shutdown, 300).ok())
+                .map_or_else(
+                    || (String::new(), String::new()),
+                    |media| {
+                        (
+                            media.Title().map(|t| t.to_string()).unwrap_or_default(),
+                            media.Artist().map(|a| a.to_string()).unwrap_or_default(),
+                        )
+                    },
+                );
+            entries.push((
+                s,
+                SessionCandidate {
+                    app_id,
+                    status,
+                    allowed,
+                    is_current,
+                },
+                title,
+                artist,
+            ));
+        }
+        let candidates: Vec<SessionCandidate> = entries.iter().map(|(_, c, _, _)| c.clone()).collect();
+        let (selected_idx, pin_active) = pick_session_index(&candidates, self.pinned.as_deref());
+        if self.pinned.is_some() && !pin_active {
+            self.pinned = None;
+        }
+        let selected = selected_idx.map(|idx| entries[idx].0.clone());
+        let mut sources: Vec<MediaSourceInfo> = entries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (_, c, title, artist))| {
+                let active = selected_idx == Some(idx);
+                MediaSourceInfo {
+                    display_name: friendly_app_name(&c.app_id),
+                    is_browser: is_browser_app(&c.app_id),
+                    pinned: active && pin_active,
+                    active,
+                    allowed: c.allowed,
+                    status: c.status,
+                    app_id: c.app_id,
+                    title,
+                    artist,
+                }
+            })
+            .collect();
+        sources.sort_by(|a, b| {
+            (a.status != PlaybackStatus::Playing)
+                .cmp(&(b.status != PlaybackStatus::Playing))
+                .then_with(|| a.is_browser.cmp(&b.is_browser))
+                .then_with(|| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                })
+                .then_with(|| a.app_id.to_ascii_lowercase().cmp(&b.app_id.to_ascii_lowercase()))
+        });
+        Ok((selected, sources))
     }
 
     fn update_artwork(&mut self, session: &Session, track: &Track) {
@@ -356,68 +469,62 @@ impl Worker {
     }
 }
 
-pub fn is_browser_app(app_id: &str) -> bool {
-    const EXACT: [&str; 20] = [
-        "chrome",
-        "chrome.exe",
-        "msedge.exe",
-        "msedge",
-        "edge.exe",
-        "firefox.exe",
-        "brave.exe",
-        "opera.exe",
-        "opera_gx.exe",
-        "operagx.exe",
-        "opera_air.exe",
-        "vivaldi.exe",
-        "arc.exe",
-        "zen.exe",
-        "waterfox.exe",
-        "librewolf.exe",
-        "floorp.exe",
-        "thorium.exe",
-        "browser.exe",
-        "duckduckgo.exe",
-    ];
-    const SUBSTRINGS: [&str; 19] = [
-        "google.chrome",
-        "chromium",
-        "microsoft.microsoftedge",
-        "mozilla.firefox",
-        "308046b0af4a39cb",
-        "bravesoftware",
-        "operasoftware",
-        "opera_gx",
-        "operagx",
-        "opera_air",
-        "operaair",
-        "vivaldi",
-        "thebrowsercompany.arc",
-        "zenbrowser",
-        "app.zen-browser",
-        "waterfox",
-        "librewolf",
-        "floorp",
-        "yandex.browser",
-    ];
-    let lower = app_id.trim().to_ascii_lowercase();
-    let basename = lower.rsplit(['\\', '/', '!']).next().unwrap_or(&lower);
-    EXACT.contains(&basename)
-        || lower
-            .split(['\\', '/', '!', ' '])
-            .any(|seg| EXACT.contains(&seg))
-        || SUBSTRINGS.iter().any(|pat| lower.contains(pat))
+pub fn session_allowed(app_id: &str, preferred_players: &[String], ignore_browsers: bool) -> bool {
+    PlayerFilter {
+        mode: PlayerFilterMode::All,
+        disabled_curated_players: Vec::new(),
+        preferred_players: preferred_players.to_vec(),
+        ignore_browsers,
+    }
+    .allows(app_id)
 }
 
-pub fn session_allowed(app_id: &str, preferred_players: &[String], ignore_browsers: bool) -> bool {
-    if ignore_browsers && is_browser_app(app_id) {
-        return false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionCandidate {
+    pub app_id: String,
+    pub status: PlaybackStatus,
+    pub allowed: bool,
+    pub is_current: bool,
+}
+
+/// Picks the active session index. An explicit pin overrides `allowed` (so browsers can be
+/// followed on demand) and reports whether the pin matched a live session.
+pub fn pick_session_index(
+    candidates: &[SessionCandidate],
+    pinned: Option<&str>,
+) -> (Option<usize>, bool) {
+    if let Some(pin) = pinned.map(str::trim).filter(|s| !s.is_empty()) {
+        let playing_pin = candidates
+            .iter()
+            .position(|c| c.app_id.eq_ignore_ascii_case(pin) && c.status == PlaybackStatus::Playing);
+        let any_pin = playing_pin.or_else(|| {
+            candidates
+                .iter()
+                .position(|c| c.app_id.eq_ignore_ascii_case(pin))
+        });
+        if let Some(idx) = any_pin {
+            return (Some(idx), true);
+        }
     }
-    if preferred_players.is_empty() {
-        return true;
+    let idx = candidates
+        .iter()
+        .position(|c| c.is_current && c.allowed && c.status == PlaybackStatus::Playing)
+        .or_else(|| {
+            candidates
+                .iter()
+                .position(|c| c.allowed && c.status == PlaybackStatus::Playing)
+        })
+        .or_else(|| candidates.iter().position(|c| c.is_current && c.allowed))
+        .or_else(|| candidates.iter().position(|c| c.allowed));
+    (idx, false)
+}
+
+fn session_status(session: &Session) -> PlaybackStatus {
+    match session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()) {
+        Ok(WinStatus::Playing) => PlaybackStatus::Playing,
+        Ok(WinStatus::Paused) => PlaybackStatus::Paused,
+        _ => PlaybackStatus::Stopped,
     }
-    let lower = app_id.to_lowercase();
-    preferred_players.iter().any(|p| lower.contains(&p.to_lowercase()))
 }
 
 /// Prefers the current session while it plays, else any playing session, else the current one.
@@ -426,9 +533,7 @@ fn select_session(manager: &Manager, players: &[String], ignore_browsers: bool) 
         s.SourceAppUserModelId()
             .is_ok_and(|id| session_allowed(&id.to_string(), players, ignore_browsers))
     };
-    let playing = |s: &Session| {
-        s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == WinStatus::Playing)
-    };
+    let playing = |s: &Session| session_status(s) == PlaybackStatus::Playing;
     let current = manager.GetCurrentSession().ok().filter(allowed);
     if let Some(c) = current.as_ref().filter(|c| playing(c)) {
         return Ok(Some(c.clone()));
@@ -629,6 +734,43 @@ mod tests {
         assert!(!session_allowed("chrome.exe", &only_spotify, false));
         assert!(session_allowed("Spotify.exe", &only_spotify, true));
         assert!(!session_allowed("Spotify!chrome.exe", &only_spotify, true));
+    }
+
+    #[test]
+    fn pick_session_prefers_allowed_music_and_honors_pins() {
+        let chrome = SessionCandidate {
+            app_id: "chrome.exe".into(),
+            status: PlaybackStatus::Playing,
+            allowed: false,
+            is_current: true,
+        };
+        let spotify = SessionCandidate {
+            app_id: "Spotify.exe".into(),
+            status: PlaybackStatus::Playing,
+            allowed: true,
+            is_current: false,
+        };
+        let apple = SessionCandidate {
+            app_id: "AppleInc.AppleMusicWin!App".into(),
+            status: PlaybackStatus::Paused,
+            allowed: true,
+            is_current: false,
+        };
+        let list = [chrome, spotify, apple];
+
+        // Auto mode skips blocked browser even when Windows marks it current.
+        assert_eq!(pick_session_index(&list, None), (Some(1), false));
+        // Pinning a blocked browser overrides the browser filter.
+        assert_eq!(pick_session_index(&list, Some("CHROME.EXE")), (Some(0), true));
+        // Pinning a paused session holds it over a playing session.
+        assert_eq!(
+            pick_session_index(&list, Some("AppleInc.AppleMusicWin!App")),
+            (Some(2), true)
+        );
+        // Missing pinned app falls back to auto and reports pin inactive.
+        assert_eq!(pick_session_index(&list, Some("gone.exe")), (Some(1), false));
+        // Empty list returns None.
+        assert_eq!(pick_session_index(&[], Some("Spotify.exe")), (None, false));
     }
 
     #[test]

@@ -125,10 +125,19 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
     ),
     (
         PAGE_GENERAL,
-        "Ignore web browsers",
-        "youtube chrome edge firefox brave opera exclude block browser",
+        "Active media sources",
+        "live switch follow pin playing session source",
     ),
-    (PAGE_GENERAL, "Media players", "preferred spotify"),
+    (
+        PAGE_GENERAL,
+        "Allow web browsers",
+        "ignore youtube chrome edge firefox brave opera exclude block browser",
+    ),
+    (
+        PAGE_GENERAL,
+        "Music apps",
+        "curated preferred spotify apple tidal vlc foobar musicbee open windows",
+    ),
     (PAGE_GENERAL, "Start with Windows", "startup boot login"),
     (PAGE_GENERAL, "Audio sensitivity", "waveform wasapi"),
     (
@@ -251,6 +260,8 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             s.behavior.hotkeys = Hotkeys::default();
         }
         _ => {
+            s.system.player_filter_mode = d.system.player_filter_mode;
+            s.system.disabled_curated_players = d.system.disabled_curated_players;
             s.system.preferred_players = d.system.preferred_players;
             s.system.ignore_browsers = d.system.ignore_browsers;
             s.system.wasapi_sensitivity = d.system.wasapi_sensitivity;
@@ -1416,7 +1427,7 @@ impl SettingsApp {
                 if reset {
                     reset_page(&mut self.settings, self.tab);
                     if self.tab == PAGE_GENERAL {
-                        self.players.clear();
+                        self.custom_player_input.clear();
                     }
                     self.note.clear();
                 }

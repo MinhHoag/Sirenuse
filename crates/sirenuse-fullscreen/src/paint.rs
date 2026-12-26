@@ -21,6 +21,8 @@ pub(crate) struct ViewState {
     pub controls_alpha: f32,
     pub equalizer: Option<[f32; 4]>,
     pub hover: Option<ControlHit>,
+    pub sources_open: bool,
+    pub sources_scroll: usize,
     pub mini: Option<Mini>,
     pub windowed: bool,
     pub translating: bool,
@@ -289,6 +291,27 @@ fn lyrics_box(layout: StageLayout, w: f32, h: f32, u: f32) -> LyricsBox {
     }
 }
 
+fn source_palette(
+    is_browser: bool,
+    alpha: f32,
+) -> (D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F, D2D1_COLOR_F) {
+    if is_browser {
+        (
+            rgba(0.38, 0.65, 0.98, alpha),
+            rgba(0.58, 0.77, 0.99, alpha),
+            rgba(0.38, 0.65, 0.98, 0.18 * alpha),
+            rgba(0.38, 0.65, 0.98, 0.42 * alpha),
+        )
+    } else {
+        (
+            rgba(0.29, 0.87, 0.50, alpha),
+            rgba(0.53, 0.94, 0.67, alpha),
+            rgba(0.29, 0.87, 0.50, 0.16 * alpha),
+            rgba(0.29, 0.87, 0.50, 0.36 * alpha),
+        )
+    }
+}
+
 impl Canvas {
     pub fn new(hwnd: HWND) -> Result<Self> {
         unsafe {
@@ -485,6 +508,290 @@ impl Canvas {
             self.brush.SetColor(&white(alpha));
             self.rt
                 .DrawTextLayout(origin, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_tinted(
+        &self,
+        text: &str,
+        origin: Vector2,
+        size: f32,
+        width: f32,
+        color: D2D1_COLOR_F,
+        weight: i32,
+        align: TextAlign,
+    ) -> Result<()> {
+        let (layout, _) = self.layout(text, size, width, size * 1.45, weight, align, 1.0, false)?;
+        unsafe {
+            self.brush.SetColor(&color);
+            self.rt
+                .DrawTextLayout(origin, &layout, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+        Ok(())
+    }
+
+    pub(super) fn draw_source_pill(
+        &self,
+        r: (f32, f32, f32, f32),
+        sources: &[MediaSourceInfo],
+        open: bool,
+        hover: bool,
+        alpha: f32,
+        u: f32,
+    ) -> Result<()> {
+        let active_src = sources.iter().find(|src| src.active).or_else(|| sources.first());
+        let (dot_col, _txt_col, fill_col, border_col) = if let Some(src) = active_src {
+            source_palette(src.is_browser, alpha)
+        } else {
+            (
+                rgba(0.75, 0.78, 0.82, 0.65 * alpha),
+                white(0.86 * alpha),
+                rgba(0.08, 0.09, 0.11, 0.66 * alpha),
+                white(0.20 * alpha),
+            )
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect(r.0, r.1, r.0 + r.2, r.1 + r.3),
+            radiusX: r.3 * 0.5,
+            radiusY: r.3 * 0.5,
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(
+                fill_col.r,
+                fill_col.g,
+                fill_col.b,
+                (fill_col.a + if open || hover { 0.10 * alpha } else { 0. }).min(0.65 * alpha),
+            ));
+            self.rt.FillRoundedRectangle(&rr, &self.brush);
+            self.brush.SetColor(&border_col);
+            self.rt.DrawRoundedRectangle(&rr, &self.brush, 1., None);
+            let dot_r = (3. * u).clamp(2.5, 3.5);
+            self.brush.SetColor(&dot_col);
+            self.rt.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(r.0 + 10., r.1 + r.3 * 0.5),
+                    radiusX: dot_r,
+                    radiusY: dot_r,
+                },
+                &self.brush,
+            );
+        }
+        let label = active_src.map_or("No source", |src| src.display_name.as_str());
+        let font_sz = (11. * u).clamp(10.5, 12.);
+        self.text_tinted(
+            label,
+            pt(r.0 + 18., r.1 + (r.3 - font_sz * 1.35) * 0.5),
+            font_sz,
+            (r.2 - 34.).max(1.),
+            white(0.95 * alpha),
+            650,
+            TextAlign::Left,
+        )?;
+        let cx = r.0 + r.2 - 10.;
+        let cy = r.1 + r.3 * 0.5;
+        let dir = if open { -1. } else { 1. };
+        unsafe {
+            self.brush.SetColor(&white(0.76 * alpha));
+            self.rt.DrawLine(
+                pt(cx - 2.8, cy + 1.4 * dir),
+                pt(cx, cy - 1.6 * dir),
+                &self.brush,
+                1.35,
+                None,
+            );
+            self.rt.DrawLine(
+                pt(cx, cy - 1.6 * dir),
+                pt(cx + 2.8, cy + 1.4 * dir),
+                &self.brush,
+                1.35,
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_source_popover(
+        &self,
+        pop: (f32, f32, f32, f32),
+        title: &str,
+        sources: &[MediaSourceInfo],
+        pinned: Option<&str>,
+        scroll: usize,
+        visible_rows: usize,
+        row_h: f32,
+        gap: f32,
+        pad: f32,
+        hover: Option<ControlHit>,
+    ) -> Result<()> {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: rect(pop.0, pop.1, pop.0 + pop.2, pop.1 + pop.3),
+            radiusX: 11.,
+            radiusY: 11.,
+        };
+        unsafe {
+            self.brush.SetColor(&rgba(0.06, 0.06, 0.08, 0.94));
+            self.rt.FillRoundedRectangle(&rr, &self.brush);
+            self.brush.SetColor(&white(0.16));
+            self.rt.DrawRoundedRectangle(&rr, &self.brush, 1., None);
+        }
+        let (auto_rect, list_top, rh, rg) = source_popover_layout(pop, row_h, gap, pad);
+        self.text_tinted(
+            title,
+            pt(pop.0 + pad, pop.1 + pad + 2.),
+            11.,
+            (auto_rect.0 - (pop.0 + pad) - 6.).max(1.),
+            white(0.60),
+            650,
+            TextAlign::Left,
+        )?;
+        let auto_active = pinned.is_none();
+        let auto_hover = hover == Some(ControlHit::SourceAuto);
+        let auto_rr = D2D1_ROUNDED_RECT {
+            rect: rect(
+                auto_rect.0,
+                auto_rect.1,
+                auto_rect.0 + auto_rect.2,
+                auto_rect.1 + auto_rect.3,
+            ),
+            radiusX: 6.,
+            radiusY: 6.,
+        };
+        unsafe {
+            self.brush.SetColor(&white(if auto_active {
+                0.20
+            } else if auto_hover {
+                0.14
+            } else {
+                0.08
+            }));
+            self.rt.FillRoundedRectangle(&auto_rr, &self.brush);
+            self.brush
+                .SetColor(&white(if auto_active { 0.34 } else { 0.16 }));
+            self.rt.DrawRoundedRectangle(&auto_rr, &self.brush, 1., None);
+        }
+        self.text_tinted(
+            "Auto",
+            pt(auto_rect.0, auto_rect.1 + 3.),
+            10.,
+            auto_rect.2,
+            white(if auto_active { 0.96 } else { 0.80 }),
+            650,
+            TextAlign::Center,
+        )?;
+        if sources.is_empty() {
+            self.text_tinted(
+                "No active media sessions",
+                pt(pop.0 + pad, list_top + 6.),
+                11.,
+                (pop.2 - pad * 2.).max(1.),
+                white(0.52),
+                500,
+                TextAlign::Left,
+            )?;
+            return Ok(());
+        }
+        let scrollable = sources.len() > visible_rows;
+        let rw = (pop.2 - pad * 2. - if scrollable { 7. } else { 0. }).max(1.);
+        for i in 0..visible_rows {
+            let idx = scroll + i;
+            let Some(src) = sources.get(idx) else {
+                break;
+            };
+            let ry = list_top + i as f32 * (rh + rg);
+            if ry + rh > pop.1 + pop.3 - pad * 0.5 {
+                break;
+            }
+            let (_dot, txt_col, fill_col, border_col) = source_palette(src.is_browser, 1.);
+            let row_rr = D2D1_ROUNDED_RECT {
+                rect: rect(pop.0 + pad, ry, pop.0 + pad + rw, ry + rh),
+                radiusX: 7.,
+                radiusY: 7.,
+            };
+            let hovered = hover == Some(ControlHit::SourceRow(idx));
+            unsafe {
+                if src.active {
+                    self.brush.SetColor(&fill_col);
+                    self.rt.FillRoundedRectangle(&row_rr, &self.brush);
+                    self.brush.SetColor(&border_col);
+                    self.rt.DrawRoundedRectangle(&row_rr, &self.brush, 1., None);
+                    let cx = pop.0 + pad + 10.;
+                    let cy = ry + rh * 0.5;
+                    self.brush.SetColor(&txt_col);
+                    self.rt.DrawLine(
+                        pt(cx - 3.2, cy + 0.2),
+                        pt(cx - 0.7, cy + 2.8),
+                        &self.brush,
+                        1.6,
+                        None,
+                    );
+                    self.rt.DrawLine(
+                        pt(cx - 0.7, cy + 2.8),
+                        pt(cx + 3.8, cy - 2.8),
+                        &self.brush,
+                        1.6,
+                        None,
+                    );
+                } else if hovered {
+                    self.brush.SetColor(&white(0.08));
+                    self.rt.FillRoundedRectangle(&row_rr, &self.brush);
+                }
+            }
+            let kind = if src.is_browser { "Browser" } else { "Music" };
+            let state = match src.status {
+                PlaybackStatus::Playing => "Playing",
+                PlaybackStatus::Paused => "Paused",
+                PlaybackStatus::Stopped => "Idle",
+            };
+            let badge_w = if src.is_browser { 80. } else { 72. };
+            let badge_x = pop.0 + pad + rw - badge_w - 5.;
+            let badge_rr = D2D1_ROUNDED_RECT {
+                rect: rect(badge_x, ry + 5., badge_x + badge_w, ry + 19.),
+                radiusX: 4.,
+                radiusY: 4.,
+            };
+            unsafe {
+                self.brush.SetColor(&fill_col);
+                self.rt.FillRoundedRectangle(&badge_rr, &self.brush);
+            }
+            self.text_tinted(
+                &format!("{kind} \u{00B7} {state}"),
+                pt(badge_x, ry + 5.5),
+                9.0,
+                badge_w,
+                txt_col,
+                650,
+                TextAlign::Center,
+            )?;
+            self.text_tinted(
+                &src.display_name,
+                pt(pop.0 + pad + 20., ry + 4.),
+                11.,
+                (badge_x - (pop.0 + pad + 24.)).max(1.),
+                white(0.95),
+                650,
+                TextAlign::Left,
+            )?;
+            let track_line = if src.title.is_empty() && src.artist.is_empty() {
+                "No track info".to_owned()
+            } else if src.artist.is_empty() {
+                src.title.clone()
+            } else if src.title.is_empty() {
+                src.artist.clone()
+            } else {
+                format!("{} - {}", src.title, src.artist)
+            };
+            self.text_tinted(
+                &track_line,
+                pt(pop.0 + pad + 20., ry + 20.),
+                9.8,
+                (rw - 25.).max(1.),
+                white(0.58),
+                500,
+                TextAlign::Left,
+            )?;
         }
         Ok(())
     }
@@ -2029,6 +2336,30 @@ impl Canvas {
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
+            }
+            let pill = fs_source_pill_rect(w, h);
+            self.draw_source_pill(
+                pill,
+                &s.status.media_sources,
+                view.sources_open,
+                view.hover == Some(ControlHit::Sources),
+                alpha,
+                u,
+            )?;
+            if view.sources_open {
+                let pop = fs_source_popover_rect(w, h, s.status.media_sources.len());
+                self.draw_source_popover(
+                    pop,
+                    "Media sources",
+                    &s.status.media_sources,
+                    s.status.pinned_source.as_deref(),
+                    view.sources_scroll,
+                    FS_SOURCES_VISIBLE,
+                    40. * u,
+                    4. * u,
+                    9. * u,
+                    view.hover,
+                )?;
             }
         }
         Ok(())
