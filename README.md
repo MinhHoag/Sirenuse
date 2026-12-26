@@ -29,15 +29,15 @@ Pure Rust, Win32, Direct2D, and DirectComposition. No Electron, Chromium, or Web
 
 | Mode / Artifact | CPU (normalized) | RAM (working set) | When closed |
 | --- | ---: | ---: | ---: |
-| Portable download (`Sirenuse-Windows-x64.zip`) | - | **8.56 MB** | - |
-| Standalone binary (`sirenuse.exe`, 9 bundled fonts) | - | **17.39 MB** | - |
+| Portable download (`Sirenuse-Windows-x64.zip`) | - | **8.73 MB** | - |
+| Standalone binary (`sirenuse.exe`, 9 bundled fonts) | - | **17.76 MB** | - |
 | Background island (idle / paused, thin lip) | **0.03%** | **64.6 MiB** | - |
 | Background island (active lyrics + waveform, 30 fps) | **0.32%** | **65.4 MiB** | - |
 | Mini player (vinyl + side-by-side lyrics) | **1.05%** | **74.4 MiB** | **0 MB** |
 | Full screen stage (Aurora scene + word-by-word lyrics) | **1.49%** | **74.0 MiB** | **0 MB** |
 | Settings window (native egui / OpenGL) | **0.16%** | **162.5 MiB** | **0 MB** |
 
-<sub>Measured on Sirenuse v0.1.1 (`--demo`, steady-state `psutil` over 4 s per active mode, 2.5 s for Settings) on Windows build 10.0.26300 x64, AMD Ryzen 9 6900HS (8 cores / 16 logical threads). CPU is normalized across all 16 logical threads.</sub>
+<sub>Artifact sizes measured on Sirenuse v0.2.0; runtime CPU and RAM measured on v0.1.1 (`--demo`, steady-state `psutil` over 4 s per active mode, 2.5 s for Settings) on Windows build 10.0.26300 x64, AMD Ryzen 9 6900HS (8 cores / 16 logical threads). CPU is normalized across all 16 logical threads.</sub>
 
 ---
 

@@ -2853,7 +2853,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sirenuse"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "image",
  "reqwest",
@@ -2873,7 +2873,7 @@ dependencies = [
 
 [[package]]
 name = "sirenuse-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "image",
  "regex",
@@ -2886,7 +2886,7 @@ dependencies = [
 
 [[package]]
 name = "sirenuse-fullscreen"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "image",
  "serde_json",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "sirenuse-island"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "image",
  "sirenuse-core",
@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "sirenuse-lyrics"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "reqwest",
  "serde",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "sirenuse-settings"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "serde_json",
@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "sirenuse-win"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "sirenuse-core",
  "windows 0.62.2",
