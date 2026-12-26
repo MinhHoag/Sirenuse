@@ -189,16 +189,28 @@ pub(crate) fn windowed_chrome_hit(x: f32, y: f32, w: f32) -> Option<ControlHit> 
 
 pub(crate) const FS_SOURCES_VISIBLE: usize = 4;
 pub(crate) const MINI_SOURCES_VISIBLE: usize = 3;
+static MINI_PILL_W: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(144.0_f32.to_bits());
 
-pub(crate) fn fs_source_pill_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+pub(crate) fn source_pill_width_for_text(text_w: f32, min_w: f32, max_w: f32) -> f32 {
+    (18. + text_w.ceil() + 20.).clamp(min_w, max_w)
+}
+
+pub(crate) fn fs_source_pill_rect_w(w: f32, h: f32, pill_w: f32) -> (f32, f32, f32, f32) {
     let m = control_metrics(w, h);
     let u = m.u;
+    let max_w = (132. * u).clamp(96., 170.);
     (
         94. * u,
         m.row_y - 13. * u,
-        (132. * u).clamp(96., 170.),
+        pill_w.clamp(62. * u.max(0.75), max_w),
         26. * u,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn fs_source_pill_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let u = control_metrics(w, h).u;
+    fs_source_pill_rect_w(w, h, (132. * u).clamp(96., 170.))
 }
 
 pub(crate) fn fs_source_popover_rect(w: f32, h: f32, rows: usize) -> (f32, f32, f32, f32) {
@@ -214,8 +226,9 @@ pub(crate) fn fs_source_popover_rect(w: f32, h: f32, rows: usize) -> (f32, f32, 
     (left, top, pw, ph)
 }
 
-pub(crate) fn mini_source_pill_rect(w: f32) -> (f32, f32, f32, f32) {
-    (42., 7., (w - 90.).clamp(84., 144.), 24.)
+pub(crate) fn mini_source_pill_rect_w(w: f32, pill_w: f32) -> (f32, f32, f32, f32) {
+    let max_w = (w - 90.).clamp(84., 144.);
+    (42., 7., pill_w.clamp(62., max_w), 24.)
 }
 
 pub(crate) fn mini_source_popover_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
@@ -275,12 +288,25 @@ pub(crate) fn hit_source_popover(
     None
 }
 
+#[cfg(test)]
 pub(crate) fn hit_test(
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     controls_visible: bool,
+) -> Option<ControlHit> {
+    let u = control_metrics(w, h).u;
+    hit_test_with_pill(x, y, w, h, controls_visible, (132. * u).clamp(96., 170.))
+}
+
+pub(crate) fn hit_test_with_pill(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    controls_visible: bool,
+    source_pill_w: f32,
 ) -> Option<ControlHit> {
     let m = control_metrics(w, h);
     let u = m.u;
@@ -303,7 +329,7 @@ pub(crate) fn hit_test(
         }
         return None;
     }
-    if in_rect(x, y, fs_source_pill_rect(w, h)) {
+    if in_rect(x, y, fs_source_pill_rect_w(w, h, source_pill_w)) {
         return Some(ControlHit::Sources);
     }
     if (y - m.seek_y).abs() <= 16. * u && x >= m.seek_left - 10. * u && x <= m.seek_right + 10. * u
@@ -773,11 +799,15 @@ impl Mini {
     const RAIL: [ControlHit; 5] = [
         ControlHit::Exit, ControlHit::Words, ControlHit::Artwork, ControlHit::Stage, ControlHit::Island,
     ];
+    #[cfg(test)]
     fn hit(x: f32, y: f32, w: f32, h: f32) -> Option<ControlHit> {
+        Self::hit_with_pill(x, y, w, h, (w - 90.).clamp(84., 144.))
+    }
+    fn hit_with_pill(x: f32, y: f32, w: f32, h: f32, source_pill_w: f32) -> Option<ControlHit> {
         if x < 40. && y < 38. {
             return Some(ControlHit::Pin);
         }
-        if in_rect(x, y, mini_source_pill_rect(w)) {
+        if in_rect(x, y, mini_source_pill_rect_w(w, source_pill_w)) {
             return Some(ControlHit::Sources);
         }
         if x >= w - 38. && (0.0..38. * Self::RAIL.len() as f32).contains(&y) {
@@ -886,7 +916,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         HTCAPTION
                     }
                     _ if y < 38 && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 && {
-                        let (px, _, pw, _) = mini_source_pill_rect(width as f32);
+                        let pill_w = f32::from_bits(MINI_PILL_W.load(std::sync::atomic::Ordering::Relaxed));
+                        let (px, _, pw, _) = mini_source_pill_rect_w(width as f32, pill_w);
                         x >= (px + pw).ceil() as i32 && x < width - 42
                     } =>
                     {
@@ -1072,6 +1103,21 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
             dirty = true;
         }
         let (w, h) = canvas.size();
+        let u_now = control_metrics(w, h).u;
+        let current_sources = sample
+            .as_ref()
+            .map(|s| s.status.media_sources.as_slice())
+            .unwrap_or(&[]);
+        let source_pill_w = if mini {
+            let max_w = (w - 90.).clamp(84., 144.);
+            let pw = canvas.measure_source_pill_width(current_sources, 11., 62., max_w);
+            MINI_PILL_W.store(pw.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            pw
+        } else {
+            let font_sz = (11. * u_now).clamp(10.5, 12.);
+            let max_w = (132. * u_now).clamp(96., 170.);
+            canvas.measure_source_pill_width(current_sources, font_sz, 62. * u_now.max(0.75), max_w)
+        };
         if mini && rounded_size != (w as i32, h as i32) {
             rounded_size = (w as i32, h as i32);
             unsafe {
@@ -1200,19 +1246,19 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                                 )
                                 .or_else(|| {
                                     let pill = if mini {
-                                        mini_source_pill_rect(w)
+                                        mini_source_pill_rect_w(w, source_pill_w)
                                     } else {
-                                        fs_source_pill_rect(w, h)
+                                        fs_source_pill_rect_w(w, h, source_pill_w)
                                     };
                                     in_rect(x, y, pill).then_some(ControlHit::Sources)
                                 })
                             } else if mini {
-                                Mini::hit(x, y, w, h)
+                                Mini::hit_with_pill(x, y, w, h, source_pill_w)
                             } else {
                                 (!fullscreen)
                                     .then(|| windowed_chrome_hit(x, y, w))
                                     .flatten()
-                                    .or_else(|| hit_test(x, y, w, h, controls_alpha > 0.15))
+                                    .or_else(|| hit_test_with_pill(x, y, w, h, controls_alpha > 0.15, source_pill_w))
                             };
                             if next_hover != hover {
                                 hover = next_hover;
@@ -1282,12 +1328,12 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                             continue;
                         }
                         match if mini {
-                            Mini::hit(x, y, w, h)
+                            Mini::hit_with_pill(x, y, w, h, source_pill_w)
                         } else {
                             (!fullscreen)
                                 .then(|| windowed_chrome_hit(x, y, w))
                                 .flatten()
-                                .or_else(|| hit_test(x, y, w, h, was_visible))
+                                .or_else(|| hit_test_with_pill(x, y, w, h, was_visible, source_pill_w))
                         } {
                             Some(ControlHit::Pin) => {
                                 player.pinned = !player.pinned;
@@ -1599,6 +1645,7 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                 hover,
                 sources_open,
                 sources_scroll,
+                source_pill_w,
                 mini: mini.then_some(player),
                 windowed: !mini && !fullscreen,
                 translating: content.as_ref().is_some_and(|c| {
@@ -1916,5 +1963,14 @@ mod tests {
             ),
             Some(ControlHit::SourceRow(2))
         );
+
+        let short_w = source_pill_width_for_text(36., 62., 144.);
+        assert_eq!(short_w, 74.);
+        assert_eq!(mini_source_pill_rect_w(350., short_w), (42., 7., 74., 24.));
+        assert_eq!(Mini::hit_with_pill(42. + 72., 18., 350., 350., short_w), Some(ControlHit::Sources));
+        assert_eq!(Mini::hit_with_pill(42. + 80., 18., 350., 350., short_w), None);
+        let fs_pill = fs_source_pill_rect_w(1920., 1080., short_w);
+        assert_eq!(fs_pill.2, short_w);
+        assert_eq!(hit_test_with_pill(fs_pill.0 + short_w + 6., fs_pill.1 + 10., 1920., 1080., true, short_w), None);
     }
 }

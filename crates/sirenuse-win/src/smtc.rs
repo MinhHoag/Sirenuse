@@ -207,6 +207,24 @@ impl Drop for Subscription {
     }
 }
 
+const NON_SELECTED_META_TTL: Duration = Duration::from_secs(5);
+
+struct CachedMeta {
+    status: PlaybackStatus,
+    title: String,
+    artist: String,
+    fetched_at: Instant,
+}
+
+fn can_reuse_cached_meta(
+    cached_status: PlaybackStatus,
+    current_status: PlaybackStatus,
+    age: Duration,
+    force_refresh: bool,
+) -> bool {
+    !force_refresh && cached_status == current_status && age < NON_SELECTED_META_TTL
+}
+
 struct Worker {
     filter: PlayerFilter,
     pinned: Option<String>,
@@ -216,6 +234,7 @@ struct Worker {
     subscription: Option<Subscription>,
     last: Option<Option<PlaybackSnapshot>>,
     last_sources: Option<(Vec<MediaSourceInfo>, Option<String>)>,
+    metadata_cache: std::collections::HashMap<usize, CachedMeta>,
     artwork_track: Option<Track>,
     artwork_retry_at: Option<Instant>,
     shutdown: Arc<Event>,
@@ -237,6 +256,7 @@ impl Worker {
             subscription: None,
             last: None,
             last_sources: None,
+            metadata_cache: std::collections::HashMap::new(),
             artwork_track: None,
             artwork_retry_at: None,
             shutdown,
@@ -368,6 +388,8 @@ impl Worker {
             .map(|id| id.to_string());
         let sessions = manager.GetSessions()?;
         let count = sessions.Size()?;
+        let now = Instant::now();
+        let mut seen_ids = std::collections::HashSet::with_capacity(count as usize);
         let mut entries: Vec<(Session, SessionCandidate, String, String)> =
             Vec::with_capacity(count as usize);
         for i in 0..count {
@@ -375,24 +397,62 @@ impl Worker {
             let Ok(app_id) = s.SourceAppUserModelId().map(|id| id.to_string()) else {
                 continue;
             };
+            let id = s.cast::<IUnknown>().ok().map(|u| u.as_raw() as usize);
+            if let Some(id) = id {
+                seen_ids.insert(id);
+            }
             let status = session_status(&s);
             let allowed = self.filter.allows(&app_id);
             let is_current = current_id
                 .as_deref()
                 .is_some_and(|cid| cid.eq_ignore_ascii_case(&app_id));
-            let (title, artist) = s
-                .TryGetMediaPropertiesAsync()
-                .ok()
-                .and_then(|op| wait_async_timeout(op, &self.shutdown, 300).ok())
-                .map_or_else(
-                    || (String::new(), String::new()),
-                    |media| {
-                        (
-                            media.Title().map(|t| t.to_string()).unwrap_or_default(),
-                            media.Artist().map(|a| a.to_string()).unwrap_or_default(),
-                        )
-                    },
-                );
+            let force_refresh = is_current
+                || self
+                    .pinned
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&app_id))
+                || self
+                    .subscription
+                    .as_ref()
+                    .is_some_and(|sub| Some(sub.identity) == id);
+            let (title, artist) = if let Some(cached) = id
+                .and_then(|key| self.metadata_cache.get(&key))
+                .filter(|c| {
+                    can_reuse_cached_meta(
+                        c.status,
+                        status,
+                        now.saturating_duration_since(c.fetched_at),
+                        force_refresh,
+                    )
+                }) {
+                (cached.title.clone(), cached.artist.clone())
+            } else {
+                let fetched = s
+                    .TryGetMediaPropertiesAsync()
+                    .ok()
+                    .and_then(|op| wait_async_timeout(op, &self.shutdown, 300).ok())
+                    .map_or_else(
+                        || (String::new(), String::new()),
+                        |media| {
+                            (
+                                media.Title().map(|t| t.to_string()).unwrap_or_default(),
+                                media.Artist().map(|a| a.to_string()).unwrap_or_default(),
+                            )
+                        },
+                    );
+                if let Some(key) = id {
+                    self.metadata_cache.insert(
+                        key,
+                        CachedMeta {
+                            status,
+                            title: fetched.0.clone(),
+                            artist: fetched.1.clone(),
+                            fetched_at: now,
+                        },
+                    );
+                }
+                fetched
+            };
             entries.push((
                 s,
                 SessionCandidate {
@@ -405,6 +465,7 @@ impl Worker {
                 artist,
             ));
         }
+        self.metadata_cache.retain(|id, _| seen_ids.contains(id));
         let candidates: Vec<SessionCandidate> = entries.iter().map(|(_, c, _, _)| c.clone()).collect();
         let (selected_idx, pin_active) = pick_session_index(&candidates, self.pinned.as_deref());
         if self.pinned.is_some() && !pin_active {
@@ -771,6 +832,34 @@ mod tests {
         assert_eq!(pick_session_index(&list, Some("gone.exe")), (Some(1), false));
         // Empty list returns None.
         assert_eq!(pick_session_index(&[], Some("Spotify.exe")), (None, false));
+    }
+
+    #[test]
+    fn metadata_cache_reuses_fresh_unchanged_inactive_entries() {
+        assert!(can_reuse_cached_meta(
+            PlaybackStatus::Paused,
+            PlaybackStatus::Paused,
+            Duration::from_secs(2),
+            false
+        ));
+        assert!(!can_reuse_cached_meta(
+            PlaybackStatus::Paused,
+            PlaybackStatus::Playing,
+            Duration::from_secs(1),
+            false
+        ));
+        assert!(!can_reuse_cached_meta(
+            PlaybackStatus::Paused,
+            PlaybackStatus::Paused,
+            NON_SELECTED_META_TTL,
+            false
+        ));
+        assert!(!can_reuse_cached_meta(
+            PlaybackStatus::Paused,
+            PlaybackStatus::Paused,
+            Duration::from_millis(10),
+            true
+        ));
     }
 
     #[test]

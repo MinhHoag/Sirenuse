@@ -391,6 +391,7 @@ pub enum PlayerFilterMode {
 pub struct SystemSettings {
     pub player_filter_mode: PlayerFilterMode,
     /// Curated player slugs disabled by the user when `player_filter_mode` is `Curated`.
+    #[serde(default = "crate::players::default_disabled_curated_players")]
     pub disabled_curated_players: Vec<String>,
     /// Custom substrings matched against SMTC `SourceAppUserModelId`.
     pub preferred_players: Vec<String>,
@@ -407,7 +408,7 @@ impl Default for SystemSettings {
     fn default() -> Self {
         Self {
             player_filter_mode: PlayerFilterMode::Curated,
-            disabled_curated_players: Vec::new(),
+            disabled_curated_players: crate::players::default_disabled_curated_players(),
             preferred_players: Vec::new(),
             ignore_browsers: true,
             wasapi_sensitivity: 1.0,
@@ -642,7 +643,10 @@ mod tests {
         assert!(s.mini.show_progress_bar);
         assert!(s.system.ignore_browsers);
         assert_eq!(s.system.player_filter_mode, PlayerFilterMode::Curated);
-        assert!(s.system.disabled_curated_players.is_empty());
+        assert_eq!(
+            s.system.disabled_curated_players,
+            vec!["windows_media_player".to_string(), "vlc".to_string()]
+        );
         let ids: Vec<_> = s.lyrics.providers.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, KNOWN_PROVIDERS);
         let mut v = s.clone();
@@ -800,12 +804,25 @@ mod tests {
         let path = store::test_path("legacy-players.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
 
-        // Untouched legacy config migrates to curated defaults with browsers off.
+        // Untouched legacy config migrates to curated defaults with browsers and hybrid players off.
         std::fs::write(&path, r#"{"system":{"preferred_players":[],"ignore_browsers":false}}"#)
             .unwrap();
         let migrated = Settings::load(&path);
         assert_eq!(migrated.system.player_filter_mode, PlayerFilterMode::Curated);
         assert!(migrated.system.ignore_browsers);
+        assert_eq!(
+            migrated.system.disabled_curated_players,
+            vec!["windows_media_player".to_string(), "vlc".to_string()]
+        );
+
+        // Explicit empty disabled_curated_players keeps a user's opt-in intact.
+        std::fs::write(
+            &path,
+            r#"{"system":{"player_filter_mode":"curated","disabled_curated_players":[]}}"#,
+        )
+        .unwrap();
+        let opt_in_all = Settings::load(&path);
+        assert!(opt_in_all.system.disabled_curated_players.is_empty());
 
         // Legacy config with custom preferred_players stays in legacy All mode verbatim.
         std::fs::write(

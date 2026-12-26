@@ -23,6 +23,7 @@ pub(crate) struct ViewState {
     pub hover: Option<ControlHit>,
     pub sources_open: bool,
     pub sources_scroll: usize,
+    pub source_pill_w: f32,
     pub mini: Option<Mini>,
     pub windowed: bool,
     pub translating: bool,
@@ -532,6 +533,29 @@ impl Canvas {
         Ok(())
     }
 
+    pub(crate) fn measure_source_pill_width(
+        &self,
+        sources: &[MediaSourceInfo],
+        font_sz: f32,
+        min_w: f32,
+        max_w: f32,
+    ) -> f32 {
+        let active_src = sources.iter().find(|src| src.active).or_else(|| sources.first());
+        let label = active_src.map_or("No source", |src| src.display_name.as_str());
+        let Ok((layout, _)) = self.layout(label, font_sz, 1000., font_sz * 1.45, 650, TextAlign::Left, 1.0, false) else {
+            return source_pill_width_for_text(label.chars().count() as f32 * font_sz * 0.56, min_w, max_w);
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return source_pill_width_for_text(label.chars().count() as f32 * font_sz * 0.56, min_w, max_w);
+        }
+        source_pill_width_for_text(
+            metrics.width.max(metrics.widthIncludingTrailingWhitespace),
+            min_w,
+            max_w,
+        )
+    }
+
     pub(super) fn draw_source_pill(
         &self,
         r: (f32, f32, f32, f32),
@@ -584,7 +608,7 @@ impl Canvas {
             label,
             pt(r.0 + 18., r.1 + (r.3 - font_sz * 1.35) * 0.5),
             font_sz,
-            (r.2 - 34.).max(1.),
+            (r.2 - 36.).max(1.),
             white(0.95 * alpha),
             650,
             TextAlign::Left,
@@ -2101,23 +2125,6 @@ impl Canvas {
         }
 
         self.amb_vgrad(0., w, h * 0.76, h, [0.; 3], 0., 0.52 * alpha);
-        // Lyrics source badge on left.
-        if let Some(source) = s
-            .status
-            .lyrics_source
-            .as_deref()
-            .or(s.status.lyrics_provider.as_deref())
-        {
-            self.text_aligned(
-                source,
-                pt(94. * u, m.row_y - 10. * u),
-                15. * u,
-                w * 0.20,
-                0.78 * alpha,
-                600,
-                TextAlign::Left,
-            )?;
-        }
 
         // Seek bar + elapsed & remaining timestamps.
         let at = m.seek_left + (m.seek_right - m.seek_left) * frac;
@@ -2337,7 +2344,7 @@ impl Canvas {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
-            let pill = fs_source_pill_rect(w, h);
+            let pill = fs_source_pill_rect_w(w, h, view.source_pill_w);
             self.draw_source_pill(
                 pill,
                 &s.status.media_sources,
@@ -2346,6 +2353,26 @@ impl Canvas {
                 alpha,
                 u,
             )?;
+            if let Some(source) = s
+                .status
+                .lyrics_source
+                .as_deref()
+                .or(s.status.lyrics_provider.as_deref())
+            {
+                let badge_x = pill.0 + pill.2 + 12. * u;
+                let badge_w = m.seek_left - badge_x - 8. * u;
+                if badge_w >= 36. * u {
+                    self.text_aligned(
+                        source,
+                        pt(badge_x, m.row_y - 10. * u),
+                        15. * u,
+                        badge_w,
+                        0.78 * alpha,
+                        600,
+                        TextAlign::Left,
+                    )?;
+                }
+            }
             if view.sources_open {
                 let pop = fs_source_popover_rect(w, h, s.status.media_sources.len());
                 self.draw_source_popover(

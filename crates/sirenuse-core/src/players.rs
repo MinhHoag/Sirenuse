@@ -10,6 +10,15 @@ pub struct CuratedPlayer {
     pub patterns: &'static [&'static str],
 }
 
+pub const DEFAULT_DISABLED_CURATED_PLAYERS: &[&str] = &["windows_media_player", "vlc"];
+
+pub fn default_disabled_curated_players() -> Vec<String> {
+    DEFAULT_DISABLED_CURATED_PLAYERS
+        .iter()
+        .map(|id| (*id).to_owned())
+        .collect()
+}
+
 pub const CURATED_PLAYERS: &[CuratedPlayer] = &[
     CuratedPlayer {
         id: "spotify",
@@ -373,18 +382,32 @@ mod tests {
 
     #[test]
     fn filter_defaults_allow_curated_music_and_block_browsers() {
-        let filter = PlayerFilter::default();
+        let filter = PlayerFilter::from_system(&SystemSettings::default());
         assert!(filter.allows("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
         assert!(filter.allows("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"));
+        assert!(filter.allows("foobar2000.exe"));
         assert!(filter.allows("MusicBee.exe"));
+        assert!(filter.allows("sh.cider.Cider"));
+        assert!(filter.allows("th-ch.youtube-music"));
         assert!(!filter.allows("chrome.exe"));
         assert!(!filter.allows("Microsoft.MicrosoftEdge_8wekyb3d8bbwe!MicrosoftEdge"));
         assert!(!filter.allows("RandomGame.exe"));
+        // Hybrid video/audio players stay unchecked by default so videos do not hijack the island.
+        assert!(!filter.allows("vlc.exe"));
+        assert!(!filter.allows("VideoLAN.VLC_0123456789abc!App"));
+        assert!(!filter.allows("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
+        assert!(!filter.allows("wmplayer.exe"));
     }
 
     #[test]
     fn filter_honors_browser_toggle_custom_entries_and_disabled_curated() {
-        let mut filter = PlayerFilter::default();
+        let mut filter = PlayerFilter::from_system(&SystemSettings::default());
+        assert!(!filter.allows("vlc.exe"));
+        assert!(!filter.allows("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
+        filter.disabled_curated_players.clear();
+        assert!(filter.allows("vlc.exe"));
+        assert!(filter.allows("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"));
+
         filter.disabled_curated_players = vec!["spotify".into()];
         assert!(!filter.allows("Spotify.exe"));
         assert!(filter.allows("MusicBee.exe"));

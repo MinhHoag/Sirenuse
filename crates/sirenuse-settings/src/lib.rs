@@ -314,8 +314,10 @@ fn select_file(image: bool) -> Result<Option<PathBuf>, String> {
         let error = unsafe { CommDlgExtendedError().0 };
         if error == 0 {
             Ok(None)
+        } else if image {
+            Err("Could not open the image picker. Windows closed the dialog before a file was chosen. Try again.".into())
         } else {
-            Err(format!("File dialog failed: {error}"))
+            Err("Could not open the lyrics file picker. Windows closed the dialog before a file was chosen. Try again.".into())
         }
     }
 }
@@ -1023,32 +1025,36 @@ impl SettingsApp {
         ui.weak("The waveform follows the sound coming out of your speakers.");
         ui.separator();
         let dark = ui.visuals().dark_mode;
-        let kind_colors = |is_browser: bool| -> (Color32, Color32, Color32) {
+        let kind_colors = |is_browser: bool| -> (Color32, Color32, Color32, Color32) {
             if is_browser {
                 if dark {
                     (
                         Color32::from_rgb(96, 165, 250),
                         Color32::from_rgb(147, 197, 253),
-                        Color32::from_rgba_unmultiplied(96, 165, 250, 38),
+                        Color32::from_rgb(33, 44, 58),
+                        Color32::from_rgb(59, 102, 156),
                     )
                 } else {
                     (
                         Color32::from_rgb(37, 99, 235),
                         Color32::from_rgb(29, 78, 216),
-                        Color32::from_rgba_unmultiplied(37, 99, 235, 28),
+                        Color32::from_rgb(237, 244, 255),
+                        Color32::from_rgb(78, 132, 219),
                     )
                 }
             } else if dark {
                 (
                     Color32::from_rgb(74, 222, 128),
                     Color32::from_rgb(134, 239, 172),
-                    Color32::from_rgba_unmultiplied(74, 222, 128, 34),
+                    Color32::from_rgb(34, 49, 40),
+                    Color32::from_rgb(56, 118, 79),
                 )
             } else {
                 (
                     Color32::from_rgb(22, 163, 74),
                     Color32::from_rgb(21, 128, 61),
-                    Color32::from_rgba_unmultiplied(22, 163, 74, 26),
+                    Color32::from_rgb(236, 250, 241),
+                    Color32::from_rgb(74, 173, 111),
                 )
             }
         };
@@ -1098,7 +1104,7 @@ impl SettingsApp {
             ui.weak("No apps are sending Windows media controls right now.");
         } else {
             for src in &sources {
-                let (dot_col, txt_col, fill_col) = kind_colors(src.is_browser);
+                let (dot_col, txt_col, fill_col, border_col) = kind_colors(src.is_browser);
                 let kind_label = if src.is_browser { "Browser" } else { "Music" };
                 let state_label = match src.status {
                     sirenuse_core::model::PlaybackStatus::Playing => "Playing",
@@ -1114,7 +1120,7 @@ impl SettingsApp {
                     .stroke(Stroke::new(
                         1.0_f32,
                         if src.active {
-                            dot_col
+                            border_col
                         } else {
                             Palette::new(dark).border
                         },
@@ -1166,17 +1172,35 @@ impl SettingsApp {
                                     } else {
                                         "Follow"
                                     };
-                                    if ui
-                                        .add_enabled(self.online, egui::Button::new(btn_label))
-                                        .clicked()
-                                    {
+                                    let follow_resp = ui.add_enabled(
+                                        self.online,
+                                        egui::Button::new(btn_label),
+                                    );
+                                    follow_resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            self.online,
+                                            format!("{btn_label} {}", src.display_name),
+                                        )
+                                    });
+                                    if follow_resp.clicked() {
                                         select_source = Some(Some(src.app_id.clone()));
                                     }
-                                    if !src.allowed && ui.button("Allow").clicked() {
-                                        allow_app_in_settings(
-                                            &mut self.settings.system,
-                                            &src.app_id,
-                                        );
+                                    if !src.allowed {
+                                        let allow_resp = ui.button("Allow");
+                                        allow_resp.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                true,
+                                                format!("Allow {}", src.display_name),
+                                            )
+                                        });
+                                        if allow_resp.clicked() {
+                                            allow_app_in_settings(
+                                                &mut self.settings.system,
+                                                &src.app_id,
+                                            );
+                                        }
                                     }
                                 },
                             );
@@ -1203,7 +1227,7 @@ impl SettingsApp {
                     ui.weak("No open desktop windows found.");
                 } else {
                     for app in &self.open_apps {
-                        let (dot_col, _, _) = kind_colors(app.is_browser);
+                        let (dot_col, _, _, _) = kind_colors(app.is_browser);
                         let already_allowed =
                             sirenuse_core::players::PlayerFilter::from_system(&self.settings.system)
                                 .allows(&app.app_id);
@@ -1229,11 +1253,21 @@ impl SettingsApp {
                                 |ui| {
                                     if already_allowed {
                                         ui.add_enabled(false, egui::Button::new("Added"));
-                                    } else if ui.button("Add").clicked() {
-                                        allow_app_in_settings(
-                                            &mut self.settings.system,
-                                            &app.app_id,
-                                        );
+                                    } else {
+                                        let add_resp = ui.button("Add");
+                                        add_resp.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                true,
+                                                format!("Add {}", app.display_name),
+                                            )
+                                        });
+                                        if add_resp.clicked() {
+                                            allow_app_in_settings(
+                                                &mut self.settings.system,
+                                                &app.app_id,
+                                            );
+                                        }
                                     }
                                 },
                             );
@@ -1325,7 +1359,15 @@ impl SettingsApp {
             let mut remove_idx = None;
             ui.horizontal_wrapped(|ui| {
                 for (idx, p) in self.settings.system.preferred_players.iter().enumerate() {
-                    if ui.button(format!("{p}  x")).clicked() {
+                    let chip_resp = ui.button(format!("{p}  x"));
+                    chip_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            true,
+                            format!("Remove {p}"),
+                        )
+                    });
+                    if chip_resp.clicked() {
                         remove_idx = Some(idx);
                     }
                 }

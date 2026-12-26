@@ -18,17 +18,27 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-/// Writes JSON to a sibling temp file, then renames it over `path` so readers
-/// never observe a half-written file.
+/// Writes JSON to a PID-unique sibling temp file, then renames it over `path`
+/// so readers never observe a half-written file and concurrent writers never collide.
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
+    tmp.push(format!(
+        ".{}.{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
     let tmp = PathBuf::from(tmp);
     fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    fs::rename(&tmp, path)
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -52,7 +62,11 @@ mod tests {
         write_json_atomic(&path, &vec![1, 2, 3]).unwrap();
         write_json_atomic(&path, &vec![4]).unwrap();
         assert_eq!(read_json::<Vec<i32>>(&path), Some(vec![4]));
-        assert!(!path.with_extension("json.tmp").exists());
+        let leftover_tmps = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!leftover_tmps, "expected no leftover .tmp files");
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }
 

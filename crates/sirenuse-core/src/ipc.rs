@@ -5,6 +5,7 @@ use crate::model::{PlaybackStatus, Track};
 use crate::settings::Settings;
 use crate::smart_policy::IslandState;
 use crate::store;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -202,20 +203,30 @@ impl IpcEndpoint {
         store::data_dir().join("ipc.json")
     }
 
-    /// New endpoint for `port` with an unpredictable per-run token.
+    /// New endpoint for `port` with a CSPRNG per-run token.
     pub fn with_random_token(port: u16) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let token = (0..2)
-            .map(|i| {
-                format!(
-                    "{:016x}",
-                    RandomState::new().hash_one((nanos, std::process::id(), i))
-                )
-            })
-            .collect();
+        let mut bytes = [0u8; 16];
+        let token = if SystemRandom::new().fill(&mut bytes).is_ok() {
+            let mut out = String::with_capacity(32);
+            for b in bytes {
+                use std::fmt::Write;
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        } else {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            (0..2)
+                .map(|i| {
+                    format!(
+                        "{:016x}",
+                        RandomState::new().hash_one((nanos, std::process::id(), i))
+                    )
+                })
+                .collect()
+        };
         Self { port, token }
     }
 

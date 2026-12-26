@@ -11,3 +11,4 @@ image.workspace = true
 regex.workspace = true
 unicode-normalization.workspace = true
 roxmltree.workspace = true
+ring.workspace = true

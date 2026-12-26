@@ -256,7 +256,9 @@ impl UpdateWorker {
                                 latest_version: Some(info.version),
                                 release_url: Some(info.release_url),
                                 release_notes: info.release_notes,
-                                can_install: asset.is_some(),
+                                can_install: asset
+                                    .as_ref()
+                                    .is_some_and(|a| has_valid_sha256(a.sha256.as_deref())),
                                 message: None,
                             };
                         } else {
@@ -298,7 +300,9 @@ impl UpdateWorker {
     fn cached_asset(&self) -> Option<ReleaseAsset> {
         let url = self.cache.asset_url.as_ref()?.clone();
         let name = self.cache.asset_name.as_ref()?.clone();
-        if !is_allowed_download_url(&url) {
+        if !is_allowed_download_url(&url)
+            || !has_valid_sha256(self.cache.asset_sha256.as_deref())
+        {
             return None;
         }
         Some(ReleaseAsset {
@@ -358,8 +362,14 @@ async fn install_update(
     if !is_allowed_download_url(&asset.url) {
         return Err(SwapError::Other("Untrusted update download URL.".into()));
     }
-    let expected_sha256 =
-        parse_sha256_digest(asset.sha256.as_deref()).map_err(SwapError::Other)?;
+    let expected_sha256 = parse_sha256_digest(asset.sha256.as_deref())
+        .map_err(SwapError::Other)?
+        .ok_or_else(|| {
+            SwapError::Other(
+                "Release checksum metadata is missing. Download from GitHub Releases instead."
+                    .into(),
+            )
+        })?;
 
     let temp_dir = std::env::temp_dir().join(format!(
         "sirenuse-update-{}-{}",
@@ -407,7 +417,7 @@ async fn install_update(
     drop(file);
 
     let actual_hex = to_hex(hasher.finish().as_ref());
-    verify_sha256(&actual_hex, expected_sha256.as_deref()).map_err(SwapError::Other)?;
+    verify_sha256(&actual_hex, &expected_sha256).map_err(SwapError::Other)?;
 
     let staged_exe = if asset.name.to_ascii_lowercase().ends_with(".zip") {
         let extract_dir = temp_dir.join("extract");
@@ -486,10 +496,12 @@ fn parse_sha256_digest(raw: Option<&str>) -> Result<Option<String>, String> {
     Ok(Some(hex.to_ascii_lowercase()))
 }
 
-fn verify_sha256(actual_hex: &str, expected_hex: Option<&str>) -> Result<(), String> {
-    if let Some(expected) = expected_hex
-        && !actual_hex.eq_ignore_ascii_case(expected)
-    {
+fn has_valid_sha256(raw: Option<&str>) -> bool {
+    parse_sha256_digest(raw).ok().flatten().is_some()
+}
+
+fn verify_sha256(actual_hex: &str, expected_hex: &str) -> Result<(), String> {
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
         return Err("Update checksum mismatch.".into());
     }
     Ok(())
@@ -584,7 +596,8 @@ fn status_from_cache(current_version: &str, cache: &UpdateCache) -> UpdateStatus
                 .asset_url
                 .as_deref()
                 .is_some_and(is_allowed_download_url)
-                && cache.asset_name.is_some(),
+                && cache.asset_name.is_some()
+                && has_valid_sha256(cache.asset_sha256.as_deref()),
             message: None,
         };
     }
@@ -854,7 +867,15 @@ mod tests {
         assert_eq!(status_from_cache("0.3.0", &cache).phase, UpdatePhase::Idle);
         let avail = status_from_cache("0.1.1", &cache);
         assert_eq!(avail.phase, UpdatePhase::Available);
-        assert!(avail.can_install);
+        assert!(!avail.can_install);
+
+        let mut verified_cache = cache;
+        verified_cache.asset_sha256 = Some(
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        );
+        let verified = status_from_cache("0.1.1", &verified_cache);
+        assert_eq!(verified.phase, UpdatePhase::Available);
+        assert!(verified.can_install);
     }
 
     #[test]
@@ -867,9 +888,10 @@ mod tests {
         assert_eq!(parse_sha256_digest(None).unwrap(), None);
         assert_eq!(parse_sha256_digest(Some("")).unwrap(), None);
         assert!(parse_sha256_digest(Some("md5:abc")).is_err());
-        assert!(verify_sha256(hex, Some(&hex.to_ascii_uppercase())).is_ok());
-        assert!(verify_sha256(hex, None).is_ok());
-        assert!(verify_sha256(hex, Some(&"f".repeat(64))).is_err());
+        assert!(!has_valid_sha256(None));
+        assert!(has_valid_sha256(Some(&format!("sha256:{hex}"))));
+        assert!(verify_sha256(hex, &hex.to_ascii_uppercase()).is_ok());
+        assert!(verify_sha256(hex, &"f".repeat(64)).is_err());
     }
 
     #[test]

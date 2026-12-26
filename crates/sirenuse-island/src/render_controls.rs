@@ -381,6 +381,36 @@ impl Renderer {
         Ok(())
     }
 
+    pub(super) fn measure_source_pill_width(&self, sources: &[MediaSourceInfo]) -> f32 {
+        let active_src = sources.iter().find(|src| src.active).or_else(|| sources.first());
+        let label = active_src.map_or("No source", |src| src.display_name.as_str());
+        let utf: Vec<u16> = label.encode_utf16().collect();
+        let measured = unsafe {
+            let Ok(format) = self.write.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                11.,
+                w!("en-us"),
+            ) else {
+                return estimate_source_pill_width(sources);
+            };
+            let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let Ok(layout) = self.write.CreateTextLayout(&utf, &format, 1000., 24.) else {
+                return estimate_source_pill_width(sources);
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_err() {
+                return estimate_source_pill_width(sources);
+            }
+            metrics.width.max(metrics.widthIncludingTrailingWhitespace)
+        };
+        source_pill_width_from_text(measured, sources.len() > 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn source_trigger(
         &self,
         rt: &ID2D1RenderTarget,
@@ -389,12 +419,14 @@ impl Renderer {
         hover: (Option<usize>, Option<usize>),
         sources: &[MediaSourceInfo],
         _pinned: Option<&str>,
+        source_pill_w: f32,
     ) -> Result<()> {
         let active_src = sources.iter().find(|src| src.active).or_else(|| sources.first());
         let is_open = self.side_panel == SidePanel::Sources;
         let hovered = hover.0 == Some(SOURCES_TRIGGER);
         let pressed = hover.1 == Some(SOURCES_TRIGGER);
-        let (bx, by, bw, bh) = button_rect(SOURCES_TRIGGER, s.appearance.show_cover_art);
+        let (bx, by, bw, bh) =
+            button_rect_with_pill(SOURCES_TRIGGER, s.appearance.show_cover_art, source_pill_w);
         let b = &self.lyric_brushes[0];
         let stroke = unsafe {
             self.factory.CreateStrokeStyle(

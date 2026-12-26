@@ -416,6 +416,7 @@ struct Input {
     menu: bool,
     side_panel: SidePanel,
     show_cover_art: bool,
+    source_pill_w: f32,
     audio_hover: Option<AudioHit>,
     audio_pressed: Option<AudioHit>,
     sources_hover: Option<SourcesHit>,
@@ -464,13 +465,36 @@ const BUTTONS: [(f32, f32, f32, f32, &str); 13] = [
     (274., 152., 174., 32., "Refresh lyrics"),
     (274., 184., 174., 32., "Settings"),
 ];
-fn button_rect(index: usize, show_cover_art: bool) -> (f32, f32, f32, f32) {
-    if index == SOURCES_TRIGGER && !show_cover_art {
-        (242., 14., 40., 40.)
+const SOURCE_PILL_MAX_W: f32 = 126.;
+const SOURCE_PILL_MIN_W: f32 = 62.;
+
+fn source_pill_width_from_text(text_w: f32, has_count: bool) -> f32 {
+    (19. + text_w.ceil() + if has_count { 40. } else { 20. })
+        .clamp(SOURCE_PILL_MIN_W, SOURCE_PILL_MAX_W)
+}
+
+fn estimate_source_pill_width(sources: &[MediaSourceInfo]) -> f32 {
+    let active_src = sources.iter().find(|src| src.active).or_else(|| sources.first());
+    let label = active_src.map_or("No source", |src| src.display_name.as_str());
+    source_pill_width_from_text(label.chars().count() as f32 * 6.2, sources.len() > 1)
+}
+
+fn button_rect_with_pill(index: usize, show_cover_art: bool, source_pill_w: f32) -> (f32, f32, f32, f32) {
+    if index == SOURCES_TRIGGER {
+        if show_cover_art {
+            (150., 22., source_pill_w.clamp(SOURCE_PILL_MIN_W, SOURCE_PILL_MAX_W), 24.)
+        } else {
+            (242., 14., 40., 40.)
+        }
     } else {
         let (x, y, w, h, _) = BUTTONS[index];
         (x, y, w, h)
     }
+}
+
+#[cfg(test)]
+fn button_rect(index: usize, show_cover_art: bool) -> (f32, f32, f32, f32) {
+    button_rect_with_pill(index, show_cover_art, SOURCE_PILL_MAX_W)
 }
 const SCRUB_LEFT: f32 = 18.;
 const SCRUB_WIDTH: f32 = 432.;
@@ -487,9 +511,20 @@ fn scrub_fraction(x: f32, c: Capsule, idle: bool) -> f32 {
 fn button(c: Capsule, x: f32, y: f32, menu: bool) -> Option<usize> {
     button_with_cover(c, x, y, menu, true)
 }
+#[cfg(test)]
 fn button_with_cover(c: Capsule, x: f32, y: f32, menu: bool, show_cover_art: bool) -> Option<usize> {
+    button_with_cover_and_pill(c, x, y, menu, show_cover_art, SOURCE_PILL_MAX_W)
+}
+fn button_with_cover_and_pill(
+    c: Capsule,
+    x: f32,
+    y: f32,
+    menu: bool,
+    show_cover_art: bool,
+    source_pill_w: f32,
+) -> Option<usize> {
     (0..BUTTONS.len()).rev().find(|&i| {
-        let (bx, by, w, h) = button_rect(i, show_cover_art);
+        let (bx, by, w, h) = button_rect_with_pill(i, show_cover_art, source_pill_w);
         (if menu {
             i >= MENU_START || i == MORE
         } else {
@@ -635,7 +670,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         st.scrub_fraction = scrub_fraction(x, st.capsule, false);
                         SetCapture(hwnd);
                     } else {
-                        st.pressed = button_with_cover(st.capsule, x, y, st.menu, st.show_cover_art);
+                        st.pressed = button_with_cover_and_pill(st.capsule, x, y, st.menu, st.show_cover_art, st.source_pill_w);
                         SetCapture(hwnd);
                     }
                 } else if st.side_panel == SidePanel::Sources && !st.menu && !st.idle {
@@ -656,7 +691,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         st.scrub_fraction = scrub_fraction(x, st.capsule, false);
                         SetCapture(hwnd);
                     } else {
-                        st.pressed = button_with_cover(st.capsule, x, y, st.menu, st.show_cover_art);
+                        st.pressed = button_with_cover_and_pill(st.capsule, x, y, st.menu, st.show_cover_art, st.source_pill_w);
                         SetCapture(hwnd);
                     }
                 } else if !st.menu
@@ -679,7 +714,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     st.pressed = if st.idle {
                         None
                     } else {
-                        button_with_cover(st.capsule, x, y, st.menu, st.show_cover_art)
+                        button_with_cover_and_pill(st.capsule, x, y, st.menu, st.show_cover_art, st.source_pill_w)
                     };
                     SetCapture(hwnd);
                 }
@@ -695,7 +730,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     st.audio_hover = Some(AudioHit::Slider);
                 } else {
-                    st.hover = button_with_cover(st.capsule, x, y, st.menu, st.show_cover_art).or_else(|| {
+                    st.hover = button_with_cover_and_pill(st.capsule, x, y, st.menu, st.show_cover_art, st.source_pill_w).or_else(|| {
                         (!st.menu
                             && (SCRUB_Y - 5. ..SCRUB_Y + 7.).contains(&y)
                             && x >= st.capsule.x + SCRUB_LEFT
@@ -792,7 +827,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     st.actions
                         .push_back(Action::Seek(scrub_fraction(x, st.capsule, st.idle_drag)));
                     st.scrubbing = false;
-                } else if st.pressed == button_with_cover(st.capsule, x, y, st.menu, st.show_cover_art) {
+                } else if st.pressed == button_with_cover_and_pill(st.capsule, x, y, st.menu, st.show_cover_art, st.source_pill_w) {
                     let selected = st.pressed;
                     st.menu = selected == Some(MORE) && !st.menu;
                     if matches!(selected, Some(SPEAKER) | Some(MENU_START)) {
@@ -981,6 +1016,7 @@ impl Island {
             input.scale = 1.;
             input.click_through = true;
             input.show_cover_art = true;
+            input.source_pill_w = estimate_source_pill_width(&[]);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *input as *mut Input) as isize);
             Ok(Self {
                 hwnd,
@@ -1125,6 +1161,7 @@ impl Island {
         let max_scroll = sources.len().saturating_sub(SOURCES_VISIBLE_ROWS);
         self.input.sources_scroll = self.input.sources_scroll.min(max_scroll);
         self.input.sources_count = sources.len();
+        self.input.source_pill_w = estimate_source_pill_width(&sources);
         if self.media_sources != sources || self.pinned_source != pinned {
             self.media_sources = sources;
             self.pinned_source = pinned;
@@ -1367,6 +1404,8 @@ impl Island {
         gpu.sources_scroll = self.input.sources_scroll;
         gpu.dwell = self.dwell;
         gpu.indicators = self.indicators;
+        let source_pill_w = gpu.measure_source_pill_width(&self.media_sources);
+        self.input.source_pill_w = source_pill_w;
         let result = gpu.resize(self.width, height, self.scale).and_then(|_| {
             gpu.draw(
                 s,
@@ -1386,6 +1425,7 @@ impl Island {
                 sources_hover,
                 &self.media_sources,
                 self.pinned_source.as_deref(),
+                source_pill_w,
                 self.lyrics.as_ref(),
                 &self.lyrics_status,
             )
@@ -1811,6 +1851,7 @@ impl Renderer {
         sources_hover: (Option<SourcesHit>, Option<SourcesHit>),
         media_sources: &[MediaSourceInfo],
         pinned_source: Option<&str>,
+        source_pill_w: f32,
         lyrics: Option<&Lyrics>,
         lyrics_status: &str,
     ) -> Result<()> {
@@ -2170,7 +2211,7 @@ impl Renderer {
                         self.waveform(&rt, c.x + 234., 223., playing);
                     }
                     self.controls(&rt, c, hover, playing, audio_state)?;
-                    self.source_trigger(&rt, c, s, hover, media_sources, pinned_source)?;
+                    self.source_trigger(&rt, c, s, hover, media_sources, pinned_source, source_pill_w)?;
                     let bar = Capsule {
                         x: if self.idle { c.x } else { c.x + SCRUB_LEFT },
                         y: if self.idle { c.h - 5. } else { SCRUB_Y },
@@ -3450,5 +3491,40 @@ mod tests {
             SendMessageW(island.hwnd, WM_LBUTTONUP, None, Some(sp_pt));
         }
         assert!(island.audio_open() && !island.sources_open());
+    }
+
+    #[test]
+    fn source_pill_wraps_text_and_respects_hit_rect() {
+        let one = |name: &str| {
+            vec![MediaSourceInfo {
+                app_id: format!("{name}.exe"),
+                display_name: name.into(),
+                ..MediaSourceInfo::default()
+            }]
+        };
+        let spotify_w = estimate_source_pill_width(&one("Spotify"));
+        assert!(spotify_w < 90., "expected wrapped width < 90, got {spotify_w}");
+        let mut two = one("Spotify");
+        two.push(MediaSourceInfo {
+            app_id: "chrome.exe".into(),
+            display_name: "Chrome".into(),
+            is_browser: true,
+            ..MediaSourceInfo::default()
+        });
+        assert!(estimate_source_pill_width(&two) > spotify_w);
+        assert_eq!(source_pill_width_from_text(500., false), SOURCE_PILL_MAX_W);
+        assert_eq!(source_pill_width_from_text(2., false), SOURCE_PILL_MIN_W);
+
+        let base = target(IslandState::ExpandedDrawer, &Settings::default());
+        let rect = button_rect_with_pill(SOURCES_TRIGGER, true, spotify_w);
+        assert_eq!(rect, (150., 22., spotify_w, 24.));
+        assert_eq!(
+            button_with_cover_and_pill(base, base.x + 150. + spotify_w - 2., 34., false, true, spotify_w),
+            Some(SOURCES_TRIGGER)
+        );
+        assert_eq!(
+            button_with_cover_and_pill(base, base.x + 150. + spotify_w + 4., 34., false, true, spotify_w),
+            None
+        );
     }
 }

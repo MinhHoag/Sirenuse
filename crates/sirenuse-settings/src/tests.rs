@@ -350,6 +350,14 @@ fn page_reset_only_touches_its_own_page() {
     assert!(!s.music_when_missing);
     pages::reset_page(&mut s, PAGE_MINI);
     assert_eq!(s.mini, MiniPlayerSettings::default());
+    s.system.disabled_curated_players.clear();
+    s.system.ignore_browsers = false;
+    pages::reset_page(&mut s, PAGE_GENERAL);
+    assert_eq!(
+        s.system.disabled_curated_players,
+        vec!["windows_media_player".to_string(), "vlc".to_string()]
+    );
+    assert!(s.system.ignore_browsers);
 }
 
 #[test]
@@ -465,7 +473,10 @@ fn ignore_browsers_search_and_reset() {
     pages::reset_page(&mut s, PAGE_GENERAL);
     assert!(s.system.ignore_browsers);
     assert_eq!(s.system.player_filter_mode, PlayerFilterMode::Curated);
-    assert!(s.system.disabled_curated_players.is_empty());
+    assert_eq!(
+        s.system.disabled_curated_players,
+        vec!["windows_media_player".to_string(), "vlc".to_string()]
+    );
     assert!(s.system.preferred_players.is_empty());
 }
 

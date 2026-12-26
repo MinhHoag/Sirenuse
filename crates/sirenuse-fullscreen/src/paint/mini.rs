@@ -272,11 +272,11 @@ impl Canvas {
             if let Some(row) = Mini::RAIL.iter().position(|&k| k == key) {
                 self.hint(hint, w - 56. - hint.len() as f32 * 3.75, 6. + row as f32 * 38.)?;
             } else if key == ControlHit::Pin {
-                self.hint(hint, 90., 6.)?;
+                self.hint(hint, 44., 38.)?;
             }
         }
         if let Some(sample) = s {
-            let pill = mini_source_pill_rect(w);
+            let pill = mini_source_pill_rect_w(w, view.source_pill_w);
             self.draw_source_pill(
                 pill,
                 &sample.status.media_sources,
