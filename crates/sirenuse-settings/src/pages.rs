@@ -22,6 +22,14 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
     (PAGE_ISLAND, "Opacity", "transparent see through island"),
     (PAGE_ISLAND, "Cover art", "album picture island"),
     (PAGE_ISLAND, "Waveform bars", "visualizer audio island"),
+    (PAGE_ISLAND, "Audio sensitivity", "waveform wasapi island"),
+    (
+        PAGE_ISLAND,
+        "Island words",
+        "dynamic island classic slide match fullscreen glow word highlight",
+    ),
+    (PAGE_ISLAND, "Island size", "width height radius pill cover dimensions"),
+    (PAGE_ISLAND, "Pointer and timing", "edge dwell delay retract island"),
     (PAGE_MINI, "Always on top", "mini player pin topmost floating"),
     (
         PAGE_MINI,
@@ -55,12 +63,17 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
         "Full screen text size",
         "fullscreen lyrics font stage",
     ),
+    (
+        PAGE_FULLSCREEN,
+        "Gap between lines",
+        "fullscreen stage spacing em line gap",
+    ),
     (PAGE_FULLSCREEN, "Nearby lines", "surrounding context stage"),
     (PAGE_TEXT, "Lyric alignment", "left center right stage mini island"),
     (PAGE_TEXT, "Font", "typeface family aa"),
     (PAGE_ISLAND, "Island text size", "font size pill"),
     (PAGE_TEXT, "Weight", "bold heavy black medium"),
-    (PAGE_TEXT, "Line spacing", "leading gap"),
+    (PAGE_TEXT, "Wrapped line spacing", "leading gap line spacing"),
     (PAGE_TEXT, "Text color", "colour white tint gradient"),
     (PAGE_TEXT, "Glow", "radiant soft singing word"),
     (
@@ -115,9 +128,8 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
     (PAGE_SHORTCUTS, "Hold to move island pill", "alt drag reposition shortcut"),
     (PAGE_SHORTCUTS, "Player window shortcuts", "space arrows f11 tab fullscreen mini volume mute translate layout"),
     (PAGE_SHORTCUTS, "Rebind keys", "clear binding customize shortcut"),
-    (PAGE_ADVANCED, "Island size", "width height radius pill cover"),
-    (PAGE_ADVANCED, "Frame rate", "fps cap"),
-    (PAGE_ADVANCED, "Pointer and timing", "edge dwell delay"),
+    (PAGE_ADVANCED, "Frame rate", "fps cap performance"),
+    (PAGE_ADVANCED, "Save power", "low power battery 15 fps still background"),
     (
         PAGE_ADVANCED,
         "Browser port",
@@ -139,7 +151,6 @@ pub const SEARCH: &[(usize, &str, &str)] = &[
         "curated preferred spotify apple tidal vlc foobar musicbee open windows",
     ),
     (PAGE_GENERAL, "Start with Windows", "startup boot login"),
-    (PAGE_GENERAL, "Audio sensitivity", "waveform wasapi"),
     (
         PAGE_GENERAL,
         "Check for updates",
@@ -174,12 +185,21 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             a.opacity = ad.opacity;
             a.show_cover_art = ad.show_cover_art;
             a.show_waveform = ad.show_waveform;
+            a.pill_width = ad.pill_width;
+            a.pill_height = ad.pill_height;
+            a.pill_radius = ad.pill_radius;
+            a.cover_art_size = ad.cover_art_size;
             let (b, defaults) = (&mut s.behavior, d.behavior);
             b.mode = defaults.mode;
             b.floating = defaults.floating;
             b.floating_x = defaults.floating_x;
             b.floating_y = defaults.floating_y;
             b.dodge_zone_px = defaults.dodge_zone_px;
+            b.edge_trigger_px = defaults.edge_trigger_px;
+            b.dwell_open_ms = defaults.dwell_open_ms;
+            b.leave_retract_ms = defaults.leave_retract_ms;
+            b.return_delay_ms = defaults.return_delay_ms;
+            b.pause_retract_sec = defaults.pause_retract_sec;
             b.pause_retract_to_hidden = defaults.pause_retract_to_hidden;
             b.song_peek_sec = defaults.song_peek_sec;
             b.drag_suppression = defaults.drag_suppression;
@@ -188,6 +208,8 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             b.dim_dodge = defaults.dim_dodge;
             s.typography.font_size = d.typography.font_size;
             s.typography.single_line = d.typography.single_line;
+            s.typography.island_classic_slide = d.typography.island_classic_slide;
+            s.system.wasapi_sensitivity = d.system.wasapi_sensitivity;
         }
         PAGE_MINI => {
             s.mini = d.mini;
@@ -209,7 +231,6 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             a.animate_background = b.animate_background;
             a.blur = b.blur;
             a.custom_background = b.custom_background.clone();
-            a.low_power = b.low_power;
             a.backdrop = b.backdrop;
             a.darkening = b.darkening;
             a.accent = b.accent;
@@ -242,18 +263,8 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             s.lyrics.quality_target = d.lyrics.quality_target;
         }
         PAGE_ADVANCED => {
-            let (a, b) = (&mut s.appearance, &d.appearance);
-            a.pill_width = b.pill_width;
-            a.pill_height = b.pill_height;
-            a.pill_radius = b.pill_radius;
-            a.cover_art_size = b.cover_art_size;
-            a.fps_cap = b.fps_cap;
-            let (x, y) = (&mut s.behavior, &d.behavior);
-            x.edge_trigger_px = y.edge_trigger_px;
-            x.dwell_open_ms = y.dwell_open_ms;
-            x.leave_retract_ms = y.leave_retract_ms;
-            x.return_delay_ms = y.return_delay_ms;
-            x.pause_retract_sec = y.pause_retract_sec;
+            s.appearance.fps_cap = d.appearance.fps_cap;
+            s.appearance.low_power = d.appearance.low_power;
             s.lyrics.bridge_port = d.lyrics.bridge_port;
         }
         PAGE_SHORTCUTS => {
@@ -264,7 +275,6 @@ pub fn reset_page(s: &mut Settings, page: usize) {
             s.system.disabled_curated_players = d.system.disabled_curated_players;
             s.system.preferred_players = d.system.preferred_players;
             s.system.ignore_browsers = d.system.ignore_browsers;
-            s.system.wasapi_sensitivity = d.system.wasapi_sensitivity;
             s.system.check_for_updates = d.system.check_for_updates;
         }
     }
@@ -614,7 +624,7 @@ fn alignment(ui: &mut Ui, t: &mut TypographySettings) {
     );
 }
 
-// Map the two halves separately so the original size always sits at the midpoint.
+// Map the two halves separately so the default size sits at the midpoint while showing actual px.
 fn size_slider(ui: &mut Ui, label: &str, px: &mut f32, default: f32, min: f32, max: f32) {
     let span = if *px < default {
         default - min
@@ -630,7 +640,7 @@ fn size_slider(ui: &mut Ui, label: &str, px: &mut f32, default: f32, min: f32, m
             })
             .inner;
         ui.label("Smaller");
-        ui.spacing_mut().slider_width = (ui.available_width() - 122.).max(80.);
+        ui.spacing_mut().slider_width = (ui.available_width() - 144.).max(80.);
         if ui
             .add(egui::Slider::new(&mut delta, -100..=100).show_value(false))
             .labelled_by(caption.id)
@@ -645,12 +655,8 @@ fn size_slider(ui: &mut Ui, label: &str, px: &mut f32, default: f32, min: f32, m
         }
         ui.label("Larger");
         if ui
-            .button(if *px == default {
-                "0".into()
-            } else {
-                format!("{:+}", (*px - default) as i32)
-            })
-            .on_hover_text("Reset text size")
+            .add_sized([58., 24.], egui::Button::new(format!("{:.0} px", *px)))
+            .on_hover_text(format!("Click to reset to default ({default:.0} px)"))
             .clicked()
         {
             *px = default;
@@ -688,7 +694,7 @@ impl SettingsApp {
                 s.appearance.scene = Some(i as u8);
             }
         });
-        group(ui, "Colors", |ui| {
+        group(ui, "Theme and accent", |ui| {
             let a = &mut self.settings.appearance;
             choice(
                 ui,
@@ -700,20 +706,27 @@ impl SettingsApp {
                     (ThemeMode::System, "Follow Windows"),
                 ],
             );
-            ui.horizontal(|ui| {
-                ui.label("Accent color");
-                if ui.button("Use the album color").clicked() {
-                    a.accent = AccentMode::AlbumAuto;
-                }
-                let mut rgb = if let AccentMode::Custom(c) = a.accent {
-                    c
+            let mut is_custom = matches!(a.accent, AccentMode::Custom(_));
+            let was_custom = is_custom;
+            choice(
+                ui,
+                "Accent color",
+                &mut is_custom,
+                &[(false, "Album color"), (true, "Custom color")],
+            );
+            if is_custom != was_custom {
+                a.accent = if is_custom {
+                    AccentMode::Custom([86, 178, 198])
                 } else {
-                    [255; 3]
+                    AccentMode::AlbumAuto
                 };
-                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                    a.accent = AccentMode::Custom(rgb);
-                }
-            });
+            }
+            if let AccentMode::Custom(rgb) = &mut a.accent {
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(rgb);
+                    ui.weak(format!("RGB {}, {}, {}", rgb[0], rgb[1], rgb[2]));
+                });
+            }
         });
         group(ui, "Background", |ui| {
             let a = &mut self.settings.appearance;
@@ -724,7 +737,7 @@ impl SettingsApp {
                 (BackdropMode::SolidDark, "Solid dark"),
             ];
             let mut picked = None;
-            grid(ui, 4, modes.len(), |ui, i, w| {
+            grid(ui, 2, modes.len(), |ui, i, w| {
                 let (mode, name) = modes[i];
                 if art_tile(ui, w, 34., name, "", a.backdrop == mode, |p, r, ink| {
                     backdrop_art(p, r, mode, ink)
@@ -749,11 +762,6 @@ impl SettingsApp {
                     });
                 }
             }
-            switch(
-                ui,
-                &mut a.low_power,
-                "Save power (15 fps, still background)",
-            );
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Choose background image").clicked() {
                     match select_file(true) {
@@ -808,19 +816,11 @@ impl SettingsApp {
                 &mut self.settings.mini.show_surrounding_lines,
                 "Show nearby lines",
             );
-            alignment(ui, &mut self.settings.typography);
+            ui.weak("Font, alignment, color and word effects are shared in Text and Effects.");
         });
     }
 
     fn layout_page(&mut self, ui: &mut Ui) {
-        group(ui, "Full screen lyrics", |ui| {
-            let t = &mut self.settings.typography;
-            let mut size = t.stage_font_size as f32;
-            size_slider(ui, "Text size", &mut size, 56., 24., 104.);
-            t.stage_font_size = size as u32;
-            alignment(ui, t);
-            switch(ui, &mut t.surrounding_lines, "Show nearby lines");
-        });
         group(ui, "Layout", |ui| {
             const ORDER: [(u8, &str, &str); 7] = [
                 (0, "Split", "Cover left"),
@@ -845,9 +845,17 @@ impl SettingsApp {
                 self.settings.appearance.stage_layout = index;
             }
         });
-        group(ui, "Spacing and singers", |ui| {
+        group(ui, "Lyrics", |ui| {
             let t = &mut self.settings.typography;
-            slider(ui, "Line spacing", &mut t.stage_gap_em, 0.1..=1.5);
+            let mut size = t.stage_font_size as f32;
+            size_slider(ui, "Text size", &mut size, 56., 24., 104.);
+            t.stage_font_size = size as u32;
+            slider(ui, "Gap between lines", &mut t.stage_gap_em, 0.1..=1.5);
+            switch(ui, &mut t.surrounding_lines, "Show nearby lines");
+            ui.weak("Font, alignment, color and motion are shared in Text and Effects.");
+        });
+        group(ui, "Singers", |ui| {
+            let t = &mut self.settings.typography;
             switch(ui, &mut t.duet_colors, "Different color for each singer");
             switch(ui, &mut t.bg_vocals, "Show backing singers");
         });
@@ -877,7 +885,7 @@ impl SettingsApp {
         group(ui, "Style and alignment", |ui| {
             let t = &mut self.settings.typography;
             alignment(ui, t);
-            slider(ui, "Line spacing", &mut t.line_spacing, 0.8..=1.5);
+            slider(ui, "Wrapped line spacing", &mut t.line_spacing, 0.8..=1.5);
             choice(
                 ui,
                 "Weight",
@@ -901,7 +909,7 @@ impl SettingsApp {
             );
             choice(
                 ui,
-                "Glow on the word being sung",
+                "Glow on active word",
                 &mut t.glow,
                 &[(0, "Off"), (1, "Soft"), (2, "Radiant")],
             );
@@ -929,6 +937,7 @@ impl SettingsApp {
     fn motion_page(&mut self, ui: &mut Ui) {
         let t = &mut self.settings.typography;
         group(ui, "Line motion", |ui| {
+            ui.weak("Used in full screen and mini player lyrics.");
             const MOTIONS: [(&str, &str); 12] = [
                 ("Slide", "Smooth scroll"),
                 ("Fade", "Soft crossfade"),
@@ -964,6 +973,7 @@ impl SettingsApp {
             switch(ui, &mut t.reduced_motion, "Reduce motion");
         });
         group(ui, "Word effect", |ui| {
+            ui.weak("Used across all players. You can switch the island to Classic slide in Island.");
             switch(ui, &mut t.word_by_word, "Highlight each word");
             animation_choices(ui, &mut t.word_animation);
             switch(
@@ -1065,6 +1075,16 @@ impl SettingsApp {
                 &mut self.settings.appearance.show_waveform,
                 "Show waveform bars",
             );
+            let show_waveform = self.settings.appearance.show_waveform;
+            ui.add_enabled_ui(show_waveform, |ui| {
+                slider(
+                    ui,
+                    "Audio sensitivity",
+                    &mut self.settings.system.wasapi_sensitivity,
+                    0.1..=4.0,
+                );
+            });
+            ui.weak("The waveform follows the sound coming out of your speakers.");
         });
         group(ui, "Lyrics on island", |ui| {
             let t = &mut self.settings.typography;
@@ -1075,15 +1095,13 @@ impl SettingsApp {
                 &mut t.single_line,
                 &[(false, "Wrap to a second line"), (true, "Keep one line")],
             );
-            ui.horizontal(|ui| {
-                ui.label("Shared look");
-                if ui.button("Browse styles").clicked() {
-                    self.tab = PAGE_STYLES;
-                }
-                if ui.button("Fonts and colors").clicked() {
-                    self.tab = PAGE_TEXT;
-                }
-            });
+            choice(
+                ui,
+                "Island words",
+                &mut t.island_classic_slide,
+                &[(false, "Match fullscreen"), (true, "Classic slide")],
+            );
+            ui.weak("Font, color and word effect are shared in Text and Effects.");
         });
         group(ui, "Playback controls", |ui| {
             let b = &mut self.settings.behavior;
@@ -1153,6 +1171,42 @@ impl SettingsApp {
                 switch(ui, &mut b.dim_dodge, "Hide when the pointer gets close");
                 ui.weak("Clicks pass through the dimmed island to the app underneath.");
             }
+        });
+        group(ui, "Fine-tuning", |ui| {
+            egui::CollapsingHeader::new("Island size (width, height, radius, cover art)")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let a = &mut self.settings.appearance;
+                    slider(ui, "Pill width (px)", &mut a.pill_width, 260..=1200);
+                    slider(ui, "Pill height (px)", &mut a.pill_height, 24..=120);
+                    slider(
+                        ui,
+                        "Pill radius (px)",
+                        &mut a.pill_radius,
+                        0..=a.pill_height / 2,
+                    );
+                    slider(ui, "Cover art size (px)", &mut a.cover_art_size, 16..=96);
+                });
+            egui::CollapsingHeader::new("Pointer and timing (edge, dwell, delays)")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let b = &mut self.settings.behavior;
+                    slider(ui, "Top edge height (px)", &mut b.edge_trigger_px, 1..=8);
+                    slider(ui, "Hold to open (ms)", &mut b.dwell_open_ms, 0..=2000);
+                    slider(
+                        ui,
+                        "Hide after leaving (ms)",
+                        &mut b.leave_retract_ms,
+                        0..=3000,
+                    );
+                    slider(ui, "Return delay (ms)", &mut b.return_delay_ms, 0..=3000);
+                    slider(
+                        ui,
+                        "Hide after pausing (sec)",
+                        &mut b.pause_retract_sec,
+                        0..=600,
+                    );
+                });
         });
     }
 
@@ -1330,12 +1384,82 @@ impl SettingsApp {
             PAGE_SOURCES => group(ui, "Lyric sources", |ui| self.sources(ui)),
             PAGE_SHORTCUTS => self.shortcuts_page(ui),
             PAGE_ADVANCED => self.advanced(ui),
-            _ => group(ui, "Windows and playback", |ui| self.system(ui)),
+            _ => self.system(ui),
+        }
+    }
+
+    fn has_preview(page: usize) -> bool {
+        matches!(
+            page,
+            PAGE_ISLAND | PAGE_MINI | PAGE_FULLSCREEN | PAGE_STYLES | PAGE_TEXT | PAGE_EFFECTS
+        )
+    }
+
+    fn render_preview(&mut self, ui: &mut Ui) {
+        match self.tab {
+            PAGE_ISLAND => {
+                sample(ui, &self.settings);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.online || self.preview,
+                            egui::Button::new(if self.preview {
+                                "Stop sample"
+                            } else {
+                                "Preview on island"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.action(IpcRequest::Preview {
+                            enabled: !self.preview,
+                        });
+                    }
+                    let h = &self.settings.behavior.hotkeys;
+                    ui.weak(if h.enabled && !h.toggle_controls.is_empty() {
+                        format!("Press {} for playback controls.", h.toggle_controls)
+                    } else {
+                        "Hold the pointer at the top edge for playback controls.".into()
+                    });
+                });
+            }
+            PAGE_MINI => {
+                let preview_lyrics = self
+                    .mini_preview_lyrics
+                    .unwrap_or(self.settings.mini.show_lyrics);
+                mini_sample(ui, &self.settings, preview_lyrics);
+                ui.horizontal(|ui| {
+                    ui.weak("Preview mode");
+                    if ui
+                        .selectable_label(!preview_lyrics, "Artwork")
+                        .clicked()
+                    {
+                        self.mini_preview_lyrics = Some(false);
+                    }
+                    if ui
+                        .selectable_label(preview_lyrics, "Lyrics")
+                        .clicked()
+                    {
+                        self.mini_preview_lyrics = Some(true);
+                    }
+                });
+            }
+            PAGE_FULLSCREEN => fullscreen_sample(ui, &self.settings, false),
+            PAGE_STYLES => fullscreen_sample(ui, &self.settings, true),
+            PAGE_TEXT => text_sample(ui, &self.settings),
+            PAGE_EFFECTS => motion_sample(ui, &self.settings),
+            _ => {}
         }
     }
 
     pub(crate) fn show_panels(&mut self, ctx: &egui::Context) {
         self.handle_hotkey_recording(ctx);
+        if self.recording.is_none()
+            && !self.search.is_empty()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.search.clear();
+        }
         let p = Palette::new(ctx.style().visuals.dark_mode);
         egui::SidePanel::left("navigation")
             .exact_width(90.)
@@ -1365,6 +1489,8 @@ impl SettingsApp {
                         ) {
                             self.tab = i;
                             self.search.clear();
+                            self.confirm_page_reset = false;
+                            self.mini_preview_lyrics = None;
                             self.recording = None;
                             self.held_mods = (false, false, false);
                             self.hotkey_hint.clear();
@@ -1382,7 +1508,7 @@ impl SettingsApp {
                     "Offline, saving locally"
                 });
                 if self.preview
-                    && !matches!(self.tab, PAGE_ISLAND | PAGE_STYLES | PAGE_TEXT)
+                    && self.tab != PAGE_ISLAND
                     && ui.button("Stop preview").clicked()
                 {
                     self.action(IpcRequest::Preview { enabled: false });
@@ -1397,7 +1523,7 @@ impl SettingsApp {
             .show(ctx, |ui| {
                 let searching = !self.search.trim().is_empty();
                 let (_, title, subtitle) = PAGES[self.tab];
-                let mut reset = false;
+                let mut reset_clicked = false;
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
@@ -1417,31 +1543,65 @@ impl SettingsApp {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if !searching {
-                            reset = reset_button(ui);
+                            reset_clicked = reset_button(ui);
                         }
                         if self.has_available_update() && update_button(ui) {
                             self.update_popup_open = !self.update_popup_open;
                         }
                     });
                 });
-                if reset {
-                    reset_page(&mut self.settings, self.tab);
-                    if self.tab == PAGE_MINI {
-                        let _ = std::fs::remove_file(
-                            sirenuse_core::store::data_dir().join("mini_window.json"),
-                        );
-                    }
-                    if self.tab == PAGE_GENERAL {
-                        self.custom_player_input.clear();
-                    }
-                    self.note.clear();
+                if reset_clicked {
+                    self.confirm_page_reset = !self.confirm_page_reset;
                 }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text(RichText::new("Search settings").color(p.muted))
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::vec2(10., 7.)),
-                );
+                if self.confirm_page_reset && !searching {
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!("Reset {title} settings to defaults?"));
+                                if ui.button("Reset page").clicked() {
+                                    reset_page(&mut self.settings, self.tab);
+                                    if self.tab == PAGE_MINI {
+                                        self.mini_preview_lyrics = None;
+                                        let _ = std::fs::remove_file(
+                                            sirenuse_core::store::data_dir()
+                                                .join("mini_window.json"),
+                                        );
+                                    }
+                                    if self.tab == PAGE_GENERAL {
+                                        self.custom_player_input.clear();
+                                    }
+                                    self.note.clear();
+                                    self.confirm_page_reset = false;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_page_reset = false;
+                                }
+                            });
+                        });
+                }
+                ui.horizontal(|ui| {
+                    let clear_w = if self.search.is_empty() { 0. } else { 58. };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text(RichText::new("Search settings").color(p.muted))
+                            .desired_width((ui.available_width() - clear_w).max(120.))
+                            .margin(egui::vec2(10., 7.)),
+                    );
+                    if !self.search.is_empty() && ui.button("Clear").clicked() {
+                        self.search.clear();
+                    }
+                });
+                let pin_preview = !searching
+                    && Self::has_preview(self.tab)
+                    && ui.available_height() >= 340.0;
+                if pin_preview {
+                    ui.add_space(4.);
+                    self.render_preview(ui);
+                }
                 ui.separator();
                 egui::ScrollArea::vertical()
                     .id_salt((self.tab, searching))
@@ -1454,65 +1614,53 @@ impl SettingsApp {
                                 ui.weak("Nothing matches that. Try a shorter word.");
                             }
                             for (page, label) in hits {
-                                let mut result = egui::text::LayoutJob::default();
-                                result.append(
-                                    label,
-                                    0.,
-                                    egui::TextFormat::simple(
-                                        egui::FontId::proportional(14.),
-                                        p.ink,
-                                    ),
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 38.),
+                                    egui::Sense::click(),
                                 );
-                                result.append(
-                                    PAGES[page].1,
-                                    14.,
-                                    egui::TextFormat::simple(
-                                        egui::FontId::proportional(12.),
-                                        p.muted,
-                                    ),
-                                );
-                                if ui
-                                    .add_sized(
-                                        [ui.available_width(), 38.],
-                                        egui::Button::new(result).corner_radius(8.),
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        true,
+                                        format!("{label} ({})", PAGES[page].1),
                                     )
-                                    .clicked()
-                                {
+                                });
+                                let fill = if response.hovered() {
+                                    p.selection
+                                } else {
+                                    p.card
+                                };
+                                ui.painter().rect(
+                                    rect,
+                                    8.,
+                                    fill,
+                                    Stroke::new(1.0_f32, p.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    rect.left_center() + egui::vec2(12., 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::proportional(13.5),
+                                    p.ink,
+                                );
+                                ui.painter().text(
+                                    rect.right_center() - egui::vec2(12., 0.),
+                                    egui::Align2::RIGHT_CENTER,
+                                    PAGES[page].1,
+                                    egui::FontId::proportional(11.5),
+                                    p.muted,
+                                );
+                                if response.clicked() {
                                     self.tab = page;
                                     self.search.clear();
+                                    self.confirm_page_reset = false;
                                 }
                             }
                             return;
                         }
-                        if matches!(self.tab, PAGE_ISLAND | PAGE_STYLES | PAGE_TEXT) {
-                            sample(ui, &self.settings);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        self.online || self.preview,
-                                        egui::Button::new(if self.preview {
-                                            "Stop sample"
-                                        } else {
-                                            "Preview on island"
-                                        }),
-                                    )
-                                    .clicked()
-                                {
-                                    self.action(IpcRequest::Preview {
-                                        enabled: !self.preview,
-                                    });
-                                }
-                                let h = &self.settings.behavior.hotkeys;
-                                ui.weak(if h.enabled && !h.toggle_controls.is_empty() {
-                                    format!("Press {} for playback controls.", h.toggle_controls)
-                                } else {
-                                    "Hold the pointer at the top edge for playback controls.".into()
-                                });
-                            });
-                        } else if self.tab == PAGE_MINI {
-                            mini_sample(ui, &self.settings);
-                        } else if self.tab == PAGE_EFFECTS {
-                            motion_sample(ui, &self.settings);
+                        if !pin_preview && Self::has_preview(self.tab) {
+                            self.render_preview(ui);
                         }
                         self.page_body(ui, self.tab);
                         ui.add_space(24.);

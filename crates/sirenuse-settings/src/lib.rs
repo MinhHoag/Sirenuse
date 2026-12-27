@@ -391,6 +391,8 @@ struct SettingsApp {
     applied_dark: Option<bool>,
     next_poll: Instant,
     preview: bool,
+    mini_preview_lyrics: Option<bool>,
+    confirm_page_reset: bool,
     confirm_reset: bool,
     confirm_offsets: bool,
     recording: Option<HotkeyField>,
@@ -474,6 +476,8 @@ impl SettingsApp {
             applied_dark: None,
             next_poll: now,
             preview: false,
+            mini_preview_lyrics: None,
+            confirm_page_reset: false,
             confirm_reset: false,
             confirm_offsets: false,
             recording: None,
@@ -768,59 +772,18 @@ impl SettingsApp {
         self.hotkey_hint.clear();
     }
     fn advanced(&mut self, ui: &mut egui::Ui) {
-        group(ui, "Island size", |ui| {
+        group(ui, "Performance", |ui| {
             let a = &mut self.settings.appearance;
-            slider(ui, "Pill width (px)", &mut a.pill_width, 260..=1200);
-            slider(ui, "Pill height (px)", &mut a.pill_height, 24..=120);
-            slider(
-                ui,
-                "Pill radius (px)",
-                &mut a.pill_radius,
-                0..=a.pill_height / 2,
-            );
-            slider(ui, "Cover art size (px)", &mut a.cover_art_size, 16..=96);
-        });
-        group(ui, "Color and performance", |ui| {
-            let a = &mut self.settings.appearance;
-            let mut custom = matches!(a.accent, AccentMode::Custom(_));
-            if switch(ui, &mut custom, "Custom accent color") {
-                a.accent = if custom {
-                    AccentMode::Custom([180, 180, 180])
-                } else {
-                    AccentMode::AlbumAuto
-                };
-            }
-            if let AccentMode::Custom(rgb) = &mut a.accent {
-                ui.horizontal(|ui| {
-                    ui.color_edit_button_srgb(rgb);
-                    ui.label(format!("RGB {}, {}, {}", rgb[0], rgb[1], rgb[2]));
-                });
-            } else {
-                ui.weak("Use the album color");
-            }
             choice(
                 ui,
                 "Frame rate",
                 &mut a.fps_cap,
-                &[(15, "15"), (30, "30"), (60, "60")],
+                &[(15, "15 fps"), (30, "30 fps"), (60, "60 fps")],
             );
-        });
-        group(ui, "Pointer and timing", |ui| {
-            let b = &mut self.settings.behavior;
-            slider(ui, "Top edge height (px)", &mut b.edge_trigger_px, 1..=8);
-            slider(ui, "Hold to open (ms)", &mut b.dwell_open_ms, 0..=2000);
-            slider(
+            switch(
                 ui,
-                "Hide after leaving (ms)",
-                &mut b.leave_retract_ms,
-                0..=3000,
-            );
-            slider(ui, "Return delay (ms)", &mut b.return_delay_ms, 0..=3000);
-            slider(
-                ui,
-                "Hide after pausing (sec)",
-                &mut b.pause_retract_sec,
-                0..=600,
+                &mut a.low_power,
+                "Save power (15 fps, still background)",
             );
         });
         group(ui, "Browser timing", |ui| {
@@ -999,31 +962,6 @@ impl SettingsApp {
         );
     }
     fn system(&mut self, ui: &mut egui::Ui) {
-        let mut startup = self.settings.system.start_with_windows;
-        if switch(ui, &mut startup, "Start with Windows") {
-            let result = if startup {
-                std::env::current_exe()
-                    .map_err(|e| e.to_string())
-                    .and_then(|exe| {
-                        sirenuse_win::startup::enable(&sirenuse_win::startup::command_for(&exe))
-                            .map_err(|e| e.to_string())
-                    })
-            } else {
-                sirenuse_win::startup::disable().map_err(|e| e.to_string())
-            };
-            match result {
-                Ok(()) => self.settings.system.start_with_windows = startup,
-                Err(e) => self.note = format!("Startup registration failed: {e}"),
-            }
-        }
-        slider(
-            ui,
-            "Audio sensitivity",
-            &mut self.settings.system.wasapi_sensitivity,
-            0.1..=4.0,
-        );
-        ui.weak("The waveform follows the sound coming out of your speakers.");
-        ui.separator();
         let dark = ui.visuals().dark_mode;
         let kind_colors = |is_browser: bool| -> (Color32, Color32, Color32, Color32) {
             if is_browser {
@@ -1070,437 +1008,477 @@ impl SettingsApp {
             .as_ref()
             .and_then(|s| s.pinned_source.clone());
 
-        ui.horizontal(|ui| {
-            ui.strong("Active media sources");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let auto_on = pinned.is_none();
-                if ui
-                    .add_enabled(
-                        self.online,
-                        egui::Button::new("Auto")
-                            .fill(if auto_on {
-                                Palette::new(dark).selection
-                            } else {
-                                Palette::new(dark).surface
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if auto_on {
-                                    Palette::new(dark).ink
+        group(ui, "Active media sources", |ui| {
+            ui.horizontal(|ui| {
+                ui.weak("Switch or pin the player Sirenuse follows right now.");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let auto_on = pinned.is_none();
+                    if ui
+                        .add_enabled(
+                            self.online,
+                            egui::Button::new("Auto")
+                                .fill(if auto_on {
+                                    Palette::new(dark).selection
                                 } else {
-                                    Palette::new(dark).border
-                                },
-                            )),
-                    )
-                    .clicked()
-                {
-                    select_source = Some(None);
-                }
+                                    Palette::new(dark).surface
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if auto_on {
+                                        Palette::new(dark).ink
+                                    } else {
+                                        Palette::new(dark).border
+                                    },
+                                )),
+                        )
+                        .clicked()
+                    {
+                        select_source = Some(None);
+                    }
+                });
             });
-        });
-        if !self.online {
-            ui.weak("Open Sirenuse to inspect and switch active media sessions.");
-        } else if sources.is_empty() {
-            ui.weak("No apps are sending Windows media controls right now.");
-        } else {
-            for src in &sources {
-                let (dot_col, txt_col, fill_col, border_col) = kind_colors(src.is_browser);
-                let kind_label = if src.is_browser { "Browser" } else { "Music" };
-                let state_label = match src.status {
-                    sirenuse_core::model::PlaybackStatus::Playing => "Playing",
-                    sirenuse_core::model::PlaybackStatus::Paused => "Paused",
-                    sirenuse_core::model::PlaybackStatus::Stopped => "Idle",
-                };
-                egui::Frame::new()
-                    .fill(if src.active {
-                        fill_col
-                    } else {
-                        Palette::new(dark).surface
-                    })
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if src.active {
-                            border_col
+            if !self.online {
+                ui.weak("Open Sirenuse to inspect and switch active media sessions.");
+            } else if sources.is_empty() {
+                ui.weak("No apps are sending Windows media controls right now.");
+            } else {
+                for src in &sources {
+                    let (dot_col, txt_col, fill_col, border_col) = kind_colors(src.is_browser);
+                    let kind_label = if src.is_browser { "Browser" } else { "Music" };
+                    let state_label = match src.status {
+                        sirenuse_core::model::PlaybackStatus::Playing => "Playing",
+                        sirenuse_core::model::PlaybackStatus::Paused => "Paused",
+                        sirenuse_core::model::PlaybackStatus::Stopped => "Idle",
+                    };
+                    egui::Frame::new()
+                        .fill(if src.active {
+                            fill_col
                         } else {
-                            Palette::new(dark).border
-                        },
-                    ))
-                    .corner_radius(8)
-                    .inner_margin(8)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (dot_r, _) = ui.allocate_exact_size(
-                                egui::vec2(10., 10.),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().circle_filled(dot_r.center(), 4., dot_col);
-                            ui.vertical(|ui| {
-                                ui.set_max_width((ui.available_width() - 145.).max(90.));
-                                ui.spacing_mut().item_spacing.y = 1.;
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&src.display_name).strong())
+                            Palette::new(dark).surface
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if src.active {
+                                border_col
+                            } else {
+                                Palette::new(dark).border
+                            },
+                        ))
+                        .corner_radius(8)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (dot_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(10., 10.),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dot_r.center(), 4., dot_col);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((ui.available_width() - 145.).max(90.));
+                                    ui.spacing_mut().item_spacing.y = 1.;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&src.display_name).strong(),
+                                            )
                                             .truncate(),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{kind_label} / {state_label}"))
-                                            .size(11.)
-                                            .color(txt_col),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{kind_label} / {state_label}"))
+                                                .size(11.)
+                                                .color(txt_col),
+                                        );
+                                    });
+                                    let track_info =
+                                        if src.title.is_empty() && src.artist.is_empty() {
+                                            "No track info".to_owned()
+                                        } else if src.artist.is_empty() {
+                                            src.title.clone()
+                                        } else if src.title.is_empty() {
+                                            src.artist.clone()
+                                        } else {
+                                            format!("{} - {}", src.title, src.artist)
+                                        };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(track_info).weak().size(11.5),
+                                        )
+                                        .truncate(),
                                     );
                                 });
-                                let track_info = if src.title.is_empty() && src.artist.is_empty() {
-                                    "No track info".to_owned()
-                                } else if src.artist.is_empty() {
-                                    src.title.clone()
-                                } else if src.title.is_empty() {
-                                    src.artist.clone()
-                                } else {
-                                    format!("{} - {}", src.title, src.artist)
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new(track_info).weak().size(11.5))
-                                        .truncate(),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let btn_label = if src.pinned {
-                                        "Pinned"
-                                    } else if src.active {
-                                        "Following"
-                                    } else {
-                                        "Follow"
-                                    };
-                                    let follow_resp = ui.add_enabled(
-                                        self.online,
-                                        egui::Button::new(btn_label),
-                                    );
-                                    follow_resp.widget_info(|| {
-                                        egui::WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let btn_label = if src.pinned {
+                                            "Pinned"
+                                        } else if src.active {
+                                            "Following"
+                                        } else {
+                                            "Follow"
+                                        };
+                                        let follow_resp = ui.add_enabled(
                                             self.online,
-                                            format!("{btn_label} {}", src.display_name),
-                                        )
-                                    });
-                                    if follow_resp.clicked() {
-                                        select_source = Some(Some(src.app_id.clone()));
-                                    }
-                                    if !src.allowed {
-                                        let allow_resp = ui.button("Allow");
-                                        allow_resp.widget_info(|| {
+                                            egui::Button::new(btn_label),
+                                        );
+                                        follow_resp.widget_info(|| {
                                             egui::WidgetInfo::labeled(
                                                 egui::WidgetType::Button,
-                                                true,
-                                                format!("Allow {}", src.display_name),
+                                                self.online,
+                                                format!("{btn_label} {}", src.display_name),
                                             )
                                         });
-                                        if allow_resp.clicked() {
-                                            allow_app_in_settings(
-                                                &mut self.settings.system,
-                                                &src.app_id,
-                                            );
+                                        if follow_resp.clicked() {
+                                            select_source = Some(Some(src.app_id.clone()));
                                         }
-                                    }
-                                },
-                            );
+                                        if !src.allowed {
+                                            let allow_resp = ui.button("Allow");
+                                            allow_resp.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    true,
+                                                    format!("Allow {}", src.display_name),
+                                                )
+                                            });
+                                            if allow_resp.clicked() {
+                                                allow_app_in_settings(
+                                                    &mut self.settings.system,
+                                                    &src.app_id,
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            });
                         });
-                    });
+                }
             }
-        }
+
+            ui.add_space(4.);
+            let open_hdr = egui::CollapsingHeader::new("Add from open windows")
+                .default_open(false)
+                .show(ui, |ui| {
+                    if !self.open_apps_loaded {
+                        self.open_apps = sirenuse_win::apps::enumerate_open_apps();
+                        self.open_apps_loaded = true;
+                    }
+                    if ui.button("Refresh list").clicked() {
+                        self.open_apps = sirenuse_win::apps::enumerate_open_apps();
+                    }
+                    if self.open_apps.is_empty() {
+                        ui.weak("No open desktop windows found.");
+                    } else {
+                        for app in &self.open_apps {
+                            let (dot_col, _, _, _) = kind_colors(app.is_browser);
+                            let already_allowed =
+                                sirenuse_core::players::PlayerFilter::from_system(
+                                    &self.settings.system,
+                                )
+                                .allows(&app.app_id);
+                            ui.horizontal(|ui| {
+                                let (dot_r, _) = ui.allocate_exact_size(
+                                    egui::vec2(10., 10.),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dot_r.center(), 3.8, dot_col);
+                                ui.vertical(|ui| {
+                                    ui.set_max_width((ui.available_width() - 78.).max(90.));
+                                    ui.spacing_mut().item_spacing.y = 0.;
+                                    ui.add(egui::Label::new(&app.display_name).truncate());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&app.window_title).weak().size(11.),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if already_allowed {
+                                            ui.add_enabled(false, egui::Button::new("Added"));
+                                        } else {
+                                            let add_resp = ui.button("Add");
+                                            add_resp.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    true,
+                                                    format!("Add {}", app.display_name),
+                                                )
+                                            });
+                                            if add_resp.clicked() {
+                                                allow_app_in_settings(
+                                                    &mut self.settings.system,
+                                                    &app.app_id,
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    }
+                });
+            let _ = open_hdr;
+        });
         if let Some(target) = select_source {
             self.action(IpcRequest::SelectMediaSource { app_id: target });
         }
 
-        ui.add_space(4.);
-        let open_hdr = egui::CollapsingHeader::new("Add from open windows")
-            .default_open(false)
-            .show(ui, |ui| {
-                if !self.open_apps_loaded {
-                    self.open_apps = sirenuse_win::apps::enumerate_open_apps();
-                    self.open_apps_loaded = true;
-                }
-                if ui.button("Refresh list").clicked() {
-                    self.open_apps = sirenuse_win::apps::enumerate_open_apps();
-                }
-                if self.open_apps.is_empty() {
-                    ui.weak("No open desktop windows found.");
-                } else {
-                    for app in &self.open_apps {
-                        let (dot_col, _, _, _) = kind_colors(app.is_browser);
-                        let already_allowed =
-                            sirenuse_core::players::PlayerFilter::from_system(&self.settings.system)
-                                .allows(&app.app_id);
-                        ui.horizontal(|ui| {
-                            let (dot_r, _) = ui.allocate_exact_size(
-                                egui::vec2(10., 10.),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().circle_filled(dot_r.center(), 3.8, dot_col);
-                            ui.vertical(|ui| {
-                                ui.set_max_width((ui.available_width() - 78.).max(90.));
-                                ui.spacing_mut().item_spacing.y = 0.;
-                                ui.add(egui::Label::new(&app.display_name).truncate());
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&app.window_title).weak().size(11.),
-                                    )
-                                    .truncate(),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if already_allowed {
-                                        ui.add_enabled(false, egui::Button::new("Added"));
-                                    } else {
-                                        let add_resp = ui.button("Add");
-                                        add_resp.widget_info(|| {
-                                            egui::WidgetInfo::labeled(
-                                                egui::WidgetType::Button,
-                                                true,
-                                                format!("Add {}", app.display_name),
-                                            )
-                                        });
-                                        if add_resp.clicked() {
-                                            allow_app_in_settings(
-                                                &mut self.settings.system,
-                                                &app.app_id,
-                                            );
-                                        }
-                                    }
-                                },
-                            );
-                        });
+        group(ui, "Music apps", |ui| {
+            let mut allow_browsers = !self.settings.system.ignore_browsers;
+            if switch(ui, &mut allow_browsers, "Allow web browsers") {
+                self.settings.system.ignore_browsers = !allow_browsers;
+            }
+            ui.weak("Off by default so browser videos and games do not hijack the island.");
+            if self.settings.system.player_filter_mode == PlayerFilterMode::All {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Using legacy custom app filter.");
+                    if ui.button("Use curated defaults").clicked() {
+                        self.settings.system.player_filter_mode = PlayerFilterMode::Curated;
+                        self.settings.system.ignore_browsers = true;
+                        self.settings.system.disabled_curated_players =
+                            sirenuse_core::players::default_disabled_curated_players();
                     }
-                }
-            });
-        let _ = open_hdr;
-
-        ui.separator();
-        let mut allow_browsers = !self.settings.system.ignore_browsers;
-        if switch(ui, &mut allow_browsers, "Allow web browsers") {
-            self.settings.system.ignore_browsers = !allow_browsers;
-        }
-        ui.weak("Off by default so browser videos and games do not hijack the island.");
-        if self.settings.system.player_filter_mode == PlayerFilterMode::All {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Using legacy custom app filter.");
-                if ui.button("Use curated defaults").clicked() {
-                    self.settings.system.player_filter_mode = PlayerFilterMode::Curated;
-                    self.settings.system.ignore_browsers = true;
-                    self.settings.system.disabled_curated_players =
-                        sirenuse_core::players::default_disabled_curated_players();
-                }
-            });
-        }
-        ui.add_space(4.);
-        let total_curated = sirenuse_core::players::CURATED_PLAYERS.len();
-        let enabled_curated = sirenuse_core::players::CURATED_PLAYERS
-            .iter()
-            .filter(|p| {
-                !self
-                    .settings
-                    .system
-                    .disabled_curated_players
-                    .iter()
-                    .any(|d| d.eq_ignore_ascii_case(p.id))
-            })
-            .count();
-        egui::CollapsingHeader::new(format!(
-            "Curated music apps ({enabled_curated}/{total_curated})"
-        ))
-        .default_open(true)
-        .show(ui, |ui| {
-            let is_curated = self.settings.system.player_filter_mode == PlayerFilterMode::Curated;
-            ui.add_enabled_ui(is_curated, |ui| {
-                let col_w = ((ui.available_width() - 12.) * 0.5).max(120.);
-                for pair in sirenuse_core::players::CURATED_PLAYERS.chunks(2) {
-                    ui.horizontal(|ui| {
-                        for player in pair {
-                            let mut checked = !self
-                                .settings
-                                .system
-                                .disabled_curated_players
-                                .iter()
-                                .any(|d| d.eq_ignore_ascii_case(player.id));
-                            if ui
-                                .add_sized(
-                                    [col_w, 22.],
-                                    egui::Checkbox::new(&mut checked, player.name),
-                                )
-                                .changed()
-                            {
-                                if checked {
-                                    self.settings
-                                        .system
-                                        .disabled_curated_players
-                                        .retain(|d| !d.eq_ignore_ascii_case(player.id));
-                                } else if !self
+                });
+            }
+            ui.add_space(4.);
+            let total_curated = sirenuse_core::players::CURATED_PLAYERS.len();
+            let enabled_curated = sirenuse_core::players::CURATED_PLAYERS
+                .iter()
+                .filter(|p| {
+                    !self
+                        .settings
+                        .system
+                        .disabled_curated_players
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(p.id))
+                })
+                .count();
+            egui::CollapsingHeader::new(format!(
+                "Curated music apps ({enabled_curated}/{total_curated})"
+            ))
+            .default_open(true)
+            .show(ui, |ui| {
+                let is_curated =
+                    self.settings.system.player_filter_mode == PlayerFilterMode::Curated;
+                ui.add_enabled_ui(is_curated, |ui| {
+                    let col_w = ((ui.available_width() - 12.) * 0.5).max(120.);
+                    for pair in sirenuse_core::players::CURATED_PLAYERS.chunks(2) {
+                        ui.horizontal(|ui| {
+                            for player in pair {
+                                let mut checked = !self
                                     .settings
                                     .system
                                     .disabled_curated_players
                                     .iter()
-                                    .any(|d| d.eq_ignore_ascii_case(player.id))
+                                    .any(|d| d.eq_ignore_ascii_case(player.id));
+                                if ui
+                                    .add_sized(
+                                        [col_w, 22.],
+                                        egui::Checkbox::new(&mut checked, player.name),
+                                    )
+                                    .changed()
                                 {
-                                    self.settings
+                                    if checked {
+                                        self.settings
+                                            .system
+                                            .disabled_curated_players
+                                            .retain(|d| !d.eq_ignore_ascii_case(player.id));
+                                    } else if !self
+                                        .settings
                                         .system
                                         .disabled_curated_players
-                                        .push(player.id.into());
+                                        .iter()
+                                        .any(|d| d.eq_ignore_ascii_case(player.id))
+                                    {
+                                        self.settings
+                                            .system
+                                            .disabled_curated_players
+                                            .push(player.id.into());
+                                    }
                                 }
                             }
+                        });
+                    }
+                });
+            });
+
+            ui.add_space(4.);
+            ui.label("Custom apps");
+            if !self.settings.system.preferred_players.is_empty() {
+                let mut remove_idx = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, p) in self.settings.system.preferred_players.iter().enumerate() {
+                        let chip_resp = ui.button(format!("{p}  x"));
+                        chip_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Remove {p}"),
+                            )
+                        });
+                        if chip_resp.clicked() {
+                            remove_idx = Some(idx);
                         }
-                    });
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    self.settings.system.preferred_players.remove(idx);
+                }
+            }
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_player_input)
+                        .hint_text("Add app name or ID")
+                        .desired_width((ui.available_width() - 64.).max(100.)),
+                );
+                let add_clicked = ui.button("Add").clicked()
+                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                if add_clicked {
+                    for entry in parse_players(&self.custom_player_input) {
+                        if !self
+                            .settings
+                            .system
+                            .preferred_players
+                            .iter()
+                            .any(|p| p.eq_ignore_ascii_case(&entry))
+                        {
+                            self.settings.system.preferred_players.push(entry);
+                        }
+                    }
+                    self.custom_player_input.clear();
                 }
             });
         });
 
-        ui.add_space(4.);
-        ui.label("Custom apps");
-        if !self.settings.system.preferred_players.is_empty() {
-            let mut remove_idx = None;
+        group(ui, "Startup and updates", |ui| {
+            let mut startup = self.settings.system.start_with_windows;
+            if switch(ui, &mut startup, "Start with Windows") {
+                let result = if startup {
+                    std::env::current_exe()
+                        .map_err(|e| e.to_string())
+                        .and_then(|exe| {
+                            sirenuse_win::startup::enable(&sirenuse_win::startup::command_for(&exe))
+                                .map_err(|e| e.to_string())
+                        })
+                } else {
+                    sirenuse_win::startup::disable().map_err(|e| e.to_string())
+                };
+                match result {
+                    Ok(()) => self.settings.system.start_with_windows = startup,
+                    Err(e) => self.note = format!("Startup registration failed: {e}"),
+                }
+            }
+            switch(
+                ui,
+                &mut self.settings.system.check_for_updates,
+                "Check for updates automatically",
+            );
+            let update = self.status.as_ref().map(|s| s.update.clone());
+            let phase = update.as_ref().map_or(UpdatePhase::Idle, |u| u.phase);
             ui.horizontal_wrapped(|ui| {
-                for (idx, p) in self.settings.system.preferred_players.iter().enumerate() {
-                    let chip_resp = ui.button(format!("{p}  x"));
-                    chip_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            true,
-                            format!("Remove {p}"),
-                        )
-                    });
-                    if chip_resp.clicked() {
-                        remove_idx = Some(idx);
+                if ui
+                    .add_enabled(
+                        self.online
+                            && !matches!(
+                                phase,
+                                UpdatePhase::Checking
+                                    | UpdatePhase::Updating
+                                    | UpdatePhase::Restarting
+                            ),
+                        egui::Button::new("Check for updates"),
+                    )
+                    .clicked()
+                {
+                    self.action(IpcRequest::CheckForUpdates);
+                }
+                match phase {
+                    UpdatePhase::Checking => {
+                        ui.weak("Checking...");
                     }
+                    UpdatePhase::UpToDate => {
+                        ui.weak("Up to date");
+                    }
+                    UpdatePhase::Available => {
+                        let latest = update
+                            .as_ref()
+                            .and_then(|u| u.latest_version.as_deref())
+                            .unwrap_or("");
+                        ui.label(format!("v{latest} available"));
+                        if ui.button("View update").clicked() {
+                            self.update_popup_open = true;
+                        }
+                    }
+                    UpdatePhase::Updating => {
+                        ui.weak("Updating...");
+                    }
+                    UpdatePhase::Restarting => {
+                        ui.weak("Restarting...");
+                    }
+                    UpdatePhase::Error => {
+                        let msg = update
+                            .as_ref()
+                            .and_then(|u| u.message.as_deref())
+                            .unwrap_or("Update check failed");
+                        ui.weak(msg);
+                    }
+                    UpdatePhase::Idle => {}
                 }
             });
-            if let Some(idx) = remove_idx {
-                self.settings.system.preferred_players.remove(idx);
+        });
+
+        let mut restart_daemon = false;
+        group(ui, "App", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.online, egui::Button::new("Restart Sirenuse"))
+                    .clicked()
+                {
+                    restart_daemon = true;
+                }
+                if ui.button("Restore all defaults").clicked() {
+                    self.confirm_reset = true;
+                }
+            });
+            if self.confirm_reset {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Reset every setting to defaults?");
+                    if ui.button("Reset settings").clicked() {
+                        match sirenuse_win::startup::disable() {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(
+                                    sirenuse_core::store::data_dir().join("mini_window.json"),
+                                );
+                                self.settings = Settings::default();
+                                self.custom_player_input.clear();
+                                self.pending.edit(Instant::now());
+                                self.flush();
+                                self.confirm_reset = false;
+                            }
+                            Err(e) => self.note = format!("Could not disable startup: {e}"),
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_reset = false;
+                    }
+                });
             }
-        }
-        ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.custom_player_input)
-                    .hint_text("Add app name or ID")
-                    .desired_width((ui.available_width() - 64.).max(100.)),
+            ui.add_space(4.);
+            ui.weak(format!(
+                "Sirenuse {} | Native egui / OpenGL",
+                env!("CARGO_PKG_VERSION")
+            ));
+            ui.weak(
+                Settings::default_path()
+                    .parent()
+                    .unwrap_or(std::path::Path::new(""))
+                    .display()
+                    .to_string(),
             );
-            let add_clicked = ui.button("Add").clicked()
-                || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-            if add_clicked {
-                for entry in parse_players(&self.custom_player_input) {
-                    if !self
-                        .settings
-                        .system
-                        .preferred_players
-                        .iter()
-                        .any(|p| p.eq_ignore_ascii_case(&entry))
-                    {
-                        self.settings.system.preferred_players.push(entry);
-                    }
-                }
-                self.custom_player_input.clear();
-            }
         });
-        ui.separator();
-        switch(
-            ui,
-            &mut self.settings.system.check_for_updates,
-            "Check for updates automatically",
-        );
-        let update = self.status.as_ref().map(|s| s.update.clone());
-        let phase = update.as_ref().map_or(UpdatePhase::Idle, |u| u.phase);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    self.online
-                        && !matches!(
-                            phase,
-                            UpdatePhase::Checking | UpdatePhase::Updating | UpdatePhase::Restarting
-                        ),
-                    egui::Button::new("Check for updates"),
-                )
-                .clicked()
-            {
-                self.action(IpcRequest::CheckForUpdates);
-            }
-            match phase {
-                UpdatePhase::Checking => {
-                    ui.weak("Checking...");
-                }
-                UpdatePhase::UpToDate => {
-                    ui.weak("Up to date");
-                }
-                UpdatePhase::Available => {
-                    let latest = update
-                        .as_ref()
-                        .and_then(|u| u.latest_version.as_deref())
-                        .unwrap_or("");
-                    ui.label(format!("v{latest} available"));
-                    if ui.button("View update").clicked() {
-                        self.update_popup_open = true;
-                    }
-                }
-                UpdatePhase::Updating => {
-                    ui.weak("Updating...");
-                }
-                UpdatePhase::Restarting => {
-                    ui.weak("Restarting...");
-                }
-                UpdatePhase::Error => {
-                    let msg = update
-                        .as_ref()
-                        .and_then(|u| u.message.as_deref())
-                        .unwrap_or("Update check failed");
-                    ui.weak(msg);
-                }
-                UpdatePhase::Idle => {}
-            }
-        });
-        ui.separator();
-        if ui
-            .add_enabled(self.online, egui::Button::new("Restart Sirenuse"))
-            .clicked()
-        {
+        if restart_daemon {
             self.action(IpcRequest::RestartDaemon);
         }
-        if ui.button("Restore defaults").clicked() {
-            self.confirm_reset = true;
-        }
-        if self.confirm_reset {
-            ui.horizontal(|ui| {
-                ui.label("Reset settings to defaults?");
-                if ui.button("Reset settings").clicked() {
-                    match sirenuse_win::startup::disable() {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(
-                                sirenuse_core::store::data_dir().join("mini_window.json"),
-                            );
-                            self.settings = Settings::default();
-                            self.custom_player_input.clear();
-                            self.pending.edit(Instant::now());
-                            self.flush();
-                            self.confirm_reset = false;
-                        }
-                        Err(e) => self.note = format!("Could not disable startup: {e}"),
-                    }
-                }
-                if ui.button("Cancel").clicked() {
-                    self.confirm_reset = false;
-                }
-            });
-        }
-        ui.separator();
-        ui.weak(format!(
-            "Sirenuse {} | Native egui / OpenGL",
-            env!("CARGO_PKG_VERSION")
-        ));
-        ui.weak(
-            Settings::default_path()
-                .parent()
-                .unwrap_or(std::path::Path::new(""))
-                .display()
-                .to_string(),
-        );
     }
     fn has_available_update(&self) -> bool {
         self.status.as_ref().is_some_and(|s| {
@@ -1523,14 +1501,17 @@ fn slider<T: egui::emath::Numeric>(
 ) {
     ui.horizontal(|ui| {
         let caption = ui
-            .allocate_ui(egui::vec2(148., 26.), |ui| {
-                ui.set_min_width(148.);
+            .allocate_ui(egui::vec2(158., 26.), |ui| {
+                ui.set_min_width(158.);
                 ui.label(label)
             })
             .inner;
         ui.spacing_mut().slider_width = (ui.available_width() - 75.).max(80.);
-        ui.add(egui::Slider::new(value, range))
-            .labelled_by(caption.id);
+        let mut s = egui::Slider::new(value, range);
+        if !T::INTEGRAL {
+            s = s.fixed_decimals(2);
+        }
+        ui.add(s).labelled_by(caption.id);
     });
 }
 fn format_offset(offset: i32) -> String {

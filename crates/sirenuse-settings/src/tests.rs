@@ -114,6 +114,8 @@ fn test_app() -> SettingsApp {
         applied_dark: None,
         next_poll: now,
         preview: false,
+        mini_preview_lyrics: None,
+        confirm_page_reset: false,
         confirm_reset: false,
         confirm_offsets: false,
         recording: None,
@@ -222,7 +224,7 @@ fn sidebar_and_settings_fit_both_themes() {
                             let label = text.galley.text();
                             found |= label == *title && text.pos.x > 80.;
                             // A moving mask intentionally reveals each word of the live samples.
-                            if clipped.clip_rect.height() <= 132.
+                            if clipped.clip_rect.height() <= 152.
                                 && matches!(
                                     label,
                                     "Let"
@@ -235,6 +237,10 @@ fn sidebar_and_settings_fit_both_themes() {
                                         | "dark"
                                         | "carry"
                                         | "on"
+                                        | "through"
+                                        | "every"
+                                        | "quiet"
+                                        | "night"
                                         | "Every"
                                         | "chorus"
                                         | "finds"
@@ -579,16 +585,97 @@ fn has_available_update_visibility_rules() {
 }
 
 #[test]
-fn island_reset_keeps_advanced_timing_and_shortcuts() {
+fn island_reset_resets_island_settings_and_keeps_shortcuts() {
     let mut s = Settings::default();
     s.behavior.dwell_open_ms = 1219;
+    s.appearance.pill_width = 640;
+    s.typography.island_classic_slide = true;
+    s.system.wasapi_sensitivity = 2.5;
     s.behavior.hotkeys.toggle_controls = "Alt+J".into();
     s.behavior.song_peek_sec = 26;
     pages::reset_page(&mut s, PAGE_ISLAND);
-    assert_eq!(s.behavior.dwell_open_ms, 1219);
+    assert_eq!(
+        s.behavior.dwell_open_ms,
+        Settings::default().behavior.dwell_open_ms
+    );
+    assert_eq!(
+        s.appearance.pill_width,
+        Settings::default().appearance.pill_width
+    );
+    assert!(!s.typography.island_classic_slide);
+    assert_eq!(
+        s.system.wasapi_sensitivity,
+        Settings::default().system.wasapi_sensitivity
+    );
     assert_eq!(s.behavior.hotkeys.toggle_controls, "Alt+J");
     assert_eq!(
         s.behavior.song_peek_sec,
         Settings::default().behavior.song_peek_sec
+    );
+}
+
+#[test]
+fn player_specific_settings_live_on_their_own_tabs_with_previews() {
+    assert!(pages::search_hits("classic slide").iter().all(|h| h.0 == PAGE_ISLAND));
+    assert!(pages::search_hits("pill width").iter().all(|h| h.0 == PAGE_ISLAND));
+    assert!(pages::search_hits("dwell").iter().all(|h| h.0 == PAGE_ISLAND));
+    assert!(pages::search_hits("wasapi").iter().all(|h| h.0 == PAGE_ISLAND));
+    assert!(pages::search_hits("save power").iter().all(|h| h.0 == PAGE_ADVANCED));
+    assert!(pages::search_hits("gap between lines").iter().all(|h| h.0 == PAGE_FULLSCREEN));
+
+    let ctx = egui::Context::default();
+    let collect_labels = |tab: usize| -> Vec<String> {
+        let mut app = test_app();
+        app.tab = tab;
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(710., 740.),
+                )),
+                ..Default::default()
+            },
+            |ctx| app.show_panels(ctx),
+        );
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let fs_labels = collect_labels(PAGE_FULLSCREEN);
+    assert!(
+        fs_labels.iter().any(|l| l.contains("Poster") && l.contains("56 px") && l.contains("gap")),
+        "full screen tab should render its live stage preview"
+    );
+
+    let text_labels = collect_labels(PAGE_TEXT);
+    assert!(
+        text_labels.iter().any(|l| l.contains("spacing") && l.contains("glow")),
+        "text tab should render typography preview"
+    );
+    assert!(
+        !text_labels.iter().any(|l| l.contains("Preview on island")),
+        "text tab should not show island preview button"
+    );
+
+    let style_labels = collect_labels(PAGE_STYLES);
+    assert!(
+        style_labels.iter().any(|l| l.contains("Blur") && l.contains("Darkening")),
+        "styles tab should render backdrop preview"
+    );
+    assert!(
+        !style_labels.iter().any(|l| l.contains("Preview on island")),
+        "styles tab should not show island preview button"
+    );
+
+    let mini_labels = collect_labels(PAGE_MINI);
+    assert!(mini_labels.iter().any(|l| l == "Pinned"), "mini preview should label always-on-top");
+    assert!(
+        mini_labels.iter().any(|l| l == "Artwork") && mini_labels.iter().any(|l| l == "Lyrics"),
+        "mini preview should offer Artwork/Lyrics preview toggle"
     );
 }

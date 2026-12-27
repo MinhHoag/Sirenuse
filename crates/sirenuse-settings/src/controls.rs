@@ -17,32 +17,32 @@ pub const PAGES: [(&str, &str, &str); 11] = [
     (
         "Island",
         "Island",
-        "Choose where the island appears, its shape and how controls open.",
+        "Position, shape, lyrics, size and behavior for the Dynamic Island.",
     ),
     (
         "Mini player",
         "Mini player",
-        "Customize the compact floating player window, artwork and lyrics.",
+        "Window behavior, artwork style and lyrics for the compact mini player.",
     ),
     (
         "Full screen",
         "Full screen",
-        "Set up the full screen stage layout, singers and spacing.",
+        "Stage layout, text size, line spacing and singers for full screen.",
     ),
     (
         "Styles",
         "Styles",
-        "Choose a look, then adjust theme, colors and background.",
+        "Shared presets, theme, accent color and background across players.",
     ),
     (
         "Text",
         "Text",
-        "Change the font, weight, color and second line across players.",
+        "Shared font, alignment, weight, color and second line across players.",
     ),
     (
         "Effects",
         "Effects",
-        "Choose how lines transition and how each word highlights.",
+        "Line transitions for full screen and mini player, and word effects.",
     ),
     (
         "Lyrics",
@@ -57,12 +57,12 @@ pub const PAGES: [(&str, &str, &str); 11] = [
     (
         "General",
         "General",
-        "Manage startup, music apps and audio sensitivity.",
+        "Manage startup, active media sources, music apps and updates.",
     ),
     (
         "Advanced",
         "Advanced",
-        "Adjust island dimensions, frame rate, pointer timing and browser port.",
+        "Adjust frame rate, power mode and browser timing port.",
     ),
     (
         "Shortcuts",
@@ -92,8 +92,9 @@ fn selection_fill(ui: &Ui) -> Color32 {
 
 pub fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
     let p = palette(ui);
-    ui.add_space(5.);
+    ui.add_space(10.);
     ui.label(RichText::new(title).strong().size(13.).color(p.muted));
+    ui.add_space(2.);
     egui::Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.border))
@@ -536,48 +537,377 @@ pub fn animation_choices(ui: &mut Ui, chosen: &mut WordAnimation) {
     }
 }
 
+fn preview_accent(settings: &Settings) -> Color32 {
+    match settings.appearance.accent {
+        AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
+        AccentMode::AlbumAuto => Color32::from_rgb(86, 178, 198),
+    }
+}
+
+fn preview_text_color(settings: &Settings, accent: Color32) -> Color32 {
+    match settings.typography.text_color {
+        TextColorMode::White => Color32::WHITE,
+        TextColorMode::AccentTint => accent.lerp_to_gamma(Color32::WHITE, 0.62),
+        TextColorMode::AlbumGradient => accent.lerp_to_gamma(Color32::WHITE, 0.25),
+    }
+}
+
+fn draw_weighted_text(
+    p: &egui::Painter,
+    pos: egui::Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    weight: u32,
+) {
+    p.text(pos, anchor, text, font.clone(), color);
+    let extra = if weight >= 900 {
+        0.75
+    } else if weight >= 800 {
+        0.45
+    } else if weight >= 700 {
+        0.22
+    } else {
+        0.0
+    };
+    if extra > 0.0 {
+        p.text(pos + vec2(extra, 0.), anchor, text, font, color.gamma_multiply(0.85));
+    }
+}
+
+/// GPU-interpolated soft radial glow with zero hard edges or rings.
+fn soft_radial_glow(p: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(center, color);
+    const SEGMENTS: u32 = 28;
+    for i in 0..SEGMENTS {
+        let a = i as f32 * (std::f32::consts::TAU / SEGMENTS as f32);
+        mesh.colored_vertex(
+            center + vec2(a.cos(), a.sin()) * radius,
+            Color32::TRANSPARENT,
+        );
+    }
+    for i in 0..SEGMENTS {
+        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % SEGMENTS);
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+fn draw_preview_backdrop(
+    p: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    settings: &Settings,
+    accent: Color32,
+    time: f32,
+) {
+    let a = &settings.appearance;
+    let t = &settings.typography;
+    let animated = a.animate_background && !a.low_power && !t.reduced_motion;
+    let phase = if animated { time } else { 0.0 };
+    let clip = p.with_clip_rect(rect.shrink(1.));
+    let base = Color32::from_rgb(13, 16, 20);
+    p.rect_filled(rect, radius, base);
+
+    let secondary = Color32::from_rgb(
+        accent.b().saturating_add(24),
+        accent.r().saturating_add(16),
+        accent.g().saturating_add(40),
+    );
+    let glow_strength = (1.0 - a.darkening).clamp(0.12, 1.0);
+    let softness = 0.78 + (a.blur as f32 / 40.0) * 0.62;
+
+    match a.backdrop {
+        BackdropMode::SolidDark => {}
+        BackdropMode::StaticGradient => {
+            gradient(&clip, rect, accent.gamma_multiply(0.75 * glow_strength));
+        }
+        BackdropMode::LiquidColorWave => {
+            let angle = phase * 0.42;
+            let o1 = rect.center()
+                + vec2(angle.cos() * rect.width() * 0.28, angle.sin() * rect.height() * 0.26);
+            let o2 = rect.center()
+                + vec2(
+                    (angle + 2.4).cos() * rect.width() * 0.30,
+                    (angle + 2.4).sin() * rect.height() * 0.28,
+                );
+            soft_radial_glow(
+                &clip,
+                o1,
+                rect.height() * (1.15 * softness),
+                accent.gamma_multiply(0.42 * glow_strength),
+            );
+            soft_radial_glow(
+                &clip,
+                o2,
+                rect.height() * (1.05 * softness),
+                secondary.gamma_multiply(0.36 * glow_strength),
+            );
+        }
+        BackdropMode::SpinningBlur => {
+            let angle = phase * 0.32;
+            for (k, col) in [accent, secondary, accent.lerp_to_gamma(Color32::WHITE, 0.22)]
+                .into_iter()
+                .enumerate()
+            {
+                let a_k = angle + k as f32 * (std::f32::consts::TAU / 3.0);
+                let center = rect.center()
+                    + vec2(a_k.cos() * rect.width() * 0.26, a_k.sin() * rect.height() * 0.24);
+                soft_radial_glow(
+                    &clip,
+                    center,
+                    rect.height() * (1.10 * softness),
+                    col.gamma_multiply(0.38 * glow_strength),
+                );
+            }
+        }
+    }
+    if a.darkening > 0.02 {
+        p.rect_filled(
+            rect,
+            radius,
+            Color32::from_black_alpha((a.darkening * 140.0).round() as u8),
+        );
+    }
+}
+
+fn measure_words(p: &egui::Painter, words: &[&str], font: &FontId, color: Color32) -> (Vec<(f32, f32)>, f32) {
+    let space_w = p.layout_no_wrap(" ".into(), font.clone(), color).size().x;
+    let mut metrics = Vec::with_capacity(words.len());
+    let mut total = 0.0_f32;
+    for (i, word) in words.iter().enumerate() {
+        let word_w = p.layout_no_wrap((*word).into(), font.clone(), color).size().x;
+        let adv = if i + 1 < words.len() {
+            word_w + space_w
+        } else {
+            word_w
+        };
+        metrics.push((word_w, adv));
+        total += adv;
+    }
+    (metrics, total)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_animated_words(
+    p: &egui::Painter,
+    clip_rect: Rect,
+    text: &str,
+    center_y: f32,
+    start_x: f32,
+    size: f32,
+    face: &egui::FontFamily,
+    color: Color32,
+    accent: Color32,
+    settings: &Settings,
+    phase: f32,
+    alpha: f32,
+    weight: u32,
+    classic_slide: bool,
+    cascade_raw_t: Option<f32>,
+) {
+    use WordAnimation::*;
+    let t = &settings.typography;
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return;
+    }
+    let font = FontId::new(size, face.clone());
+    let (metrics, _) = measure_words(p, &words, &font, color);
+    let count = words.len() as f32;
+    let mode = if classic_slide { Fill } else { t.word_animation };
+    let base_clip = p.with_clip_rect(clip_rect);
+    let mut x = start_x;
+
+    for (i, (word, (word_w, adv))) in words.iter().zip(metrics.iter()).enumerate() {
+        let cascade_t = if let Some(raw_t) = cascade_raw_t {
+            if !t.reduced_motion {
+                ((raw_t * 1.55) - i as f32 * 0.14).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let cascade_dy = (1.0 - cascade_t) * 14.0;
+        let word_alpha = alpha * (0.15 + 0.85 * cascade_t);
+
+        let progress = if t.word_by_word {
+            (phase * count - i as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let active = progress > 0.0 && progress < 1.0;
+        let pulse = (progress * std::f32::consts::PI).sin();
+        let dy = match mode {
+            _ if t.reduced_motion => 0.0,
+            Glow if active => -size * 0.055 * pulse,
+            Rise => size * 0.12 * (1.0 - progress),
+            Bounce => -size * 0.15 * pulse,
+            Wave => size * 0.09 * (progress * std::f32::consts::TAU).sin(),
+            _ => 0.0,
+        };
+        let pos = pos2(x, center_y + cascade_dy + dy);
+        let scale = if !t.reduced_motion && mode == Pop {
+            1.0 + 0.09 * pulse
+        } else {
+            1.0
+        };
+        let dim = match mode {
+            Focus => 0.34,
+            Glow => 0.42,
+            _ => 0.56,
+        };
+        let lit_color = if mode == Karaoke {
+            accent.lerp_to_gamma(Color32::WHITE, 0.2)
+        } else {
+            color
+        };
+
+        // Unsung base word
+        draw_weighted_text(
+            &base_clip,
+            pos,
+            Align2::LEFT_CENTER,
+            word,
+            font.clone(),
+            color.gamma_multiply(dim * word_alpha),
+            weight,
+        );
+
+        // Luminous letter-hugging bloom for Glow mode (or subtle glow when Radiant/Soft)
+        let glow_level = t.glow.min(2) as f32;
+        if glow_level > 0.0 && !classic_slide && progress > 0.0 {
+            let bloom_strength = if mode == Glow {
+                let tail = if progress >= 1.0 { 0.30 } else { 0.25 + 0.75 * pulse };
+                tail * (0.45 + 0.55 * glow_level)
+            } else if active {
+                pulse * 0.24 * glow_level
+            } else {
+                0.0
+            };
+            if bloom_strength > 0.02 {
+                let glow_col = if mode == Karaoke { accent } else { color };
+                let radius_px = if mode == Glow {
+                    0.9 + glow_level * 0.85
+                } else {
+                    0.7 + glow_level * 0.45
+                };
+                for k in 0..8 {
+                    let angle = k as f32 * std::f32::consts::FRAC_PI_4;
+                    let offset = vec2(angle.cos(), angle.sin()) * radius_px;
+                    base_clip.text(
+                        pos + offset,
+                        Align2::LEFT_CENTER,
+                        word,
+                        font.clone(),
+                        glow_col.gamma_multiply((bloom_strength * 0.09 * word_alpha).min(0.24)),
+                    );
+                }
+            }
+        }
+
+        // Lit active/completed portion
+        if progress > 0.0 {
+            let word_font = FontId::new(size * scale, face.clone());
+            if mode == Glow && !classic_slide {
+                // Soft word-by-word illumination without a hard rectangular clip
+                let lit_a = (dim + (1.0 - dim) * progress.powf(0.75)) * word_alpha;
+                draw_weighted_text(
+                    &base_clip,
+                    pos,
+                    Align2::LEFT_CENTER,
+                    word,
+                    word_font,
+                    lit_color.gamma_multiply(lit_a),
+                    weight,
+                );
+            } else if mode == Typewriter {
+                let chars: Vec<char> = word.chars().collect();
+                let show_n = ((progress * chars.len() as f32).ceil() as usize).min(chars.len());
+                if show_n > 0 {
+                    let prefix: String = chars[..show_n].iter().collect();
+                    draw_weighted_text(
+                        &base_clip,
+                        pos,
+                        Align2::LEFT_CENTER,
+                        &prefix,
+                        word_font,
+                        lit_color.gamma_multiply(word_alpha),
+                        weight,
+                    );
+                }
+            } else {
+                let mut word_clip = clip_rect;
+                word_clip.max.x = (x + word_w * progress + 1.0).min(clip_rect.max.x);
+                let cp = p.with_clip_rect(word_clip);
+                draw_weighted_text(
+                    &cp,
+                    pos,
+                    Align2::LEFT_CENTER,
+                    word,
+                    word_font,
+                    lit_color.gamma_multiply(word_alpha),
+                    weight,
+                );
+            }
+        }
+
+        x += *adv;
+    }
+}
+
 pub fn sample(ui: &mut Ui, settings: &Settings) {
     let a = &settings.appearance;
     let t = &settings.typography;
-    // Keep the slider in place while the text changes size.
+    let pal = palette(ui);
     let h = (a.pill_height as f32)
-        .max(t.font_size * 1.5 + 16.)
-        .clamp(48., 80.);
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 124.), Sense::hover());
+        .max(t.font_size * 1.45 + 16.)
+        .clamp(46., 76.);
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 126.), Sense::hover());
     if !ui.is_rect_visible(area) {
         return;
     }
     let time = ui.input(|i| i.time) as f32;
     let phase = if t.reduced_motion {
-        1.
+        0.68
     } else {
-        (time / 3.6).fract()
+        (time / 3.4).fract()
     };
     let p = ui.painter_at(area);
-    let accent = match a.accent {
-        AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
-        _ => Color32::from_rgb(56, 194, 166),
+    let accent = preview_accent(settings);
+    let canvas_bg = if pal.dark {
+        Color32::from_rgb(20, 23, 28)
+    } else {
+        Color32::from_rgb(228, 233, 238)
     };
-    p.rect_filled(
+    p.rect(
         area,
-        11.,
-        if ui.visuals().dark_mode {
-            Color32::from_gray(83)
-        } else {
-            Color32::from_gray(197)
-        },
+        12.,
+        canvas_bg,
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
     );
+    // Subtle desktop wallpaper glow behind the pill so opacity & notch read clearly.
+    let wall = p.with_clip_rect(area.shrink(1.));
+    soft_radial_glow(
+        &wall,
+        area.left_top() + vec2(area.width() * 0.24, area.height() * 0.28),
+        120.,
+        accent.gamma_multiply(if pal.dark { 0.22 } else { 0.24 }),
+    );
+    soft_radial_glow(
+        &wall,
+        area.right_bottom() - vec2(area.width() * 0.22, area.height() * 0.22),
+        110.,
+        Color32::from_rgb(122, 148, 210).gamma_multiply(if pal.dark { 0.16 } else { 0.18 }),
+    );
+
     let w = (a.pill_width as f32).min(area.width() - 36.);
+    let attached = a.attached && !settings.behavior.floating;
     let r = Rect::from_center_size(
-        area.center_top()
-            + vec2(
-                0.,
-                if a.attached && !settings.behavior.floating {
-                    h / 2.
-                } else {
-                    48.
-                },
-            ),
+        area.center_top() + vec2(0., if attached { h / 2. + 1. } else { 52. }),
         vec2(w, h),
     );
     let bg_time = if a.animate_background && !a.low_power && !t.reduced_motion {
@@ -587,42 +917,50 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
     };
     let intensity = match a.backdrop {
         BackdropMode::SolidDark => 0.,
-        BackdropMode::SpinningBlur => 0.35 + 0.1 * (bg_time * std::f32::consts::TAU / 120.).sin(),
-        BackdropMode::LiquidColorWave => {
-            0.25 + 0.08 * (bg_time * std::f32::consts::TAU / 36.).sin()
-        }
+        BackdropMode::SpinningBlur => 0.34 + 0.09 * (bg_time * 0.6).sin(),
+        BackdropMode::LiquidColorWave => 0.26 + 0.08 * (bg_time * 0.9).sin(),
         BackdropMode::StaticGradient => 0.28,
     };
     let bg = Color32::from_gray(12)
         .lerp_to_gamma(accent, intensity * (1. - a.darkening))
         .gamma_multiply(a.opacity);
-    island(
-        &p,
-        r,
-        a.attached && !settings.behavior.floating,
-        (a.pill_radius as f32).min(h / 2.),
-        bg,
-    );
+    island(&p, r, attached, (a.pill_radius as f32).min(h / 2.), bg);
+    if !attached {
+        p.rect_stroke(
+            r,
+            (a.pill_radius as f32).min(h / 2.),
+            Stroke::new(1.0_f32, Color32::from_white_alpha(26)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
     let mut content = r.shrink2(vec2(14., 0.));
     if a.show_cover_art {
-        let d = (a.cover_art_size as f32).min(h - 16.);
+        let d = (a.cover_art_size as f32).min(h - 14.);
         let art = Rect::from_center_size(content.left_center() + vec2(d / 2., 0.), vec2(d, d));
-        p.rect_filled(art, 5., accent);
-        p.circle_filled(art.center(), d * 0.34, Color32::from_gray(35));
-        p.circle_filled(art.center(), d * 0.11, accent);
-        content.min.x += d + 8.;
+        gradient(&p, art, accent);
+        p.circle_filled(art.center(), d * 0.24, Color32::from_white_alpha(45));
+        content.min.x += d + 9.;
     }
     if a.show_waveform {
+        let sens = settings.system.wasapi_sensitivity.clamp(0.3, 2.2);
         for i in 0..4 {
             let bar = content.right_center() - vec2(5. * i as f32, 0.);
+            let wave = if t.reduced_motion {
+                0.55
+            } else {
+                0.5 + 0.5 * (time * 5.8 + i as f32 * 1.7).sin()
+            };
+            let bar_h = (5. + 11. * wave * (0.45 + 0.35 * sens)).min(h - 14.);
             p.rect_filled(
-                Rect::from_center_size(bar, vec2(3., 11. + 7. * (time * 6. + i as f32 * 2.).sin())),
-                2.,
-                Color32::WHITE,
+                Rect::from_center_size(bar, vec2(2.8, bar_h)),
+                1.5,
+                Color32::from_white_alpha(225),
             );
         }
         content.max.x -= 24.;
     }
+
     let lang = settings.lyrics.translation_language.as_str();
     let sub = match t.second_line {
         SecondLineMode::Off => "",
@@ -638,115 +976,79 @@ pub fn sample(ui: &mut Ui, settings: &Settings) {
         "Let the music play"
     };
     let line = if t.font_size > 32. { "Music" } else { line };
+    let face = preview_face(&p, &t.font_family);
     let size = t
         .font_size
-        .min(if sub.is_empty() { h * 0.65 } else { h * 0.43 })
+        .min(if sub.is_empty() { h * 0.60 } else { h * 0.42 })
         .min(content.width() / 10.);
-    let color = match t.text_color {
-        TextColorMode::White => Color32::WHITE,
-        TextColorMode::AccentTint => accent.lerp_to_gamma(Color32::WHITE, 0.65),
-        TextColorMode::AlbumGradient => accent,
-    };
-    let font = FontId::new(size, preview_face(&p, &t.font_family));
-    let measured = p.layout_no_wrap(line.into(), font.clone(), color).size().x;
+    let color = preview_text_color(settings, accent);
+    let probe_font = FontId::new(size, face.clone());
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let (_, measured) = measure_words(&p, &words, &probe_font, color);
     let size = size * (content.width() / measured.max(1.)).min(1.);
-    let font = FontId::new(size, font.family);
-    let width = p.layout_no_wrap(line.into(), font.clone(), color).size().x;
-    let (mut x, anchor) = match t.text_align {
-        TextAlign::Left => (content.left(), Align2::LEFT_CENTER),
-        TextAlign::Center => (content.center().x - width / 2., Align2::CENTER_CENTER),
-        TextAlign::Right => (content.right() - width, Align2::RIGHT_CENTER),
+    let fit_font = FontId::new(size, face.clone());
+    let (_, total_w) = measure_words(&p, &words, &fit_font, color);
+    let (start_x, anchor, sub_x) = match t.text_align {
+        TextAlign::Left => (content.left(), Align2::LEFT_CENTER, content.left()),
+        TextAlign::Center => (
+            content.center().x - total_w * 0.5,
+            Align2::CENTER_CENTER,
+            content.center().x,
+        ),
+        TextAlign::Right => (content.right() - total_w, Align2::RIGHT_CENTER, content.right()),
     };
-    let sub_x = match t.text_align {
-        TextAlign::Left => content.left(),
-        TextAlign::Right => content.right(),
-        TextAlign::Center => content.center().x,
+    let line_offset = if sub.is_empty() {
+        0.
+    } else {
+        size * 0.36 * t.line_spacing.clamp(0.85, 1.35)
     };
-    let y = content.center().y - if sub.is_empty() { 0. } else { size * 0.43 };
-    let count = line.split_whitespace().count() as f32;
-    for (i, word) in line.split_whitespace().enumerate() {
-        use WordAnimation::*;
-        let progress = if t.word_by_word {
-            (phase * count - i as f32).clamp(0., 1.)
-        } else {
-            1.
-        };
-        let pulse = (progress * std::f32::consts::PI).sin();
-        let dy = match t.word_animation {
-            _ if t.reduced_motion => 0.,
-            Rise => size * 0.12 * (1. - progress),
-            Bounce => -size * 0.15 * pulse,
-            Wave => size * 0.1 * (progress * std::f32::consts::TAU).sin(),
-            _ => 0.,
-        };
-        let pos = pos2(x, y + dy);
-        let advance = p
-            .layout_no_wrap(format!("{word} "), font.clone(), color)
-            .size()
-            .x;
-        let scale = if !t.reduced_motion && t.word_animation == Pop {
-            1. + 0.1 * pulse
-        } else {
-            1.
-        };
-        let dim = if t.word_animation == Focus {
-            0.55
-        } else {
-            0.72
-        };
-        p.text(
-            pos,
-            Align2::LEFT_CENTER,
-            word,
-            font.clone(),
-            color.gamma_multiply(dim),
-        );
-        let progress = progress + 0.175 * t.glow.min(2) as f32 * progress * (1. - progress);
-        let fraction = if t.word_animation == Typewriter {
-            (progress * word.len() as f32).ceil() / word.len() as f32
-        } else {
-            progress
-        };
-        let mut clip = content;
-        clip.max.x = x + advance * fraction;
-        p.with_clip_rect(clip).text(
-            pos,
-            Align2::LEFT_CENTER,
-            word,
-            FontId::new(size * scale, font.family.clone()),
-            color,
-        );
-        x += advance;
-    }
+    let y = content.center().y - line_offset;
+
+    draw_animated_words(
+        &p,
+        content,
+        line,
+        y,
+        start_x,
+        size,
+        &face,
+        color,
+        accent,
+        settings,
+        phase,
+        1.0,
+        t.font_weight.min(700),
+        t.island_classic_slide,
+        None,
+    );
     if !sub.is_empty() {
-        p.text(
-            pos2(sub_x, content.center().y + size * 0.55),
+        p.with_clip_rect(content).text(
+            pos2(sub_x, content.center().y + size * 0.48 * t.line_spacing.clamp(0.85, 1.35)),
             anchor,
             sub,
-            FontId::proportional(size * 0.69),
-            Color32::from_white_alpha(166),
+            FontId::proportional((size * 0.66).max(9.)),
+            Color32::from_white_alpha(152),
         );
     }
+
+    let placement_label = if settings.behavior.floating {
+        "Floating pill"
+    } else if a.attached {
+        "Top center notch"
+    } else {
+        "Top center pill"
+    };
+    let style_label = if t.island_classic_slide {
+        "Classic slide"
+    } else {
+        "Match fullscreen"
+    };
     p.text(
-        area.center_bottom() - vec2(0., 15.),
+        area.center_bottom() - vec2(0., 13.),
         Align2::CENTER_CENTER,
-        format!(
-            "{}   /   {:.0} px text",
-            if settings.behavior.floating {
-                "Floating pill"
-            } else if a.attached {
-                "Top center notch"
-            } else {
-                "Top center pill"
-            },
-            t.font_size
-        ),
-        FontId::proportional(12.),
-        if ui.visuals().dark_mode {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(30)
-        },
+        format!("{placement_label}   /   {:.0} px   /   {style_label}", t.font_size),
+        FontId::proportional(11.5),
+        pal.muted,
     );
     if !t.reduced_motion && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
         ui.ctx()
@@ -779,32 +1081,28 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
 
     let a = &settings.appearance;
     let t = &settings.typography;
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 156.), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 144.), Sense::hover());
     if !ui.is_rect_visible(area) {
         return;
     }
 
     let time = ui.input(|i| i.time) as f32;
-    let accent = match a.accent {
-        AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
-        _ => Color32::from_rgb(56, 194, 166),
-    };
+    let accent = preview_accent(settings);
     let p = ui.painter_at(area);
     let pal = palette(ui);
-    let bg_base = Color32::from_gray(14).lerp_to_gamma(accent, 0.24 * (1. - a.darkening));
-    p.rect(
+    draw_preview_backdrop(&p, area, 12., settings, accent, time);
+    p.rect_stroke(
         area,
         12.,
-        bg_base,
         Stroke::new(1.0_f32, pal.border),
         egui::StrokeKind::Inside,
     );
 
-    let stage = area.shrink2(vec2(18., 14.));
-    let stage_clip = p.with_clip_rect(Rect::from_min_max(
-        stage.min,
-        pos2(stage.max.x, area.bottom() - 26.),
-    ));
+    let stage = Rect::from_min_max(
+        area.min + vec2(18., 12.),
+        pos2(area.max.x - 18., area.bottom() - 26.),
+    );
+    let stage_clip = p.with_clip_rect(stage);
 
     let line_dur = 2.4_f32;
     let cycle = if t.reduced_motion {
@@ -816,7 +1114,7 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
     let prev_idx = (active_idx + LINES.len() - 1) % LINES.len();
     let next_idx = (active_idx + 1) % LINES.len();
     let line_frac = if t.reduced_motion {
-        1.0
+        0.65
     } else {
         cycle.fract()
     };
@@ -838,17 +1136,13 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
     };
     let rem = 1.0 - eased;
 
-    let single_focus = matches!(t.line_motion, 4 | 6 | 7 | 8 | 10);
+    let single_focus = !t.surrounding_lines || matches!(t.line_motion, 4 | 6 | 7 | 8 | 10);
     let face = preview_face(&p, &t.font_family);
-    let color = match t.text_color {
-        TextColorMode::White => Color32::WHITE,
-        TextColorMode::AccentTint => accent.lerp_to_gamma(Color32::WHITE, 0.65),
-        TextColorMode::AlbumGradient => accent,
-    };
+    let color = preview_text_color(settings, accent);
 
-    let center_y = stage.top() + (stage.height() - 22.) * 0.5;
-    let base_size = if single_focus { 22.0_f32 } else { 18.0_f32 };
-    let row_gap = 29.0_f32;
+    let center_y = stage.center().y;
+    let base_size = if single_focus { 21.0_f32 } else { 17.5_f32 };
+    let row_gap = 28.0_f32;
     let scroll_y = if !single_focus && matches!(t.line_motion, 0 | 2 | 3 | 5 | 9) {
         rem * row_gap
     } else {
@@ -863,8 +1157,8 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
 
     if !single_focus {
         for (line_text, base_y, base_alpha, stagger) in [
-            (LINES[prev_idx], center_y - row_gap, 0.42_f32, 0.0_f32),
-            (LINES[next_idx], center_y + row_gap, 0.42_f32, 0.12_f32),
+            (LINES[prev_idx], center_y - row_gap, 0.34_f32, 0.0_f32),
+            (LINES[next_idx], center_y + row_gap, 0.38_f32, 0.14_f32),
         ] {
             let mut size = base_size * 0.78;
             if t.line_motion == 5 {
@@ -900,7 +1194,7 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
                 Align2::LEFT_CENTER,
                 line_text,
                 font,
-                Color32::WHITE.gamma_multiply(fade),
+                color.gamma_multiply(fade),
             );
         }
     }
@@ -931,99 +1225,40 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
         1.0
     };
 
+    let words: Vec<&str> = active_text.split_whitespace().collect();
     let probe_font = FontId::new(base_size * active_scale, face.clone());
-    let measured = stage_clip
-        .layout_no_wrap(active_text.into(), probe_font, color)
-        .size()
-        .x;
+    let (_, measured) = measure_words(&stage_clip, &words, &probe_font, color);
     if measured > stage.width() {
         active_scale *= stage.width() / measured;
     }
     let active_size = (base_size * active_scale).max(10.);
     let active_font = FontId::new(active_size, face.clone());
-    let total_w = stage_clip
-        .layout_no_wrap(active_text.into(), active_font.clone(), color)
-        .size()
-        .x;
-    let mut x = aligned_x(total_w) + active_dx;
+    let (_, total_w) = measure_words(&stage_clip, &words, &active_font, color);
+    let start_x = aligned_x(total_w) + active_dx;
     let base_y = center_y + scroll_y + active_dy;
-    let word_count = active_text.split_whitespace().count().max(1) as f32;
     let word_phase = if t.reduced_motion {
-        1.0
+        0.65
     } else {
         ((line_frac - 0.08) / 0.84).clamp(0.0, 1.0)
     };
 
-    for (i, word) in active_text.split_whitespace().enumerate() {
-        use WordAnimation::*;
-        let advance = stage_clip
-            .layout_no_wrap(format!("{word} "), active_font.clone(), color)
-            .size()
-            .x;
-        let cascade_t = if t.line_motion == 10 && !t.reduced_motion {
-            ((raw_t * 1.55) - i as f32 * 0.14).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let cascade_dy = (1.0 - cascade_t) * 14.0;
-        let cascade_alpha = active_fade * (0.15 + 0.85 * cascade_t);
-
-        let progress = if t.word_by_word {
-            (word_phase * word_count - i as f32).clamp(0., 1.)
-        } else {
-            1.0
-        };
-        let pulse = (progress * std::f32::consts::PI).sin();
-        let word_dy = match t.word_animation {
-            _ if t.reduced_motion => 0.,
-            Rise => active_size * 0.12 * (1. - progress),
-            Bounce => -active_size * 0.15 * pulse,
-            Wave => active_size * 0.1 * (progress * std::f32::consts::TAU).sin(),
-            _ => 0.,
-        };
-        let pos = pos2(x, base_y + cascade_dy + word_dy);
-        if t.glow > 0 && pulse > 0. {
-            for k in 0..8 {
-                let angle = k as f32 * std::f32::consts::FRAC_PI_4;
-                let offset = vec2(angle.cos(), angle.sin()) * (1. + t.glow as f32);
-                stage_clip.text(
-                    pos + offset,
-                    Align2::LEFT_CENTER,
-                    word,
-                    active_font.clone(),
-                    color.gamma_multiply(pulse * 0.045 * t.glow as f32 * cascade_alpha),
-                );
-            }
-        }
-        let word_scale = if !t.reduced_motion && t.word_animation == Pop {
-            1. + 0.08 * pulse
-        } else {
-            1.
-        };
-        let dim = if t.word_animation == Focus { 0.45 } else { 0.62 };
-        stage_clip.text(
-            pos,
-            Align2::LEFT_CENTER,
-            word,
-            active_font.clone(),
-            color.gamma_multiply(dim * cascade_alpha),
-        );
-        let fraction = if t.word_animation == Typewriter {
-            (progress * word.len() as f32).ceil() / word.len().max(1) as f32
-        } else {
-            progress
-        };
-        let mut word_clip = Rect::from_min_max(stage.min, pos2(stage.max.x, area.bottom() - 26.));
-        word_clip.max.x = (x + advance * fraction).min(word_clip.max.x);
-        p.with_clip_rect(word_clip).text(
-            pos,
-            Align2::LEFT_CENTER,
-            word,
-            FontId::new(active_size * word_scale, face.clone()),
-            color.gamma_multiply(cascade_alpha),
-        );
-        x += advance;
-    }
+    draw_animated_words(
+        &p,
+        stage,
+        active_text,
+        base_y,
+        start_x,
+        active_size,
+        &face,
+        color,
+        accent,
+        settings,
+        word_phase,
+        active_fade,
+        t.font_weight,
+        false,
+        (t.line_motion == 10).then_some(raw_t),
+    );
 
     let motion_name = MOTION_NAMES
         .get(t.line_motion as usize)
@@ -1047,7 +1282,7 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
         }
     };
     p.text(
-        area.center_bottom() - vec2(0., 13.),
+        area.center_bottom() - vec2(0., 12.),
         Align2::CENTER_CENTER,
         format!("{motion_name}   /   {word_name}"),
         FontId::proportional(11.5),
@@ -1059,72 +1294,477 @@ pub fn motion_sample(ui: &mut Ui, settings: &Settings) {
     }
 }
 
-/// Live preview card for the Mini player page.
-pub fn mini_sample(ui: &mut Ui, settings: &Settings) {
+/// Live preview card for the Full screen and Styles pages.
+pub fn fullscreen_sample(ui: &mut Ui, settings: &Settings, show_style_caption: bool) {
+    const LAYOUT_NAMES: [&str; 7] = [
+        "Split",
+        "Mirrored",
+        "Poster",
+        "Lyrics only",
+        "Vinyl",
+        "Stage",
+        "Captions",
+    ];
     let a = &settings.appearance;
     let t = &settings.typography;
-    let m = &settings.mini;
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 144.), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 148.), Sense::hover());
     if !ui.is_rect_visible(area) {
         return;
     }
+    let time = ui.input(|i| i.time) as f32;
+    let accent = preview_accent(settings);
     let p = ui.painter_at(area);
     let pal = palette(ui);
-    p.rect_filled(
+    draw_preview_backdrop(&p, area, 12., settings, accent, time);
+    p.rect_stroke(
         area,
-        11.,
-        if ui.visuals().dark_mode {
-            Color32::from_gray(52)
-        } else {
-            Color32::from_gray(214)
-        },
-    );
-    let accent = match a.accent {
-        AccentMode::Custom([r, g, b]) => Color32::from_rgb(r, g, b),
-        _ => Color32::from_rgb(56, 194, 166),
-    };
-    let card_w = (area.width() - 48.).min(268.);
-    let card_h = 112.;
-    let card = Rect::from_center_size(area.center() - vec2(0., 4.), vec2(card_w, card_h));
-    let bg = Color32::from_gray(16).lerp_to_gamma(accent, 0.24 * (1. - a.darkening));
-    p.rect(
-        card,
         12.,
-        bg,
         Stroke::new(1.0_f32, pal.border),
         egui::StrokeKind::Inside,
     );
 
-    let art_w = if m.show_lyrics { card.width() * 0.42 } else { card.width() };
+    let stage = Rect::from_min_max(
+        area.min + vec2(12., 10.),
+        pos2(area.max.x - 12., area.bottom() - 24.),
+    );
+    let layout = a.stage_layout.min(6);
+    let animated = a.animate_background && !a.low_power && !t.reduced_motion;
+
+    // Draw cover / vinyl region according to stage_layout and compute lyrics box.
+    let lyrics_box = match layout {
+        0 => {
+            // Split: cover left, lyrics right
+            let side = (stage.height() - 16.).min(84.);
+            let art = Rect::from_center_size(
+                pos2(stage.left() + side * 0.5 + 10., stage.center().y),
+                vec2(side, side),
+            );
+            gradient(&p, art, accent);
+            p.rect_stroke(
+                art,
+                8.,
+                Stroke::new(1.0_f32, Color32::from_white_alpha(48)),
+                egui::StrokeKind::Inside,
+            );
+            Rect::from_min_max(pos2(art.right() + 18., stage.top()), stage.max)
+        }
+        1 => {
+            // Mirrored: lyrics left, cover right
+            let side = (stage.height() - 16.).min(84.);
+            let art = Rect::from_center_size(
+                pos2(stage.right() - side * 0.5 - 10., stage.center().y),
+                vec2(side, side),
+            );
+            gradient(&p, art, accent);
+            p.rect_stroke(
+                art,
+                8.,
+                Stroke::new(1.0_f32, Color32::from_white_alpha(48)),
+                egui::StrokeKind::Inside,
+            );
+            Rect::from_min_max(stage.min, pos2(art.left() - 18., stage.bottom()))
+        }
+        2 => {
+            // Poster: full-bleed left artwork fading directly to transparent over the live backdrop
+            let art_w = area.width() * 0.48;
+            let art_r = Rect::from_min_max(
+                area.min + vec2(1., 1.),
+                pos2(area.left() + art_w, area.bottom() - 1.),
+            );
+            let clip = p.with_clip_rect(art_r);
+            let top_left = accent.lerp_to_gamma(Color32::WHITE, 0.12);
+            let bot_left = accent.lerp_to_gamma(Color32::BLACK, 0.56);
+            let mid_x = art_r.left() + art_w * 0.46;
+            let mid_top = top_left.lerp_to_gamma(Color32::BLACK, 0.24).gamma_multiply(0.72);
+            let mid_bot = bot_left.gamma_multiply(0.68);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(art_r.left_top(), top_left);
+            mesh.colored_vertex(pos2(mid_x, art_r.top()), mid_top);
+            mesh.colored_vertex(art_r.right_top(), Color32::TRANSPARENT);
+            mesh.colored_vertex(art_r.left_bottom(), bot_left);
+            mesh.colored_vertex(pos2(mid_x, art_r.bottom()), mid_bot);
+            mesh.colored_vertex(art_r.right_bottom(), Color32::TRANSPARENT);
+            mesh.add_triangle(0, 1, 4);
+            mesh.add_triangle(0, 4, 3);
+            mesh.add_triangle(1, 2, 5);
+            mesh.add_triangle(1, 5, 4);
+            clip.add(egui::Shape::mesh(mesh));
+            Rect::from_min_max(pos2(area.left() + art_w * 0.72, stage.top()), pos2(stage.right() - 8., stage.bottom()))
+        }
+        4 => {
+            // Vinyl: spinning disc on left, lyrics on right
+            let rad = (stage.height() * 0.44).min(42.);
+            let c = pos2(stage.left() + rad + 12., stage.center().y);
+            p.circle_filled(c, rad, Color32::from_gray(22));
+            p.circle_stroke(c, rad * 0.78, Stroke::new(1.0_f32, Color32::from_white_alpha(32)));
+            p.circle_stroke(c, rad * 0.56, Stroke::new(1.0_f32, Color32::from_white_alpha(26)));
+            p.circle_filled(c, rad * 0.34, accent);
+            let spin = if animated { time * 1.1 } else { 0.4 };
+            let mark = c + vec2(spin.cos(), spin.sin()) * (rad * 0.66);
+            p.circle_filled(mark, 2.2, Color32::from_white_alpha(110));
+            p.circle_filled(c, 3.5, Color32::from_gray(14));
+            Rect::from_min_max(pos2(c.x + rad + 18., stage.top()), stage.max)
+        }
+        5 => {
+            // Stage: compact cover centered on top, lyrics below
+            let side = 32.;
+            let art = Rect::from_center_size(pos2(stage.center().x, stage.top() + 18.), vec2(side, side));
+            gradient(&p, art, accent);
+            Rect::from_min_max(pos2(stage.left() + 12., art.bottom() + 6.), pos2(stage.right() - 12., stage.bottom()))
+        }
+        6 => {
+            // Captions: larger centered cover on top, 2 caption lines at bottom
+            let side = 46.;
+            let art = Rect::from_center_size(pos2(stage.center().x, stage.top() + 25.), vec2(side, side));
+            gradient(&p, art, accent);
+            Rect::from_min_max(pos2(stage.left() + 14., art.bottom() + 6.), pos2(stage.right() - 14., stage.bottom()))
+        }
+        _ => {
+            // Lyrics only
+            stage.shrink2(vec2(12., 0.))
+        }
+    };
+
+    let lang = settings.lyrics.translation_language.as_str();
+    let sub = match t.second_line {
+        SecondLineMode::Off => "",
+        SecondLineMode::NextLine => "Until the morning",
+        SecondLineMode::Romanization => "Ongaku o nagashite",
+        SecondLineMode::Translation => sample_translation(lang)[0],
+    };
+    let active_text = if t.second_line == SecondLineMode::Romanization {
+        sample_translation("ja")[0]
+    } else if t.second_line == SecondLineMode::Translation && lang == "en" {
+        sample_translation("es")[0]
+    } else {
+        "Let the music play"
+    };
+    let face = preview_face(&p, &t.font_family);
+    let color = preview_text_color(settings, accent);
+    let active_sz = ((t.stage_font_size as f32) * 0.29).clamp(11.5, 22.0);
+    let words: Vec<&str> = active_text.split_whitespace().collect();
+    let probe_font = FontId::new(active_sz, face.clone());
+    let (_, measured) = measure_words(&p, &words, &probe_font, color);
+    let active_sz = active_sz * (lyrics_box.width() / measured.max(1.)).min(1.);
+    let fit_font = FontId::new(active_sz, face.clone());
+    let (_, total_w) = measure_words(&p, &words, &fit_font, color);
+
+    let eff_align = if matches!(layout, 5 | 6) {
+        TextAlign::Center
+    } else {
+        t.text_align
+    };
+    let aligned_x = |w: f32| match eff_align {
+        TextAlign::Left => lyrics_box.left(),
+        TextAlign::Center => lyrics_box.center().x - w * 0.5,
+        TextAlign::Right => lyrics_box.right() - w,
+    };
+
+    let line_gap = (active_sz * (0.95 + t.stage_gap_em * 0.52)).clamp(19.0, 32.0);
+    let center_y = lyrics_box.center().y - if sub.is_empty() { 0. } else { 5. };
+    let phase = if t.reduced_motion {
+        0.65
+    } else {
+        (time / 3.0).fract()
+    };
+
+    let clip = p.with_clip_rect(lyrics_box);
+    if t.surrounding_lines && layout != 6 {
+        let prev_sz = active_sz * 0.76;
+        let prev_font = FontId::new(prev_sz, face.clone());
+        let prev_text = "Hold the silence";
+        let prev_w = clip.layout_no_wrap(prev_text.into(), prev_font.clone(), color).size().x;
+        clip.text(
+            pos2(aligned_x(prev_w), center_y - line_gap),
+            Align2::LEFT_CENTER,
+            prev_text,
+            prev_font,
+            color.gamma_multiply(0.32),
+        );
+
+        let next_text = if t.bg_vocals { "(Ooh, carry on)" } else { "Until the morning" };
+        let next_sz = if t.bg_vocals { active_sz * 0.68 } else { active_sz * 0.76 };
+        let next_font = FontId::new(next_sz, face.clone());
+        let next_w = clip.layout_no_wrap(next_text.into(), next_font.clone(), color).size().x;
+        let next_x = if t.duet_colors && !matches!(layout, 5 | 6) {
+            (lyrics_box.left() + lyrics_box.width() * 0.42).min(lyrics_box.right() - next_w)
+        } else {
+            aligned_x(next_w)
+        };
+        let next_col = if t.duet_colors {
+            Color32::from_rgb(245, 178, 198).gamma_multiply(0.58)
+        } else {
+            color.gamma_multiply(0.36)
+        };
+        let sub_shift = if sub.is_empty() { 0. } else { active_sz * 0.55 };
+        clip.text(
+            pos2(next_x, center_y + line_gap + sub_shift),
+            Align2::LEFT_CENTER,
+            next_text,
+            next_font,
+            next_col,
+        );
+    }
+
+    draw_animated_words(
+        &p,
+        lyrics_box,
+        active_text,
+        center_y,
+        aligned_x(total_w),
+        active_sz,
+        &face,
+        color,
+        accent,
+        settings,
+        phase,
+        1.0,
+        t.font_weight,
+        false,
+        None,
+    );
+
+    if !sub.is_empty() {
+        let sub_font = FontId::proportional((active_sz * 0.54).max(9.5));
+        let sub_w = clip.layout_no_wrap(sub.into(), sub_font.clone(), color).size().x;
+        clip.text(
+            pos2(aligned_x(sub_w), center_y + active_sz * 0.78),
+            Align2::LEFT_CENTER,
+            sub,
+            sub_font,
+            Color32::from_white_alpha(168),
+        );
+    }
+
+    let caption = if show_style_caption {
+        let bg_name = match a.backdrop {
+            BackdropMode::LiquidColorWave => "Album motion",
+            BackdropMode::SpinningBlur => "Spinning blur",
+            BackdropMode::StaticGradient => "Static gradient",
+            BackdropMode::SolidDark => "Solid dark",
+        };
+        format!(
+            "{bg_name}   /   Blur {}   /   Darkening {:.0}%",
+            a.blur,
+            a.darkening * 100.
+        )
+    } else {
+        format!(
+            "{}   /   {} px   /   {:.2} em gap",
+            LAYOUT_NAMES[layout as usize], t.stage_font_size, t.stage_gap_em
+        )
+    };
+    p.text(
+        area.center_bottom() - vec2(0., 11.),
+        Align2::CENTER_CENTER,
+        caption,
+        FontId::proportional(11.5),
+        Color32::from_white_alpha(190),
+    );
+    if !t.reduced_motion && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if a.low_power { 67 } else { 33 }));
+    }
+}
+
+/// Live typography preview for the Text page (font, weight, alignment, wrapped line spacing, glow, second line).
+pub fn text_sample(ui: &mut Ui, settings: &Settings) {
+    let a = &settings.appearance;
+    let t = &settings.typography;
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 138.), Sense::hover());
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+    let time = ui.input(|i| i.time) as f32;
+    let accent = preview_accent(settings);
+    let p = ui.painter_at(area);
+    let pal = palette(ui);
+    draw_preview_backdrop(&p, area, 12., settings, accent, time);
+    p.rect_stroke(
+        area,
+        12.,
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let box_r = Rect::from_min_max(
+        area.min + vec2(18., 12.),
+        pos2(area.max.x - 18., area.bottom() - 24.),
+    );
+    let face = preview_face(&p, &t.font_family);
+    let color = preview_text_color(settings, accent);
+    let lang = settings.lyrics.translation_language.as_str();
+    let sub = match t.second_line {
+        SecondLineMode::Off => "",
+        SecondLineMode::NextLine => "Until the morning light arrives",
+        SecondLineMode::Romanization => "Ongaku o nagashite asa made",
+        SecondLineMode::Translation => sample_translation(lang)[0],
+    };
+    let (line1, line2) = if t.second_line == SecondLineMode::Romanization {
+        (sample_translation("ja")[0], sample_translation("ja")[1])
+    } else if t.second_line == SecondLineMode::Translation && lang == "en" {
+        (sample_translation("es")[0], sample_translation("es")[1])
+    } else {
+        ("Let the music carry on", "through every quiet night")
+    };
+    let base_sz = if sub.is_empty() { 20.0_f32 } else { 18.0_f32 };
+    let words1: Vec<&str> = line1.split_whitespace().collect();
+    let probe = FontId::new(base_sz, face.clone());
+    let (_, w1) = measure_words(&p, &words1, &probe, color);
+    let sz = base_sz * (box_r.width() / w1.max(1.)).min(1.);
+    let fit = FontId::new(sz, face.clone());
+    let (_, w1) = measure_words(&p, &words1, &fit, color);
+    let words2: Vec<&str> = line2.split_whitespace().collect();
+    let (_, w2) = measure_words(&p, &words2, &fit, color);
+
+    let aligned_x = |w: f32| match t.text_align {
+        TextAlign::Left => box_r.left(),
+        TextAlign::Center => box_r.center().x - w * 0.5,
+        TextAlign::Right => box_r.right() - w,
+    };
+    let row_step = sz * 1.15 * t.line_spacing.clamp(0.8, 1.5);
+    let top_y = box_r.center().y - row_step * 0.5 - if sub.is_empty() { 0. } else { 9. };
+    let phase = if t.reduced_motion {
+        0.62
+    } else {
+        (time / 3.6).fract()
+    };
+
+    draw_animated_words(
+        &p,
+        box_r,
+        line1,
+        top_y,
+        aligned_x(w1),
+        sz,
+        &face,
+        color,
+        accent,
+        settings,
+        (phase * 2.0).min(1.0),
+        1.0,
+        t.font_weight,
+        false,
+        None,
+    );
+    draw_animated_words(
+        &p,
+        box_r,
+        line2,
+        top_y + row_step,
+        aligned_x(w2),
+        sz,
+        &face,
+        color,
+        accent,
+        settings,
+        ((phase - 0.5) * 2.0).clamp(0.0, 1.0),
+        1.0,
+        t.font_weight,
+        false,
+        None,
+    );
+    if !sub.is_empty() {
+        let sub_font = FontId::proportional((sz * 0.64).max(10.5));
+        let sub_w = p.layout_no_wrap(sub.into(), sub_font.clone(), color).size().x;
+        p.with_clip_rect(box_r).text(
+            pos2(aligned_x(sub_w), top_y + row_step + sz * 0.92),
+            Align2::LEFT_CENTER,
+            sub,
+            sub_font,
+            Color32::from_white_alpha(178),
+        );
+    }
+
+    let glow_name = match t.glow {
+        0 => "Glow off",
+        1 => "Soft glow",
+        _ => "Radiant glow",
+    };
+    p.text(
+        area.center_bottom() - vec2(0., 11.),
+        Align2::CENTER_CENTER,
+        format!("{} {}   /   {:.2} spacing   /   {glow_name}", t.font_family, t.font_weight, t.line_spacing),
+        FontId::proportional(11.5),
+        Color32::from_white_alpha(190),
+    );
+    if !t.reduced_motion && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if a.low_power { 67 } else { 33 }));
+    }
+}
+
+/// Live preview card for the Mini player page.
+pub fn mini_sample(ui: &mut Ui, settings: &Settings, preview_lyrics: bool) {
+    let a = &settings.appearance;
+    let t = &settings.typography;
+    let m = &settings.mini;
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 146.), Sense::hover());
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+    let time = ui.input(|i| i.time) as f32;
+    let p = ui.painter_at(area);
+    let pal = palette(ui);
+    let canvas_bg = if pal.dark {
+        Color32::from_rgb(20, 23, 28)
+    } else {
+        Color32::from_rgb(228, 233, 238)
+    };
+    p.rect(
+        area,
+        12.,
+        canvas_bg,
+        Stroke::new(1.0_f32, pal.border),
+        egui::StrokeKind::Inside,
+    );
+    let accent = preview_accent(settings);
+    let card_w = (area.width() - 48.).min(290.);
+    let card_h = 106.;
+    let card = Rect::from_center_size(area.center_top() + vec2(0., 62.), vec2(card_w, card_h));
+    draw_preview_backdrop(&p, card, 12., settings, accent, time);
+    p.rect_stroke(
+        card,
+        12.,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(38)),
+        egui::StrokeKind::Inside,
+    );
+
+    let show_lyrics = preview_lyrics;
+    let art_w = if show_lyrics { card.width() * 0.38 } else { card.width() };
     let art_rect = Rect::from_min_size(card.min, vec2(art_w, card.height()));
-    let c = art_rect.center() - vec2(0., 8.);
+    let c = art_rect.center() - vec2(0., 6.);
+    let animated = a.animate_background && !a.low_power && !t.reduced_motion;
     match m.artwork_style {
         MiniArtworkStyle::Poster => {
             gradient(&p, art_rect.shrink(4.), accent);
         }
         MiniArtworkStyle::Framed => {
-            let side = (art_w - 28.).min(58.);
+            let side = (art_w - 24.).min(54.);
             let r = Rect::from_center_size(c, vec2(side, side));
             gradient(&p, r, accent);
             p.rect_stroke(r, 6., Stroke::new(1.0_f32, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
         }
         MiniArtworkStyle::Vinyl => {
-            let rad = (art_w * 0.34).min(29.);
-            p.circle_filled(c, rad, Color32::from_gray(24));
+            let rad = (art_w * 0.34).min(27.);
+            p.circle_filled(c, rad, Color32::from_gray(22));
             p.circle_stroke(c, rad * 0.72, Stroke::new(1.0_f32, Color32::from_white_alpha(45)));
             p.circle_filled(c, rad * 0.32, accent);
-            p.circle_filled(c, 3., Color32::from_gray(16));
+            let spin = if animated { time * 1.1 } else { 0.4 };
+            p.circle_filled(c + vec2(spin.cos(), spin.sin()) * (rad * 0.62), 1.8, Color32::from_white_alpha(110));
+            p.circle_filled(c, 2.8, Color32::from_gray(16));
         }
     }
 
-    if m.show_lyrics {
+    if show_lyrics {
         let lrect = Rect::from_min_max(
-            pos2(art_rect.right() + 6., card.top() + 14.),
-            pos2(card.right() - 10., card.bottom() - 28.),
+            pos2(art_rect.right() + 8., card.top() + 12.),
+            pos2(card.right() - 10., card.bottom() - 24.),
         );
         let lp = p.with_clip_rect(lrect);
         let face = preview_face(&p, &t.font_family);
-        let active_sz = ((t.mini_font_size as f32) * 0.62).clamp(10., 16.);
+        let color = preview_text_color(settings, accent);
+        let active_sz = ((t.mini_font_size as f32) * 0.62).clamp(10., 15.5);
         let (x, anchor) = match t.text_align {
             TextAlign::Left => (lrect.left(), Align2::LEFT_CENTER),
             TextAlign::Center => (lrect.center().x, Align2::CENTER_CENTER),
@@ -1132,49 +1772,75 @@ pub fn mini_sample(ui: &mut Ui, settings: &Settings) {
         };
         if m.show_surrounding_lines {
             lp.text(
-                pos2(x, lrect.center().y - active_sz * 1.15),
+                pos2(x, lrect.center().y - active_sz * 1.18),
                 anchor,
                 "Hold the silence",
                 FontId::new(active_sz * 0.78, face.clone()),
-                Color32::from_white_alpha(110),
+                color.gamma_multiply(0.42),
             );
             lp.text(
-                pos2(x, lrect.center().y + active_sz * 1.15),
+                pos2(x, lrect.center().y + active_sz * 1.18),
                 anchor,
                 "Until the morning",
                 FontId::new(active_sz * 0.78, face.clone()),
-                Color32::from_white_alpha(110),
+                color.gamma_multiply(0.42),
             );
         }
-        lp.text(
+        draw_weighted_text(
+            &lp,
             pos2(x, lrect.center().y),
             anchor,
             "Let the music play",
             FontId::new(active_sz, face),
+            color,
+            t.font_weight,
+        );
+    } else {
+        p.text(
+            pos2(card.left() + 12., card.bottom() - 28.),
+            Align2::LEFT_CENTER,
+            "Midnight Echo",
+            FontId::proportional(12.),
             Color32::WHITE,
+        );
+        p.text(
+            pos2(card.left() + 12., card.bottom() - 14.),
+            Align2::LEFT_CENTER,
+            "Sirenuse",
+            FontId::proportional(10.5),
+            Color32::from_white_alpha(180),
         );
     }
 
     if m.always_on_top {
-        p.circle_filled(card.left_top() + vec2(12., 12.), 3.5, selection_blue(ui));
+        let badge = Rect::from_min_size(card.right_top() + vec2(-52., 8.), vec2(44., 16.));
+        p.rect_filled(badge, 8., Color32::from_black_alpha(140));
+        p.rect_stroke(badge, 8., Stroke::new(1.0_f32, selection_blue(ui)), egui::StrokeKind::Inside);
+        p.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            "Pinned",
+            FontId::proportional(9.5),
+            Color32::WHITE,
+        );
     }
-    p.text(
-        pos2(card.left() + 10., card.bottom() - 18.),
-        Align2::LEFT_CENTER,
-        "Sirenuse",
-        FontId::proportional(11.),
-        Color32::WHITE,
-    );
     if m.show_progress_bar {
-        let bar_y = card.bottom() - 3.;
+        let bar_y = card.bottom() - 6.;
+        let bar_l = card.left() + 10.;
+        let bar_r = card.right() - 10.;
         p.rect_filled(
-            Rect::from_min_max(pos2(card.left() + 8., bar_y), pos2(card.left() + card.width() * 0.58, bar_y + 2.)),
-            1.,
-            Color32::from_white_alpha(210),
+            Rect::from_min_max(pos2(bar_l, bar_y), pos2(bar_r, bar_y + 2.5)),
+            1.2,
+            Color32::from_white_alpha(45),
+        );
+        p.rect_filled(
+            Rect::from_min_max(pos2(bar_l, bar_y), pos2(bar_l + (bar_r - bar_l) * 0.58, bar_y + 2.5)),
+            1.2,
+            Color32::from_white_alpha(225),
         );
     }
     p.text(
-        area.center_bottom() - vec2(0., 10.),
+        area.center_bottom() - vec2(0., 11.),
         Align2::CENTER_CENTER,
         format!(
             "{}   /   {} px text",
@@ -1182,12 +1848,12 @@ pub fn mini_sample(ui: &mut Ui, settings: &Settings) {
             t.mini_font_size
         ),
         FontId::proportional(11.5),
-        if ui.visuals().dark_mode {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(30)
-        },
+        pal.muted,
     );
+    if animated && m.artwork_style == MiniArtworkStyle::Vinyl && ui.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false)) {
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if a.low_power { 67 } else { 33 }));
+    }
 }
 
 /// Small drawings of the mini player artwork styles.
