@@ -1,5 +1,6 @@
 //! Native fixed-canvas composition island. All window and GPU objects stay on the UI thread.
 pub mod lyrics;
+pub mod glow;
 mod render_controls;
 use render_controls::foreground;
 mod render_lyrics;
@@ -1503,6 +1504,7 @@ struct Renderer {
     buffer_height: u32,
     ink: D2D1_COLOR_F,
     lyric_brushes: [ID2D1SolidColorBrush; 3],
+    word_glow: RefCell<Option<glow::Glow>>,
     sweep_brush: RefCell<Option<(D2D1_COLOR_F, ID2D1LinearGradientBrush)>>,
     clip_geometries: [RefCell<Option<([u32; 6], ID2D1RoundedRectangleGeometry)>>; 2],
 }
@@ -1664,6 +1666,7 @@ impl Renderer {
                     rt.CreateSolidColorBrush(&color(1., 1., 1., 1.), None)?,
                     rt.CreateSolidColorBrush(&color(1., 1., 1., 1.), None)?,
                 ],
+                word_glow: RefCell::default(),
                 sweep_brush: RefCell::new(None),
                 clip_geometries: std::array::from_fn(|_| RefCell::new(None)),
             })

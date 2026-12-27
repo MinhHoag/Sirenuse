@@ -307,6 +307,7 @@ pub struct TypographySettings {
     pub second_line: SecondLineMode,
     pub word_by_word: bool,
     pub word_animation: WordAnimation,
+    pub island_classic_slide: bool,
     pub estimate_words: bool,
     pub duet_colors: bool,
     pub bg_vocals: bool,
@@ -332,6 +333,7 @@ impl Default for TypographySettings {
             second_line: SecondLineMode::Off,
             word_by_word: true,
             word_animation: WordAnimation::Fill,
+            island_classic_slide: false,
             estimate_words: true,
             duet_colors: true,
             bg_vocals: true,
@@ -636,6 +638,7 @@ mod tests {
         assert_eq!(s.behavior.hotkeys.mini_view, "Tab");
         assert_eq!(s.appearance.backdrop, BackdropMode::LiquidColorWave);
         assert_eq!(s.typography.word_animation, WordAnimation::Fill);
+        assert!(!s.typography.island_classic_slide);
         assert!(s.mini.always_on_top);
         assert!(!s.mini.show_lyrics);
         assert_eq!(s.mini.artwork_style, MiniArtworkStyle::Poster);
@@ -661,6 +664,7 @@ mod tests {
         s.behavior.mode = BehaviorMode::Classic;
         s.appearance.accent = AccentMode::Custom([10, 20, 30]);
         s.typography.word_animation = WordAnimation::Typewriter;
+        s.typography.island_classic_slide = true;
         s.typography.second_line = SecondLineMode::Romanization;
         s.mini.always_on_top = false;
         s.mini.show_lyrics = true;

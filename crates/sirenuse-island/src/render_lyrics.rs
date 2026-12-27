@@ -58,11 +58,13 @@ impl Renderer {
         width: f32,
         lines: u32,
     ) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
+        // Keep heavy stage fonts legible in the pill and drawer.
+        let weight = s.typography.font_weight.min(700);
         let width = width.max(1.);
         if let Some(entry) = self.layouts.borrow().iter().find(|e| {
             e.text == text
                 && e.size.to_bits() == size.to_bits()
-                && e.weight == s.typography.font_weight
+                && e.weight == weight
                 && e.family == s.typography.font_family
                 && e.width.to_bits() == width.to_bits()
                 && e.align == s.typography.text_align
@@ -81,7 +83,7 @@ impl Renderer {
             let format = self.write.CreateTextFormat(
                 windows::core::PCWSTR(family.as_ptr()),
                 sirenuse_win::fonts::collection(&family),
-                DWRITE_FONT_WEIGHT(s.typography.font_weight as i32),
+                DWRITE_FONT_WEIGHT(weight as i32),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
@@ -136,7 +138,7 @@ impl Renderer {
             cache.push(CachedLayout {
                 text: text.into(),
                 size,
-                weight: s.typography.font_weight,
+                weight,
                 family: s.typography.font_family.clone(),
                 width,
                 align: s.typography.text_align,
@@ -257,6 +259,9 @@ impl Renderer {
 
         let mut neutral = s.clone();
         neutral.typography.duet_colors = false;
+        if neutral.typography.island_classic_slide {
+            neutral.typography.word_animation = WordAnimation::Fill;
+        }
         let s = &neutral;
         let height = viewport.bottom - viewport.top;
         let view_width = viewport.right - viewport.left;
@@ -372,7 +377,7 @@ impl Renderer {
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
                         let brush = &self.lyric_brushes[1];
-                        brush.SetColor(&color(1., 1., 1., alpha * 0.30));
+                        brush.SetColor(&color(1., 1., 1., alpha * 0.52));
                         rt.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
                     }
                 }
@@ -452,8 +457,32 @@ impl Renderer {
             }
             let dim = &self.lyric_brushes[1];
 
-            dim.SetColor(&color(hi.r, hi.g, hi.b, alpha * 0.54));
+            let glow = s.typography.word_animation == WordAnimation::Glow
+                && !s.typography.reduced_motion && !s.typography.island_classic_slide;
+            dim.SetColor(&color(hi.r, hi.g, hi.b, alpha * if glow { 0.42 } else { 0.54 }));
             rt.DrawTextLayout(origin, &layout, dim, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if glow {
+                let accent = match s.appearance.accent {
+                    sirenuse_core::settings::AccentMode::Custom(rgb) => rgb,
+                    _ => self.palette.first().map_or([180, 210, 255], |c| [c.r, c.g, c.b]),
+                };
+                let renderer = glow::Renderer {
+                    factory: &self.factory,
+                    rt: &rt,
+                    accent: accent.map(|c| c as f32 / 255.),
+                    glow: &self.word_glow,
+                    compact: true,
+                };
+                if renderer.sing(
+                    &layout, line, pos, origin, alpha, size, s.typography.glow,
+                    |lit| {
+                        bright.SetColor(&color(hi.r, hi.g, hi.b, lit));
+                        rt.DrawTextLayout(origin, &layout, bright, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                    },
+                ) {
+                    return Ok(());
+                }
+            }
             let ranges = lyrics::word_ranges(line);
             let completed = if s.typography.text_color == TextColorMode::AlbumGradient {
                 0
@@ -664,6 +693,60 @@ impl Renderer {
 mod tests {
     use super::*;
     #[test]
+    fn typewriter_uses_shaped_widths_and_keeps_combining_marks() {
+        let mut island = Island::new().unwrap();
+        let settings = Settings::default();
+        island.configure(&settings, (0, 0, 1920), 96).unwrap();
+        let renderer =
+            Renderer::new(island.hwnd, island.width, island.height, island.scale).unwrap();
+        let line = sirenuse_core::lrc::parse_lrc("[00:01]<00:01>Wi\u{301}<00:03>", 5000)
+            .lines.remove(0);
+        let layout = renderer.lyric_layout(&line.text, 42., &settings, 340.).unwrap().0;
+        let glow = glow::Renderer {
+            factory: &renderer.factory,
+            rt: &renderer.context,
+            accent: [1.; 3],
+            glow: &renderer.word_glow,
+            compact: false,
+        };
+        let boxes = RefCell::new(Vec::new());
+        for (progress, expected) in [(0., 0), (0.4, 1), (0.8, 2)] {
+            boxes.borrow_mut().clear();
+            assert!(glow.word_light(&layout, &line, 0, Vector2::default(), progress, 0., true,
+                |r| boxes.borrow_mut().push(r.right - r.left)));
+            assert_eq!(boxes.borrow().len(), expected);
+        }
+        assert!(boxes.borrow()[0] > boxes.borrow()[1]);
+    }
+
+    #[test]
+    fn island_glow_tracks_fullscreen_unless_slide_or_reduced_motion() {
+        let mut island = Island::new().unwrap();
+        let mut settings = Settings::default();
+        settings.typography.word_animation = WordAnimation::Glow;
+        island.configure(&settings, (0, 0, 1920), 96).unwrap();
+        let mut renderer =
+            Renderer::new(island.hwnd, island.width, island.height, island.scale).unwrap();
+        let l = sirenuse_core::lrc::parse_lrc("[00:01]<00:01>Hello <00:02>world", 5000);
+        for state in [IslandState::LyricsPill, IslandState::ExpandedDrawer] {
+            renderer.content = state;
+            for (slide, reduced, expected) in [(true,false,false), (false,true,false), (false,false,true)] {
+                settings.typography.island_classic_slide = slide;
+                settings.typography.reduced_motion = reduced;
+                renderer.word_glow.get_mut().take();
+                unsafe { renderer.context.BeginDraw() };
+                for pos in [1100, 1500, 2200] {
+                    assert!(renderer.draw_lyrics(&l, pos, rect(0., 0., 340., 80.),
+                        &settings, 1., true).unwrap());
+                }
+                unsafe { renderer.context.EndDraw(None, None).unwrap() };
+                assert_eq!(renderer.word_glow.borrow().is_some(), expected);
+                assert_eq!(settings.typography.word_animation, WordAnimation::Glow);
+            }
+        }
+    }
+
+    #[test]
     fn all_word_styles_share_uniform_layout_and_alpha_safe_antialiasing() {
         let mut island = Island::new().unwrap();
         let mut settings = Settings::default();
@@ -675,6 +758,7 @@ mod tests {
             D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
         );
         let text = "Từ giọng nói như rót mật bên tai";
+        settings.typography.font_weight = 800;
         let base = renderer.lyric_layout(text, 16., &settings, 340.).unwrap().0;
         let line = sirenuse_core::lrc::parse_lrc("[00:01]<00:01>Hello <00:02>world", 5000)
             .lines
@@ -716,7 +800,7 @@ mod tests {
                 unsafe {
                     active.GetFontWeight(position, &mut weight, None).unwrap();
                 }
-                assert_eq!(weight.0, settings.typography.font_weight as i32);
+                assert_eq!(weight.0, settings.typography.font_weight.min(700) as i32);
             }
         }
         unsafe {
