@@ -1,10 +1,6 @@
 use super::*;
 
 impl Canvas {
-    pub(crate) fn resize(&self, width: u32, height: u32) -> Result<()> {
-        unsafe { self.rt.Resize(&D2D_SIZE_U { width, height }) }
-    }
-
     pub(super) fn draw_mini(
         &self,
         s: Option<&Sample>,

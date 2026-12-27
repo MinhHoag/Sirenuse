@@ -701,13 +701,16 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>, min
                     if let (Some(t), Some(bytes)) = (track, art.as_deref()) {
                         if image_side(bytes).is_some_and(|side| side < 1200) {
                             let t = t.clone();
+                            let original = bytes.to_vec();
                             let (send, recv) = mpsc::channel();
                             pending = Some(recv);
                             std::thread::spawn(move || {
                                 let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
                                 let Ok(provider) = sirenuse_lyrics::providers::Providers::new(&sirenuse_core::store::data_dir()) else { return };
                                 if let Some(bytes) = runtime.block_on(provider.album_cover(&t)) {
-                                    let _ = send.send(bytes);
+                                    if matching_cover(&original, &bytes) {
+                                        let _ = send.send(bytes);
+                                    }
                                 }
                             });
                         }
@@ -715,10 +718,41 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>, min
                 }
                 let better = upgraded.as_deref().filter(|b| image_side(b) > art.as_deref().and_then(image_side));
                 let poster = paint::StageLayout::from_u8(settings.appearance.stage_layout) == paint::StageLayout::Poster;
-                let make = |bytes| build_surfaces(bytes, &settings, mini || !poster, mini || poster);
+                let mut art_settings = settings.clone();
+                if !mini && art_settings.appearance.custom_background.is_none() {
+                    // Aurora scales its 256px wash to 1.9 times the long edge.
+                    // At the reference size, 20 screen pixels correspond to sigma 1.4.
+                    art_settings.appearance.blur = art_settings.appearance.blur.div_ceil(7);
+                }
+                let make = |bytes| {
+                    let mut art = build_surfaces(bytes, &art_settings, true, mini);
+                    if !mini && poster {
+                        // The poster mask belongs to the viewport, not the square source.
+                        art.cover_poster = art.cover_sharp.take();
+                    }
+                    art
+                };
                 let mut art_surfaces = make(better.or(art.as_deref()));
-                if better.is_some() && art_surfaces.cover_sharp.is_none() && art_surfaces.cover_poster.is_none() {
+                if better.is_some()
+                    && art_surfaces.cover_sharp.is_none()
+                    && art_surfaces.cover_poster.is_none()
+                {
                     art_surfaces = make(art.as_deref());
+                }
+                if !mini
+                    && settings.appearance.custom_background.is_none()
+                    && settings.appearance.blur > 0
+                {
+                    if let Some(wash) = &mut art_surfaces.wash {
+                        for pixel in wash.pixels_mut() {
+                            let [b, g, r, _] = pixel.0;
+                            let luma = 0.072 * b as f32 + 0.715 * g as f32 + 0.213 * r as f32;
+                            for c in &mut pixel.0[..3] {
+                                *c = ((luma + (*c as f32 - luma) * 1.7) * 1.12).clamp(0., 255.)
+                                    as u8;
+                            }
+                        }
+                    }
                 }
                 Content {
                     lyrics: prepared_lyrics,
@@ -778,6 +812,14 @@ fn poll(tx: mpsc::SyncSender<Sample>, commands: mpsc::Receiver<PollCommand>, min
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+fn matching_cover(original: &[u8], replacement: &[u8]) -> bool {
+    if image_side(replacement) <= image_side(original) { return false; }
+    let fingerprint = |bytes| decode_image_bytes(bytes).map(|img| img.thumbnail_exact(24, 24).to_rgb8());
+    let (Some(a), Some(b)) = (fingerprint(original), fingerprint(replacement)) else { return false };
+    let error: u32 = a.as_raw().iter().zip(b.as_raw()).map(|(x,y)| x.abs_diff(*y) as u32).sum();
+    error < 12 * 24 * 24 * 3
 }
 
 fn image_side(bytes: &[u8]) -> Option<u32> {
@@ -1318,9 +1360,16 @@ fn open(mini: bool, explicit_switch: bool) -> Result<(), Box<dyn std::error::Err
         } else {
             info.rcMonitor
         };
-        let instance = GetModuleHandleW(None)?.into();
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        // Resource 1 is the same multi-size icon embedded by build.rs.
+        let app_icon = |size| {
+            LoadImageW(Some(instance), windows::core::PCWSTR(1usize as *const u16),
+                IMAGE_ICON, size, size, LR_SHARED).map(|icon| HICON(icon.0)).unwrap_or_default()
+        };
+        let large = if mini { HICON::default() } else { app_icon(GetSystemMetrics(SM_CXICON)) };
         if RegisterClassW(&WNDCLASSW {
             hInstance: instance,
+            hIcon: large,
             lpszClassName: class,
             lpfnWndProc: Some(procedure),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -1349,6 +1398,11 @@ fn open(mini: bool, explicit_switch: bool) -> Result<(), Box<dyn std::error::Err
         )?;
         if mini {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+        } else {
+            let small = app_icon(GetSystemMetrics(SM_CXSMICON));
+            for (kind, icon) in [(ICON_BIG, large), (ICON_SMALL, small)] {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
         }
         if let Ok(other) = FindWindowW(if mini { CLASS } else { MINI_CLASS }, None) {
             let _ = ShowWindowAsync(other, SW_HIDE);
@@ -1381,7 +1435,7 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
     let (tx, rx) = mpsc::sync_channel(1);
     let (send, commands) = mpsc::channel();
     std::thread::spawn(move || poll(tx, commands, mini));
-    let mut canvas = Canvas::new(hwnd)?;
+    let mut canvas = Canvas::new(hwnd, mini)?;
     let mut sample: Option<Sample> = None;
     let mut content: Option<Content> = None;
     let mut drag: Option<DragMode> = None;
@@ -1410,6 +1464,7 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
     let mut waiting = started;
     let mut rounded_size = (0, 0);
     let mut anim_phase: f32 = 0.0;
+    let mut orbit_seconds = 0.0;
     let mut vinyl_angle: f32 = 0.0;
 
     loop {
@@ -2246,6 +2301,7 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
             .as_ref()
             .is_some_and(|c| c.settings.typography.reduced_motion);
         if animate_bg && !reduce && (playing || transitioning) {
+            orbit_seconds += dt;
             anim_phase = (anim_phase + dt * std::f32::consts::TAU / 24.) % std::f32::consts::TAU;
         }
         if is_vinyl && playing && !reduce {
@@ -2277,13 +2333,15 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
                         == sirenuse_core::settings::SecondLineMode::Translation
                 }),
                 anim_phase,
+                orbit_seconds,
                 vinyl_angle,
             };
             if let Err(e) = canvas.draw(sample.as_ref(), content.as_ref(), &view) {
                 if e.code() != windows::Win32::Foundation::D2DERR_RECREATE_TARGET {
                     return Err(e);
                 }
-                canvas = Canvas::new(hwnd)?;
+                drop(canvas);
+                canvas = Canvas::new(hwnd, mini)?;
                 if let Some(c) = &content {
                     canvas.upload(c)?;
                 }
@@ -2302,7 +2360,27 @@ fn stage(hwnd: HWND, mini: bool) -> windows::core::Result<()> {
             } else {
                 fps
             };
-            frame = now + Duration::from_micros(1_000_000 / fps as u64);
+            let period = Duration::from_secs_f64(1. / fps as f64);
+            // Anchor to the previous deadline. Millisecond wake-up rounding must not
+            // accumulate, especially at 60 Hz. Drop missed deadlines after a stall.
+            frame = if mini || !continuous || now.saturating_duration_since(frame) >= period {
+                now + period
+            } else if now >= frame {
+                frame + period
+            } else {
+                frame
+            };
+        }
+        if continuous && !mini {
+            let left = frame.saturating_duration_since(Instant::now());
+            if left <= Duration::from_millis(18) {
+                if !left.is_zero() {
+                    std::thread::sleep(left);
+                }
+                continue;
+            }
+            sirenuse_island::wait((left.as_millis() as u32).saturating_sub(16));
+            continue;
         }
         let wait_ms = if continuous {
             frame.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
@@ -2447,6 +2525,15 @@ mod tests {
         let art = build_art(Some(&bytes), &s);
         assert_eq!(art.cover_sharp.unwrap().dimensions(), (1600, 1600));
         assert_eq!(art.cover_poster.unwrap().dimensions(), (1600, 1600));
+    }
+
+    #[test]
+    fn artwork_upgrade_requires_larger_matching_pixels() {
+        let small = png_bytes(48,48,[10,20,30,255]);
+        let large = png_bytes(96,96,[11,20,29,255]);
+        assert!(matching_cover(&small, &large));
+        assert!(!matching_cover(&large, &small));
+        assert!(!matching_cover(&small, &png_bytes(96,96,[150,150,150,255])));
     }
 
     #[test]

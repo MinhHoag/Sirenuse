@@ -123,6 +123,16 @@ pub fn is_spotify(track: &Track) -> bool {
     track.source_app.to_ascii_lowercase().contains("spotify")
 }
 
+// A different outro or edit can still share the exact same sleeve. The fullscreen
+// caller also checks the image against the player's thumbnail before replacing it.
+fn cover_song<'a>(songs: &'a [Value], track: &Track) -> Option<&'a Value> {
+    songs.iter().filter(|v| {
+        s(&v["kind"]) == "song"
+            && album_matches(&track.album, s(&v["collectionName"]))
+            && same_song(track, &candidate(&v["trackName"], &v["artistName"], 0), 0)
+    }).min_by_key(|v| track.duration_ms.abs_diff(n(&v["trackTimeMillis"])))
+}
+
 fn album_matches(track_album: &str, candidate_album: &str) -> bool {
     let strip = |s: &str| {
         let trimmed = s.trim();
@@ -260,10 +270,7 @@ impl Providers {
     /// Only use the exact album edition. A best-effort song match can have a different cover.
     pub async fn album_cover(&self, track: &Track) -> Option<Vec<u8>> {
         let search = self.itunes_search(track, "us").await.ok()??;
-        let song = pick_itunes_song(list(&search["results"]), track)?;
-        if !album_matches(&track.album, s(&song["collectionName"])) {
-            return None;
-        }
+        let song = cover_song(list(&search["results"]), track)?;
         let url = s(&song["artworkUrl100"]);
         let (base, _) = url.rsplit_once('/')?;
         if !base.starts_with("https://") || !base.split('/').nth(2)?.ends_with(".mzstatic.com") {
@@ -888,6 +895,16 @@ fn lrclib_lyrics(v: &Value, duration: u64) -> Option<Lyrics> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn cover_edits_do_not_relax_lyric_matching() {
+        let track = Track { title: "Day".into(), artist: "Lead".into(), album: "Day".into(), duration_ms: 300135, ..Track::default() };
+        let mut songs = [json!({"kind":"song", "trackName":"Day", "artistName":"Lead & Guest", "collectionName":"Day - Single", "trackTimeMillis":308500})];
+        assert!(pick_itunes_song(&songs, &track).is_none());
+        assert!(cover_song(&songs, &track).is_some());
+        songs[0]["collectionName"] = json!("Other");
+        assert!(cover_song(&songs, &track).is_none());
+    }
+
     #[test]
     fn musixmatch_omits_unknown_album_and_duration() {
         let track = Track { title: "23:40".into(), artist: "H\u{e0}o".into(), ..Track::default() };
